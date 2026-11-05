@@ -77,9 +77,10 @@ export function LogsPage() {
   // The visible header is its own table, outside the rows' sideways scroller:
   // inside it, the scroller (not the window) would be the header's sticky
   // container. It scrolls sideways too, so its scrollbar sits under the sticky
-  // header, and the two mirror each other's scrollLeft.
+  // header, and either pane can drive the other's scrollLeft.
   const headRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const mirroredScrollLeft = useRef(new WeakMap<HTMLElement, number>())
   // The scroller's visible width: what full-width rows (empty state, details) fit.
   const [visibleWidth, setVisibleWidth] = useState<number | null>(null)
   // The body table: its document offset is where the virtualized rows start.
@@ -154,8 +155,15 @@ export function LogsPage() {
     return () => observer.disconnect()
   }, [])
   const syncScroll = (from: HTMLElement, to: HTMLElement | null) => {
-    // Same value is a no-op, so mirroring both ways cannot loop.
-    if (to && to.scrollLeft !== from.scrollLeft) to.scrollLeft = from.scrollLeft
+    const offset = from.scrollLeft
+    const mirrored = mirroredScrollLeft.current
+    // Ignore echoes at the follower's actual position, including clamped offsets.
+    if (!to || mirrored.get(from) === offset) return
+    mirrored.delete(from)
+    const max = Math.max(0, to.scrollWidth - to.clientWidth)
+    const target = Math.max(0, Math.min(max, offset))
+    if (to.scrollLeft !== target) to.scrollLeft = target
+    mirrored.set(to, to.scrollLeft)
   }
   useEffect(() => {
     window.addEventListener('scroll', rememberAnchor, { passive: true })
@@ -339,7 +347,12 @@ export function LogsPage() {
 
       <div className="panel" style={visibleWidth ? { '--logs-table-visible': `${visibleWidth}px` } as CSSProperties : undefined}>
           {/* Visual only: the body table carries the column headers for assistive tech. */}
-          <div ref={headRef} className="logs-table-head" aria-hidden="true" onScroll={(e) => syncScroll(e.currentTarget, scrollRef.current)}>
+          <div
+            ref={headRef}
+            className="logs-table-head"
+            aria-hidden="true"
+            onScroll={(e) => syncScroll(e.currentTarget, scrollRef.current)}
+          >
             <table
               className="table"
               style={{ tableLayout: 'fixed', borderCollapse: 'separate', borderSpacing: 0 }}

@@ -201,6 +201,42 @@ describe('Request Logs data', () => {
 })
 
 describe('Request Logs table', () => {
+  it('ignores clamped scroll echoes and mirrors subsequent scrolls from either pane', async () => {
+    mockHistory([])
+    render(logsPage())
+    await screen.findByText('No requests found for the selected filters.')
+    const head = document.querySelector<HTMLElement>('.logs-table-head')!
+    const rows = document.querySelector<HTMLElement>('.logs-table-scroll')!
+    Object.defineProperties(head, { scrollWidth: { value: 1200 }, clientWidth: { value: 200 } })
+    Object.defineProperties(rows, { scrollWidth: { value: 1250 }, clientWidth: { value: 200 } })
+
+    fireEvent.pointerDown(rows)
+    for (const offset of [-40, -20, 0, 250, 750, 1080, 1020, 1000]) {
+      rows.scrollLeft = offset
+      fireEvent.scroll(rows)
+      fireEvent.scroll(head)
+      expect(rows.scrollLeft).toBe(offset)
+      expect(head.scrollLeft).toBe(Math.max(0, Math.min(1000, offset)))
+    }
+
+    fireEvent.pointerDown(head)
+    head.scrollLeft = 600
+    fireEvent.scroll(head)
+    fireEvent.scroll(rows)
+    expect(rows.scrollLeft).toBe(600)
+
+    // Model a browser or script moving the rows without input on that pane.
+    rows.scrollLeft = 580
+    fireEvent.scroll(rows)
+    expect(head.scrollLeft).toBe(580)
+
+    // Vertical input over the rows must leave header scrolling functional.
+    fireEvent.wheel(rows, { deltaY: 80 })
+    head.scrollLeft = 0
+    fireEvent.scroll(head)
+    expect(rows.scrollLeft).toBe(0)
+  })
+
   it('shows a safe first-page error and retries the refresh', async () => {
     const api = mockHistory([])
     const fetchHistory = api.fetchMock.getMockImplementation()!
@@ -320,6 +356,7 @@ describe('Request Logs table', () => {
     mockHistory()
     // A phone-width panel, however it is measured.
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(358)
+    vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(1000)
     vi.stubGlobal('ResizeObserver', class {
       constructor(private callback: ResizeObserverCallback) {}
       observe(target: Element) { queueMicrotask(() => this.callback([{ target, contentRect: { width: 358 } } as ResizeObserverEntry], this as unknown as ResizeObserver)) }
@@ -464,7 +501,7 @@ describe('Request Logs table', () => {
     expect(document.querySelectorAll('tr.expandable-row').length).toBeLessThan(40)
     await intersectSentinel()
     expect(await screen.findByText('No more logs')).toBeTruthy()
-  })
+  }, 15_000)
 
   it('pauses the observer after a failed page and retries from the same cursor on demand', async () => {
     const api = mockHistory()

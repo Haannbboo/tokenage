@@ -546,6 +546,7 @@
   top: calc(var(--sticky-nav-bottom) + var(--logs-filter-height, 0px));
   z-index: 3;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   background: var(--surface-sunken);
 }
 /* Its scrollbar is the table's: a slim indicator on no track, stronger on hover.
@@ -566,7 +567,7 @@
    scrolls vertically: the window still scrolls the rows. Its own scrollbar
    would sit at the bottom of the whole list, out of reach, so it is hidden;
    the header's scrollbar (or a swipe on the rows) scrolls both. */
-.logs-table-scroll { overflow-x: auto; scrollbar-width: none; }
+.logs-table-scroll { overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
 .logs-table-scroll::-webkit-scrollbar { display: none; }
 /* Full-width rows (empty or error state, the expanded detail) span the whole
    table: pinned to the visible part, so they stay readable and reachable. */

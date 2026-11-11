@@ -93,6 +93,19 @@ describe('trend model families', () => {
     expect(within(container).getByText('Requests:')).toBeTruthy()
   })
 
+  it('uses the chart width for a single-period tooltip and leaves both numbers visible', async () => {
+    const { container } = await chart(models.slice(0, 1))
+    const chartArea = container.querySelector('svg')!.parentElement!
+    vi.spyOn(chartArea, 'getBoundingClientRect').mockReturnValue({ left: 0, right: 280, width: 280 } as DOMRect)
+    fireEvent.pointerMove(container.querySelector('rect[fill="transparent"]')!, { clientX: 140 })
+    const tooltip = container.querySelector<HTMLElement>('.chart-tip')!
+    expect(tooltip.style.maxWidth).toBe('264px')
+    expect(getComputedStyle(tooltip).overflow).not.toMatch(/hidden|clip/)
+    const model = within(tooltip).getByText('claude-one')
+    expect(model.nextElementSibling?.textContent).toBe('100')
+    expect(model.nextElementSibling?.nextElementSibling?.textContent).toMatch(/^[$]/)
+  })
+
   it('shows each model through eight and does not pool unknown models', async () => {
     const { container } = await chart(models.slice(1))
     expect(within(container).getByText('mystery')).toBeTruthy()

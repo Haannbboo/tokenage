@@ -544,6 +544,51 @@ def test_logout_removes_credentials(monkeypatch, capsys):
     assert "Not signed in" in capsys.readouterr().err
 
 
+def test_logout_purges_the_spool_after_a_failed_unlink_and_while_signed_out(
+    monkeypatch, capsys
+):
+    from client import otlp_spool
+
+    auth.save_credentials(
+        {
+            "server_url": "https://srv.example",
+            "otlp_logs_endpoint": "https://srv.example/v1/logs",
+        }
+    )
+    directory = otlp_spool.spool_dir()
+    directory.mkdir(parents=True)
+    stuck = directory / "stuck.json"
+    stuck.write_text("{}")
+    real_unlink = Path.unlink
+    failing = {"on": True}
+
+    def unlink(self, missing_ok=False):
+        if failing["on"] and self == stuck:
+            raise OSError("busy")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    cleaned: list[str | None] = []
+    monkeypatch.setattr(
+        setup,
+        "disable_agents",
+        lambda *, expected_endpoint: (
+            cleaned.append(expected_endpoint) or setup.DisableResult()
+        ),
+    )
+
+    # A stuck spool file neither aborts logout nor prevents agent cleanup.
+    assert auth.logout(keep_agents=False) == 0
+    assert cleaned == ["https://srv.example/v1/logs"]
+    assert stuck.exists()
+    assert "spooled usage" in capsys.readouterr().err
+
+    # The leftover is retried, even now that the credentials are gone.
+    failing["on"] = False
+    assert auth.logout(keep_agents=False) == 1
+    assert not stuck.exists()
+
+
 def test_logout_keep_agents_names_the_collector_not_the_api(capsys):
     auth.save_credentials(
         {

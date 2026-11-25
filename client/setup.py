@@ -22,6 +22,7 @@ import yaml
 from client.agents import (
     DONE,
     SKIPPED,
+    agy,
     claude,
     codex,
     kilo,
@@ -30,7 +31,13 @@ from client.agents import (
 )
 from client.paths import PACKAGE_ROOT, client_config_path, display_endpoint
 
-AGENT_MODULES = {"codex": codex, "claude": claude, "opencode": opencode, "kilo": kilo}
+AGENT_MODULES = {
+    "codex": codex,
+    "claude": claude,
+    "opencode": opencode,
+    "kilo": kilo,
+    "agy": agy,
+}
 
 PLUGIN_SUFFIX = {name: plugin.tracker_suffixes(name) for name in ("opencode", "kilo")}
 
@@ -47,6 +54,7 @@ def agent_targets() -> dict[str, str]:
         "claude": str(home / ".claude" / "settings.json"),
         "opencode": str(PACKAGE_ROOT),
         "kilo": str(PACKAGE_ROOT),
+        "agy": str(home / ".gemini" / "config" / "plugins" / "tokenage"),
     }
 
 
@@ -66,6 +74,15 @@ def agent_path(name: str) -> str | None:
         # which a background service never sources.
         fallback = Path.home() / ".kilo" / "bin" / "kilo"
         path = str(fallback) if fallback.exists() else None
+    if path is None and name == "agy":
+        # Same for Antigravity's installer locations.
+        home = Path.home()
+        for fallback in (
+            home / ".local" / "bin" / "agy",
+            home / ".gemini" / "antigravity-cli" / "bin" / "agy",
+        ):
+            if fallback.is_file() and os.access(fallback, os.X_OK):
+                return str(fallback)
     return path
 
 
@@ -266,6 +283,14 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
     for name, path in plugin_configs().items():
         endpoint = _plugin_endpoint(_read_json(path), PLUGIN_SUFFIX[name])
         states[name] = _health(endpoint is not None, endpoint, expected_endpoint)
+    # The plugin holds no endpoint: its hooks spool for whichever collector the
+    # client is signed in to, so an enabled plugin is wired for this one.
+    agy_configured = agy.state(agent_targets()["agy"])
+    states["agy"] = _health(
+        agy_configured,
+        expected_endpoint if agy_configured else None,
+        expected_endpoint,
+    )
     saved = chosen_agents()
     if saved is not None:
         for name in installed_agents():
@@ -295,14 +320,22 @@ def wire_agents(
 
 
 def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
-    """Remove only this collector's wiring from detected agents outside the pick."""
+    """Remove owned wiring from detected agents outside the pick.
+
+    Antigravity's plugin is always swept: its target is known even when the
+    executable is not on PATH, and agy.disable only removes what it owns.
+    """
     targets = agent_targets()
     stopped = []
     states = read_agent_states(expected_endpoint)
-    for name in installed_agents():
-        if (
-            name not in chosen
-            and states[name]["configured_endpoint"] == expected_endpoint
+    detected = installed_agents()
+    if "agy" not in detected:
+        detected.append("agy")
+    for name in detected:
+        plugin_target = Path(targets[name])
+        if name not in chosen and (
+            (name == "agy" and (plugin_target.exists() or plugin_target.is_symlink()))
+            or states[name]["configured_endpoint"] == expected_endpoint
         ):
             code = AGENT_MODULES[name].disable(targets[name], expected_endpoint)
             if code == DONE:
@@ -334,8 +367,11 @@ def disable_agents(*, expected_endpoint: str | None = None) -> DisableResult:
             "warning: collector unknown; telemetry settings left unchanged",
             file=sys.stderr,
         )
+    if "agy" not in agents:
+        agents.append("agy")
+    targets = agent_targets()
     for name in agents:
-        code = AGENT_MODULES[name].disable(agent_targets()[name], expected_endpoint)
+        code = AGENT_MODULES[name].disable(targets[name], expected_endpoint)
         if code == DONE:
             outcome.removed.append(name)
         else:
@@ -350,25 +386,39 @@ EXIT_NOT_SIGNED_IN = 3
 def run_setup(*, disable: bool) -> int:
     """``tokenage setup`` — wire, or un-wire, the agents found on this machine."""
     if disable:
-        from client.event_spool import clear_spool
+        from client.event_spool import clear_spool as clear_events
+        from client.otlp_spool import clear_spool as clear_otlp
+
+        def clear_spool() -> bool:
+            clear_events()
+            return clear_otlp()
 
     agents = installed_agents()
-    if not agents:
-        if disable:
-            clear_spool()
+    if not agents and not disable:
         print("No tracked agents detected; nothing to wire.")
         return 0
-    expected = intended_endpoint()
+    try:
+        expected = intended_endpoint()
+    except ValueError:
+        # Unreadable credentials mean the collector is unknown, not that
+        # disable should abort before removing endpoint-independent wiring.
+        if not disable:
+            raise
+        expected = None
     if disable:
         outcome = disable_agents(expected_endpoint=expected)
-        clear_spool()
+        if not clear_spool():
+            print(
+                "  warning   could not purge all spooled usage; it will retry",
+                file=sys.stderr,
+            )
         if outcome.removed:
             print("  un-wired  " + ", ".join(outcome.removed))
         elif not outcome.failed:
             print("No matching telemetry removed; agent settings left unchanged.")
         if outcome.failed:
             print("  un-wiring failed: " + ", ".join(outcome.failed), file=sys.stderr)
-        return 1 if outcome.failed or not expected else 0
+        return 1 if outcome.failed or (agents and not expected) else 0
 
     # A login made before the client recorded the collector needs one lookup
     # against the server; the answer is then remembered for later commands.

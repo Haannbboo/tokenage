@@ -124,6 +124,27 @@ def test_setup_disable_removes_only_our_keys(machine: Path, capsys) -> None:
     assert remaining == {"model": "opus", "env": {"MY_OWN": "keep"}}
 
 
+@pytest.mark.parametrize("other_agent_detected", [False, True])
+def test_setup_disable_removes_owned_agy_without_its_executable(
+    machine, monkeypatch, other_agent_detected
+):
+    _sign_in(machine)
+    target = Path(setup.agent_targets()["agy"])
+    assert setup.wire_agents(logs_endpoint=ENDPOINT, token="test", agents=["agy"]) == [
+        "agy"
+    ]
+    monkeypatch.setattr(
+        setup.shutil,
+        "which",
+        lambda name: (
+            "/usr/bin/claude" if other_agent_detected and name == "claude" else None
+        ),
+    )
+    assert setup.agent_path("agy") is None
+    assert setup.run_setup(disable=True) == 0
+    assert not target.exists()
+
+
 def test_setup_disable_leaves_a_foreign_collector_alone(machine: Path, capsys) -> None:
     _sign_in(machine)
     settings = machine / ".claude" / "settings.json"
@@ -508,6 +529,53 @@ def test_health_without_saved_choice_preserves_off_path_agent_state(
     state = setup.read_agent_states(ENDPOINT)["claude"]
     assert state["status"] == ("ready" if wired else "missing_config")
     assert state["endpoint_matches"] is wired
+
+
+def test_stop_untracked_agents_removes_the_disabled_agy_plugin(machine, monkeypatch):
+    target = Path(setup.agent_targets()["agy"])
+    assert setup.wire_agents(logs_endpoint=ENDPOINT, token="test", agents=["agy"]) == [
+        "agy"
+    ]
+    (target.parent.parent / "config.json").write_text(
+        json.dumps({"plugins": {"tokenage": {"enabled": False}}})
+    )
+    monkeypatch.setattr(
+        setup.shutil, "which", lambda name: "/usr/bin/agy" if name == "agy" else None
+    )
+    assert setup.read_agent_states(ENDPOINT)["agy"]["configured_endpoint"] is None
+    setup.stop_untracked_agents([], ENDPOINT)
+    assert not target.exists()
+
+
+def test_stop_untracked_agents_sweeps_agy_plugin_without_the_executable(machine):
+    target = Path(setup.agent_targets()["agy"])
+    assert setup.wire_agents(logs_endpoint=ENDPOINT, token="test", agents=["agy"]) == [
+        "agy"
+    ]
+    assert "agy" not in setup.installed_agents()  # No agy on PATH in this fixture.
+    setup.stop_untracked_agents([], ENDPOINT)
+    assert not target.exists()
+
+
+def test_disable_with_unreadable_credentials_still_unwires_owned_agy(machine, capsys):
+    from client import otlp_spool
+
+    target = Path(setup.agent_targets()["agy"])
+    assert setup.wire_agents(logs_endpoint=ENDPOINT, token="test", agents=["agy"]) == [
+        "agy"
+    ]
+    spool = otlp_spool.spool_dir()
+    spool.mkdir(parents=True)
+    (spool / "leftover.json").write_text('{"resourceLogs":[]}')
+    credentials = machine / ".tokenage" / "credentials.json"
+    credentials.parent.mkdir(parents=True, exist_ok=True)
+    credentials.write_text("{not json")
+
+    # Malformed credentials mean an unknown collector, not an aborted disable.
+    assert setup.run_setup(disable=True) == 1
+    assert not target.exists()
+    assert list(spool.iterdir()) == []
+    assert "collector unknown" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("endpoint", [None, "https://other.example/v1/logs"])

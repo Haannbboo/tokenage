@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
@@ -59,6 +60,7 @@ def record_usage(
     base_url_source: str | None = None,
     effort: str | None = None,
     tool_calls: Sequence[tuple[str, str]] = (),
+    idempotency_key: str | None = None,
     session: Session,
 ) -> Usage | None:
     """Record a single LLM usage event. Returns the Usage object, or None if skipped.
@@ -67,6 +69,11 @@ def record_usage(
     itself (the proxy path); they are stored with the row in one transaction.
     Repeated OTLP events return None so callers skip tools and follow-up work.
     Callers that learn about tool calls later use ``record_tool_call``.
+
+    *idempotency_key* makes the usage row's primary key deterministic for a
+    producer that has a stable per-event identity (agy's ``message.id``), so a
+    replay is deduplicated exactly and distinct events with identical token
+    counts never collapse into one another.
     """
     # Skip if successful and no token counts are available (None or zero).
     if status == 200 and not (
@@ -77,47 +84,63 @@ def record_usage(
     provider = normalize_provider_name(provider)
     model = normalize_model_name(model)
     usage_ts = ts if ts is not None else time.time_ns() // 1000
-
-    # Repeated OTLP events are dropped without follow-up work.
-    # Proxy and OTLP are independent collection paths for the same agent;
-    # either can land first, so check for a same-shaped row already recorded
-    # by the other path, enrich it, and return it instead of inserting a
-    # duplicate (the caller can still attach tool calls to its id).
-    match = merge_duplicate_usage(
-        client_source=client_source,
-        is_otlp=(endpoint == "otlp"),
-        model=model,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        cached_tokens=cached_tokens,
-        total_tokens=total_tokens,
-        cache_creation_tokens=cache_creation_tokens,
-        reasoning_tokens=reasoning_tokens,
-        tool_tokens=tool_tokens,
-        latency_ms=latency_ms,
-        status=status,
-        ts=usage_ts,
-        session_id=session_id,
-        effort=effort,
-        user_id=user_id,
-        device_id=device_id,
-        session=session,
-    )
-    if match is not None:
-        duplicate, repeated = match
-        if repeated:
-            return None
-        for tool_use_id, tool_name in tool_calls:
-            record_tool_call(
-                tool_use_id=tool_use_id,
-                usage_id=duplicate.id,
-                tool_name=tool_name,
-                user_id=user_id,
-                client_source=client_source,
-                ts=duplicate.ts // 1000,  # ToolCall.ts is milliseconds
-                session=session,
+    usage_id = (
+        str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"{user_id}\0{device_id}\0{session_id}\0{idempotency_key}",
             )
-        return duplicate
+        )
+        if idempotency_key is not None
+        else None
+    )
+
+    if usage_id is not None:
+        # The key is the identity: a replay maps to the same row even when its
+        # fallback timestamp changed, and two distinct steps never share one.
+        if session.get(Usage, usage_id) is not None:
+            return None
+    else:
+        # Repeated OTLP events are dropped without follow-up work.
+        # Proxy and OTLP are independent collection paths for the same agent;
+        # either can land first, so check for a same-shaped row already recorded
+        # by the other path, enrich it, and return it instead of inserting a
+        # duplicate (the caller can still attach tool calls to its id).
+        match = merge_duplicate_usage(
+            client_source=client_source,
+            is_otlp=(endpoint == "otlp"),
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            total_tokens=total_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            reasoning_tokens=reasoning_tokens,
+            tool_tokens=tool_tokens,
+            latency_ms=latency_ms,
+            status=status,
+            ts=usage_ts,
+            session_id=session_id,
+            effort=effort,
+            user_id=user_id,
+            device_id=device_id,
+            session=session,
+        )
+        if match is not None:
+            duplicate, repeated = match
+            if repeated:
+                return None
+            for tool_use_id, tool_name in tool_calls:
+                record_tool_call(
+                    tool_use_id=tool_use_id,
+                    usage_id=duplicate.id,
+                    tool_name=tool_name,
+                    user_id=user_id,
+                    client_source=client_source,
+                    ts=duplicate.ts // 1000,  # ToolCall.ts is milliseconds
+                    session=session,
+                )
+            return duplicate
 
     # ponytail: one overrides query per recorded row; cache per user if it shows up.
     overrides = load_model_price_overrides(user_id=user_id, session=session)
@@ -143,6 +166,7 @@ def record_usage(
     snapshot_id = _record_price_snapshot(resolved, model, usage_ts, session)
 
     usage = Usage(
+        **({"id": usage_id} if usage_id is not None else {}),
         ts=usage_ts,
         provider=provider,
         model=model,
@@ -167,6 +191,29 @@ def record_usage(
         price_snapshot_id=snapshot_id,
         **costs,
     )
+    if usage_id is None:
+        _persist_usage(usage, tool_calls, user_id, client_source, usage_ts, session)
+    else:
+        try:
+            with session.begin_nested():
+                _persist_usage(
+                    usage, tool_calls, user_id, client_source, usage_ts, session
+                )
+        except IntegrityError:
+            # A concurrent replay of the same event won the primary-key insert.
+            return None
+    metrics.stage_usage(session, client_source)
+    return usage
+
+
+def _persist_usage(
+    usage: Usage,
+    tool_calls: Sequence[tuple[str, str]],
+    user_id: str,
+    client_source: str | None,
+    usage_ts: int,
+    session: Session,
+) -> None:
     log_usage(
         usage,
         session=session,
@@ -181,8 +228,6 @@ def record_usage(
             for tool_use_id, tool_name in tool_calls
         ],
     )
-    metrics.stage_usage(session, client_source)
-    return usage
 
 
 def _record_price_snapshot(

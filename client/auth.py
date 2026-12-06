@@ -537,6 +537,7 @@ def _revoke_logout_device(credentials: dict[str, Any]) -> bool:
 
 
 def logout(*, keep_agents: bool) -> int:
+    from client.otlp_spool import clear_spool
     from client.setup import disable_agents
 
     credentials = load_credentials()
@@ -545,6 +546,14 @@ def logout(*, keep_agents: bool) -> int:
     # these agent files were pointing at and leaves anyone else's alone.
     collector = previous.get("otlp_logs_endpoint")
     revoked = credentials is not None and _revoke_logout_device(credentials)
+    # Usage spooled under this login is never sent after it. Purge before the
+    # credentials go so a later logout can finish it even when already signed
+    # out, and an unlink failure never aborts agent cleanup.
+    if not clear_spool():
+        print(
+            "  warning   could not purge all spooled usage; it will retry",
+            file=sys.stderr,
+        )
     if not clear_credentials():
         print("Not signed in; nothing to remove.", file=sys.stderr)
         return 1

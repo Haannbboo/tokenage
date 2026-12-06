@@ -4,7 +4,7 @@
 
 **面向命令行 LLM Agent 的本地优先可观测性工具。**
 
-`tokenage` 用来查看你的 coding agents 到底在干什么：请求记录、token 使用量、费用估算、延迟、TTFT、模型、来源和 session ID。支持 **Claude Code**、**Codex**、**OpenCode**、**Kilo Code**，也支持 OpenAI/Anthropic 兼容流量。
+`tokenage` 用来查看你的 coding agents 到底在干什么：请求记录、token 使用量、费用估算、延迟、TTFT、模型、来源和 session ID。支持 **Claude Code**、**Codex**、**OpenCode**、**Kilo Code** 和 **Antigravity**，也支持 OpenAI/Anthropic 兼容流量。
 
 它适合那些本地同时跑多个 LLM Agent、又想在一个地方回答这些问题的人：
 
@@ -17,7 +17,7 @@
 
 ## 它能做什么
 
-- **追踪常见 coding agents**：通过本地 OTLP telemetry 追踪 Claude Code、Codex、OpenCode 和 Kilo Code。
+- **追踪常见 coding agents**：通过本地 OTLP telemetry 追踪 Claude Code、Codex、OpenCode、Kilo Code 和 Antigravity。
 - **追踪 OpenAI/Anthropic 兼容客户端**：通过运行在客户端服务里的可选本地 proxy 转发并记录请求。
 - **提供 Dashboard**：查看使用量、费用、延迟、模型、来源、请求日志、setup health 和 first-event onboarding。
 - **输出命令级摘要**：用 `tokenage` 跑 agent，结束后打印这次运行的使用量。
@@ -29,7 +29,7 @@
 `tokenage` 有两条互补的数据采集路径：
 
 ```text
-Claude Code / Codex / OpenCode / Kilo Code
+Claude Code / Codex / OpenCode / Kilo Code / Antigravity
         │
         │ OTLP telemetry
         ▼
@@ -57,7 +57,7 @@ Agent telemetry 更适合拿到 session、tool/reasoning metadata 等 agent-spec
 - macOS 或 Linux shell 环境
 - Python 3.13，或者可用的 `uv` 让安装脚本创建环境
 - Node.js 18+，用于构建和提供 Dashboard
-- 可选：本地已安装 `claude`、`codex`、`opencode` 或 `kilo`
+- 可选：本地已安装 `claude`、`codex`、`opencode`、`kilo` 或 `agy`
 
 ### 1. 安装
 

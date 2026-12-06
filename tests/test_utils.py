@@ -34,6 +34,7 @@ def test_normalize_provider_name():
     assert normalize_provider_name("notminimax") == "notminimax"
     assert normalize_provider_name("minimaxgateway") == "minimaxgateway"
     assert normalize_provider_name("My-Custom-Provider") == "my-custom-provider"
+    assert normalize_provider_name("custom") == "custom"  # A privacy bucket.
     assert normalize_provider_name(" OpenAI ") == "openai"
     assert normalize_provider_name("") == ""
 

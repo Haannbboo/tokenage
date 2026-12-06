@@ -26,9 +26,11 @@ from client.agents import (
     claude,
     codex,
     kilo,
+    mcode,
     opencode,
     plugin,
 )
+from client.mcode_hooks import ledger_supported, plugin_disabled
 from client.paths import PACKAGE_ROOT, client_config_path, display_endpoint
 
 AGENT_MODULES = {
@@ -37,7 +39,11 @@ AGENT_MODULES = {
     "opencode": opencode,
     "kilo": kilo,
     "agy": agy,
+    "mcode": mcode,
 }
+# Plugins in a known directory: swept on disable even when the command is not
+# on PATH, since their modules only remove what they own.
+PLUGIN_AGENTS = ("agy", "mcode")
 
 PLUGIN_SUFFIX = {name: plugin.tracker_suffixes(name) for name in ("opencode", "kilo")}
 
@@ -55,6 +61,7 @@ def agent_targets() -> dict[str, str]:
         "opencode": str(PACKAGE_ROOT),
         "kilo": str(PACKAGE_ROOT),
         "agy": str(home / ".gemini" / "config" / "plugins" / "tokenage"),
+        "mcode": str(mcode.default_data_dir() / "plugins" / mcode.PLUGIN_NAME),
     }
 
 
@@ -83,6 +90,10 @@ def agent_path(name: str) -> str | None:
         ):
             if fallback.is_file() and os.access(fallback, os.X_OK):
                 return str(fallback)
+    if path is None and name == "mcode":
+        fallback = Path.home() / ".minimax-code" / "bin" / "mcode"
+        if fallback.is_file() and os.access(fallback, os.X_OK):
+            return str(fallback)
     return path
 
 
@@ -291,6 +302,19 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
         expected_endpoint if agy_configured else None,
         expected_endpoint,
     )
+    target = Path(agent_targets()["mcode"])
+    mcode_configured = mcode.state(target)
+    states["mcode"] = _health(
+        mcode_configured,
+        expected_endpoint if mcode_configured else None,
+        expected_endpoint,
+    )
+    if mcode_configured and plugin_disabled(target.parent.parent, target):
+        # Turned off in mcode, which only `mcode plugin enable` undoes.
+        states["mcode"].update(status="plugin_disabled", endpoint_matches=False)
+    elif mcode_configured and ledger_supported(target.parent.parent) is False:
+        # Installed, but this mcode keeps usage where the hooks cannot read it.
+        states["mcode"].update(status="unsupported", endpoint_matches=False)
     saved = chosen_agents()
     if saved is not None:
         for name in installed_agents():
@@ -322,19 +346,22 @@ def wire_agents(
 def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
     """Remove owned wiring from detected agents outside the pick.
 
-    Antigravity's plugin is always swept: its target is known even when the
-    executable is not on PATH, and agy.disable only removes what it owns.
+    Plugin agents are always swept: see PLUGIN_AGENTS.
     """
     targets = agent_targets()
     stopped = []
     states = read_agent_states(expected_endpoint)
     detected = installed_agents()
-    if "agy" not in detected:
-        detected.append("agy")
+    detected += [name for name in PLUGIN_AGENTS if name not in detected]
     for name in detected:
-        plugin_target = Path(targets[name])
+        plugin_targets = [Path(targets[name])]
+        if name == "mcode" and (saved := mcode.saved_plugin()):
+            plugin_targets.append(saved)  # disable sweeps it too.
         if name not in chosen and (
-            (name == "agy" and (plugin_target.exists() or plugin_target.is_symlink()))
+            (
+                name in PLUGIN_AGENTS
+                and any(path.exists() or path.is_symlink() for path in plugin_targets)
+            )
             or states[name]["configured_endpoint"] == expected_endpoint
         ):
             code = AGENT_MODULES[name].disable(targets[name], expected_endpoint)
@@ -367,8 +394,7 @@ def disable_agents(*, expected_endpoint: str | None = None) -> DisableResult:
             "warning: collector unknown; telemetry settings left unchanged",
             file=sys.stderr,
         )
-    if "agy" not in agents:
-        agents.append("agy")
+    agents += [name for name in PLUGIN_AGENTS if name not in agents]
     targets = agent_targets()
     for name in agents:
         code = AGENT_MODULES[name].disable(targets[name], expected_endpoint)

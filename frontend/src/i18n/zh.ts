@@ -300,6 +300,8 @@ export const zh: Record<string, string> = {
   'Configured endpoint': '已配置端点',
   'Missing config': '缺少配置',
   'Wrong endpoint': '端点错误',
+  'Unsupported version': '版本不受支持',
+  'Plugin disabled': '插件已停用',
   'Agent': 'Agent',
   'Configured': '已配置',
 

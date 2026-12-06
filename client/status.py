@@ -64,14 +64,18 @@ def is_healthy(data: dict[str, Any]) -> bool:
 def _fix_hint(data: dict[str, Any]) -> str | None:
     if not data["account"]["signed_in"]:
         return "run tokenage login --server <url>"
-    if any(
-        agent["detected"]
+    broken = [
+        agent["status"]
+        for agent in _agents(data)
+        if agent["detected"]
         and agent["status"] != "not_tracked"
         and agent["endpoint_matches"] is not True
-        for agent in _agents(data)
-    ):
-        return "run tokenage setup"
-    return None
+    ]
+    if broken and all(status == "unsupported" for status in broken):
+        return "run tokenage update"  # setup cannot fix a schema mismatch.
+    if broken and all(status == "plugin_disabled" for status in broken):
+        return "run `mcode plugin enable tokenage`"  # Nor mcode's own switch.
+    return "run tokenage setup" if broken else None
 
 
 def render(data: dict[str, Any]) -> str:
@@ -127,7 +131,13 @@ def render(data: dict[str, Any]) -> str:
     if wrong:
         for agent in wrong:
             detail = (
-                f"→ {agent['endpoint']} (wrong collector)"
+                "installed, but this version keeps usage where tokenage cannot "
+                "read it; update tokenage"
+                if agent["status"] == "unsupported"
+                else "plugin disabled in MiniMax Code; run `mcode plugin enable "
+                "tokenage`"
+                if agent["status"] == "plugin_disabled"
+                else f"→ {agent['endpoint']} (wrong collector)"
                 if agent["configured"]
                 else "needs configuration; run setup to check the file"
             )

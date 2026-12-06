@@ -551,6 +551,7 @@ def test_invocation_with_tools_emits_one_payload(tmp_path, monkeypatch, capsys, 
     run("pre-invocation", base(invocationNum=0, initialNumSteps=0), monkeypatch, capsys)
     assert state()["pending_invocation"] == {
         "invocation_num": 0,
+        "initial_num_steps": 0,
         "started_at_ms": start,
         "first_tool_ts_ms": None,
         "first_tool_step_index": None,
@@ -845,7 +846,7 @@ def test_flush_fallback_leaves_step_indexed_tools_pending(
     tmp_path, monkeypatch, capsys
 ):
     run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
-    run("pre-tool-use", base(**tool("indexed", "Read"), stepIdx=4), monkeypatch, capsys)
+    run("pre-tool-use", base(**tool("indexed", "Edit"), stepIdx=5), monkeypatch, capsys)
     run("pre-tool-use", base(**tool("plain", "Read")), monkeypatch, capsys)
     transcript = write_transcript(tmp_path, [planner(1, ["Read"])])
     run("stop", base(transcript), monkeypatch, capsys)
@@ -855,12 +856,16 @@ def test_flush_fallback_leaves_step_indexed_tools_pending(
     (pending,) = state()["pending_tools"]
     assert (pending["call_id"], pending["tool_name"], pending["step_index"]) == (
         call_digest("indexed"),
-        "Read",
-        4,
+        "Edit",
+        5,
     )
     assert pending["duration_ms"] is None
 
-    append(transcript, planner(4, ["Read"]))
+    append(
+        transcript,
+        planner(4, ["Edit"]),
+        {"type": "GENERIC", "step_index": 5, "status": "DONE"},
+    )
     run("stop", base(transcript), monkeypatch, capsys)
     assert f"{CONVERSATION}:4" in {
         r["message.id"] for payload in spooled() for r in records(payload)
@@ -868,12 +873,148 @@ def test_flush_fallback_leaves_step_indexed_tools_pending(
     assert [r["call_id"] for r in records(spooled()[-1]) if "call_id" in r] == [
         call_digest("indexed")
     ]
+    assert state()["pending_tools"] == []
 
 
-def test_latency_is_omitted_when_the_first_tool_step_is_ambiguous(
+def test_realistic_transcript_pairs_tools_and_latency_by_owning_step(
+    tmp_path, monkeypatch, capsys, clock
+):
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 850
+    run(
+        "pre-tool-use",
+        base(**tool("call-1", "run_command"), stepIdx=2),
+        monkeypatch,
+        capsys,
+    )
+    clock["ms"] += 120
+    run(
+        "post-tool-use",
+        base(**tool("call-1", "run_command"), stepIdx=2),
+        monkeypatch,
+        capsys,
+    )
+    clock["ms"] += 50
+    run(
+        "pre-tool-use",
+        base(**tool("call-2", "read_file"), stepIdx=3),
+        monkeypatch,
+        capsys,
+    )
+    clock["ms"] += 35
+    run(
+        "post-tool-use",
+        base(**tool("call-2", "read_file"), stepIdx=3),
+        monkeypatch,
+        capsys,
+    )
+    transcript = write_transcript(
+        tmp_path,
+        [
+            {"type": "USER_INPUT", "step_index": 0},
+            planner(1, ["run_command", "read_file"]),
+            {"type": "GENERIC", "step_index": 2, "status": "DONE"},
+            {"type": "GENERIC", "step_index": 3, "status": "DONE"},
+            planner(4),
+        ],
+    )
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+
+    first_records = records(spooled()[0])
+    tool_decisions = [r for r in first_records if "call_id" in r]
+    assert [
+        (r["message.id"], r["tool_name"], r["call_id"], r.get("duration_ms"))
+        for r in tool_decisions
+    ] == [
+        (f"{CONVERSATION}:1", "run_command", call_digest("call-1"), "120"),
+        (f"{CONVERSATION}:1", "read_file", call_digest("call-2"), "35"),
+    ]
+    completions = {
+        r["message.id"]: r.get("duration_ms")
+        for r in first_records
+        if "call_id" not in r
+    }
+    assert completions == {
+        f"{CONVERSATION}:1": "850",
+        f"{CONVERSATION}:4": None,
+    }
+    assert state()["pending_tools"] == []
+
+    # A later invocation on the same transcript pairs stepIdx 7 with step 6.
+    run("pre-invocation", base(initialNumSteps=5), monkeypatch, capsys)
+    clock["ms"] += 420
+    run(
+        "pre-tool-use",
+        base(**tool("call-3", "grep_search"), stepIdx=7),
+        monkeypatch,
+        capsys,
+    )
+    clock["ms"] += 80
+    run(
+        "post-tool-use",
+        base(**tool("call-3", "grep_search"), stepIdx=7),
+        monkeypatch,
+        capsys,
+    )
+    append(
+        transcript,
+        {"type": "USER_INPUT", "step_index": 5},
+        planner(6, ["grep_search"]),
+        {"type": "GENERIC", "step_index": 7, "status": "DONE"},
+        planner(8),
+    )
+    run("stop", base(transcript), monkeypatch, capsys)
+
+    second_records = records(spooled()[-1])
+    assert [
+        (r["message.id"], r["tool_name"], r["call_id"], r.get("duration_ms"))
+        for r in second_records
+        if "call_id" in r
+    ] == [(f"{CONVERSATION}:6", "grep_search", call_digest("call-3"), "80")]
+    assert {
+        r["message.id"]: r.get("duration_ms")
+        for r in second_records
+        if "call_id" not in r
+    } == {
+        f"{CONVERSATION}:6": "420",
+        f"{CONVERSATION}:8": None,
+    }
+    assert state()["pending_tools"] == []
+
+
+def test_flush_drops_stale_and_unmatched_indexed_tools_at_or_before_last_step(
     tmp_path, monkeypatch, capsys
 ):
     run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    run("pre-tool-use", base(**tool("stale", "Read"), stepIdx=0), monkeypatch, capsys)
+    run(
+        "pre-tool-use",
+        base(**tool("unmatched", "Other"), stepIdx=2),
+        monkeypatch,
+        capsys,
+    )
+    transcript = write_transcript(
+        tmp_path,
+        [
+            {"type": "USER_INPUT", "step_index": 0},
+            planner(1, ["Read"]),
+            {"type": "GENERIC", "step_index": 2, "status": "DONE"},
+            planner(4),
+        ],
+    )
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+    tool_decisions = [r for r in records(spooled()[0]) if "call_id" in r]
+    # Stale stepIdx=0 never attaches to step 1 (step 1 gets synthetic id),
+    # and both stepIdx=0 and unmatched stepIdx=2 are dropped (<= last step 4).
+    assert [r["call_id"] for r in tool_decisions] == [call_digest("1:0")]
+    assert state()["pending_tools"] == []
+
+
+def test_latency_is_omitted_when_the_first_tool_step_is_ambiguous(
+    tmp_path, monkeypatch, capsys, clock
+):
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 750
     run("pre-tool-use", base(**tool("a", "Read")), monkeypatch, capsys)
     transcript = write_transcript(
         tmp_path, [planner(1, ["Read"]), planner(2, ["Read"])]
@@ -882,8 +1023,705 @@ def test_latency_is_omitted_when_the_first_tool_step_is_ambiguous(
     completions = [
         r for payload in spooled() for r in records(payload) if "call_id" not in r
     ]
-    assert len(completions) == 2
-    assert all("duration_ms" not in record for record in completions)
+    assert [r["message.id"] for r in completions] == [
+        f"{CONVERSATION}:1",
+        f"{CONVERSATION}:2",
+    ]
+    assert all("duration_ms" not in r for r in completions)
+
+
+def test_unindexed_latency_not_attributed_across_invocations(
+    tmp_path, monkeypatch, capsys, clock
+):
+    transcript = write_transcript(tmp_path, [])
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 700
+    run("pre-tool-use", base(**tool("inv1", "Read")), monkeypatch, capsys)
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+    assert spooled() == []
+
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 300
+    run("pre-tool-use", base(**tool("inv2", "Read")), monkeypatch, capsys)
+    append(transcript, planner(1, ["Read"]), planner(4, ["Read"]))
+    run("stop", base(transcript), monkeypatch, capsys)
+    completions = [
+        r for payload in spooled() for r in records(payload) if "call_id" not in r
+    ]
+    assert [r["message.id"] for r in completions] == [
+        f"{CONVERSATION}:1",
+        f"{CONVERSATION}:4",
+    ]
+    assert all("duration_ms" not in r for r in completions)
+
+
+def test_latency_without_step_idx_skips_leading_toolless_step(
+    tmp_path, monkeypatch, capsys, clock
+):
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 640
+    run("pre-tool-use", base(**tool("a", "Read")), monkeypatch, capsys)
+    transcript = write_transcript(
+        tmp_path, [planner(1), planner(2, ["Read"]), planner(3)]
+    )
+    run("stop", base(transcript), monkeypatch, capsys)
+    first, second, third = [
+        r for payload in spooled() for r in records(payload) if "call_id" not in r
+    ]
+    assert "duration_ms" not in first
+    assert second["message.id"] == f"{CONVERSATION}:2"
+    assert second["duration_ms"] == "640"
+    assert "duration_ms" not in third
+
+
+@pytest.mark.parametrize("not_done_row", [False, True])
+def test_stranded_indexed_tool_does_not_map_to_earlier_row_and_retries_identically(
+    tmp_path, monkeypatch, capsys, clock, not_done_row
+):
+    initial_rows = [planner(1, ["Read"])]
+    if not_done_row:
+        initial_rows.extend(
+            [
+                planner(4, ["Read"], status="RUNNING"),
+                {"type": "GENERIC", "step_index": 5, "status": "DONE"},
+            ]
+        )
+    transcript = write_transcript(tmp_path, initial_rows)
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 100
+    run("pre-tool-use", base(**tool("tool-4", "Read"), stepIdx=5), monkeypatch, capsys)
+    clock["ms"] += 25
+    run(
+        "post-tool-use",
+        base(**tool("tool-4", "Read"), stepIdx=5),
+        monkeypatch,
+        capsys,
+    )
+
+    with monkeypatch.context() as interrupted:
+        write = agy_hooks._write_atomic
+
+        def fail_state(path, value):
+            if path.parent == agy_hooks.state_dir():
+                raise TimeoutError
+            write(path, value)
+
+        interrupted.setattr(agy_hooks, "_write_atomic", fail_state)
+        run("post-invocation", base(transcript), monkeypatch, capsys)
+
+    new_rows = [planner(4, ["Read"])]
+    if not not_done_row:
+        new_rows.append({"type": "GENERIC", "step_index": 5, "status": "DONE"})
+    append(transcript, *new_rows)
+    run("stop", base(transcript), monkeypatch, capsys)
+
+    attempt1, attempt2 = [records(payload) for payload in spooled()]
+    step1_a1 = [r for r in attempt1 if r["message.id"] == f"{CONVERSATION}:1"]
+    step1_a2 = [r for r in attempt2 if r["message.id"] == f"{CONVERSATION}:1"]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step1_a1
+    ] == [
+        ("agy.tool_decision", call_digest("1:0"), None),
+        ("agy.invocation_completed", None, None),
+    ]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step1_a2
+    ] == [
+        ("agy.tool_decision", call_digest("1:0"), None),
+        ("agy.invocation_completed", None, None),
+    ]
+
+    step4_a2 = [r for r in attempt2 if r["message.id"] == f"{CONVERSATION}:4"]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step4_a2
+    ] == [
+        ("agy.tool_decision", call_digest("tool-4"), "25"),
+        ("agy.invocation_completed", None, "100"),
+    ]
+    assert state()["pending_tools"] == []
+    assert state()["pending_invocation"] is None
+
+
+def test_running_planner_keeps_its_tool_rows_readable(
+    tmp_path, monkeypatch, capsys, clock
+):
+    # Planner 4 is still RUNNING when PostInvocation reads the whole file
+    # (including its GENERIC 5); the cursor must not pass it.
+    row1 = planner(1)
+    transcript = write_transcript(
+        tmp_path,
+        [
+            row1,
+            planner(4, ["Edit"], status="RUNNING"),
+            {"type": "GENERIC", "step_index": 5, "status": "DONE"},
+        ],
+    )
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 100
+    run("pre-tool-use", base(**tool("edit", "Edit"), stepIdx=5), monkeypatch, capsys)
+    clock["ms"] += 25
+    run("post-tool-use", base(**tool("edit", "Edit"), stepIdx=5), monkeypatch, capsys)
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+    assert state()["last_step_index"] == 1
+    assert state()["byte_offset"] == len(json.dumps(row1)) + 1
+
+    # The normal agent loop starts the next invocation before Stop reads the
+    # DONE row. pending_invocation is a single slot, so this PreInvocation
+    # replaces step 4's latency: the tool id and duration still pair, the
+    # latency does not.
+    run("pre-invocation", base(initialNumSteps=4), monkeypatch, capsys)
+    append(transcript, planner(4, ["Edit"]))
+    run("stop", base(transcript), monkeypatch, capsys)
+    all_records = [r for payload in spooled() for r in records(payload)]
+    step4 = [r for r in all_records if r["message.id"] == f"{CONVERSATION}:4"]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step4
+    ] == [
+        ("agy.tool_decision", call_digest("edit"), "25"),
+        ("agy.invocation_completed", None, None),
+    ]
+    assert state()["pending_tools"] == []
+    assert state()["pending_invocation"] is None
+
+
+def test_abandoned_planner_does_not_strand_the_rows_after_it(
+    tmp_path, monkeypatch, capsys
+):
+    # Planner 1 is cancelled and never becomes DONE. The transcript has moved
+    # past it, so it must not hold the rows after it back: PostInvocation
+    # flushes them instead of leaving everything to Stop, which reads one scan
+    # window only.
+    transcript = write_transcript(
+        tmp_path,
+        [
+            planner(1, status="CANCELLED"),
+            {"type": "GENERIC", "step_index": 2, "status": "DONE"},
+        ]
+        + [planner(step) for step in range(3, 153)],
+    )
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+
+    def completions():
+        return [
+            r["message.id"]
+            for payload in spooled()
+            for r in records(payload)
+            if "call_id" not in r
+        ]
+
+    # One scan window each: PostInvocation must not leave its window to Stop.
+    assert len(completions()) == agy_hooks.SCAN_MAX_STEPS
+
+    run("stop", base(transcript), monkeypatch, capsys)
+    assert sorted(completions()) == sorted(
+        f"{CONVERSATION}:{step}" for step in range(3, 153)
+    )
+
+
+def test_error_planner_mid_turn_keeps_the_later_latencies(
+    tmp_path, monkeypatch, capsys, clock
+):
+    # Planner 3 fails and never becomes DONE. It holds its own flush back, but
+    # once the transcript moves past it the later invocations flush at
+    # PostInvocation with their own latency instead of waiting for Stop.
+    transcript = write_transcript(
+        tmp_path,
+        [planner(1, ["Read"]), {"type": "GENERIC", "step_index": 2, "status": "DONE"}],
+    )
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 100
+    run("pre-tool-use", base(**tool("read-1", "Read"), stepIdx=2), monkeypatch, capsys)
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+
+    run("pre-invocation", base(initialNumSteps=2), monkeypatch, capsys)
+    append(transcript, planner(3, ["Edit"], status="ERROR"))
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+
+    run("pre-invocation", base(initialNumSteps=3), monkeypatch, capsys)
+    clock["ms"] += 300
+    run("pre-tool-use", base(**tool("edit-4", "Edit"), stepIdx=5), monkeypatch, capsys)
+    append(
+        transcript,
+        planner(4, ["Edit"]),
+        {"type": "GENERIC", "step_index": 5, "status": "DONE"},
+    )
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+
+    run("pre-invocation", base(initialNumSteps=5), monkeypatch, capsys)
+    clock["ms"] += 400
+    run("pre-tool-use", base(**tool("read-6", "Read"), stepIdx=7), monkeypatch, capsys)
+    append(
+        transcript,
+        planner(6, ["Read"]),
+        {"type": "GENERIC", "step_index": 7, "status": "DONE"},
+    )
+    run("stop", base(transcript), monkeypatch, capsys)
+
+    assert {
+        r["message.id"]: r.get("duration_ms")
+        for payload in spooled()
+        for r in records(payload)
+        if "call_id" not in r
+    } == {
+        f"{CONVERSATION}:1": "100",
+        f"{CONVERSATION}:4": "300",
+        f"{CONVERSATION}:6": "400",
+    }
+
+
+def test_held_back_row_keeps_its_unindexed_tool(tmp_path, monkeypatch, capsys, clock):
+    rows = [
+        planner(1),
+        {"type": "GENERIC", "step_index": 2, "status": "DONE"},
+        planner(3, ["Edit"]),
+        {"type": "GENERIC", "step_index": 4, "status": "DONE"},
+    ]
+    transcript = write_transcript(tmp_path, rows)
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    run("pre-tool-use", base(**tool("edit", "Edit")), monkeypatch, capsys)
+    with monkeypatch.context() as limited:
+        cutoff = sum(len(json.dumps(r)) + 1 for r in rows[:3])
+        limited.setattr(agy_hooks, "SCAN_MAX_BYTES", cutoff)
+        run("post-invocation", base(transcript), monkeypatch, capsys)
+    run("stop", base(transcript), monkeypatch, capsys)
+
+    assert [
+        (r["message.id"], r.get("call_id"))
+        for payload in spooled()
+        for r in records(payload)
+    ] == [
+        (f"{CONVERSATION}:1", None),
+        (f"{CONVERSATION}:3", call_digest("edit")),
+        (f"{CONVERSATION}:3", None),
+    ]
+
+
+def test_row_cap_does_not_hold_back_a_row(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(agy_hooks, "SCAN_MAX_STEPS", 2)
+    transcript = write_transcript(tmp_path, [planner(step) for step in (1, 2, 3, 4)])
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+    assert state()["last_step_index"] == 2
+    run("stop", base(transcript), monkeypatch, capsys)
+    assert state()["last_step_index"] == 4
+
+
+def test_transcript_growth_after_fstat_still_holds_back(
+    tmp_path, monkeypatch, capsys, clock
+):
+    rows = [
+        planner(1, ["Read"]),
+        {"type": "GENERIC", "step_index": 2, "status": "DONE"},
+        planner(3, ["Edit"]),
+        {"type": "GENERIC", "step_index": 4, "status": "DONE"},
+    ]
+    transcript = write_transcript(tmp_path, rows)
+    cutoff = sum(len(json.dumps(r)) + 1 for r in rows[:3])
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    run("pre-tool-use", base(**tool("t1", "Read"), stepIdx=2), monkeypatch, capsys)
+    run("pre-tool-use", base(**tool("t3", "Edit"), stepIdx=4), monkeypatch, capsys)
+    real_fstat = os.fstat
+
+    def before_growth(fd):  # GENERIC 4 lands after the size was sampled.
+        info = real_fstat(fd)
+        return type("Stat", (), {"st_ino": info.st_ino, "st_size": cutoff})
+
+    with monkeypatch.context() as limited:
+        limited.setattr(agy_hooks, "SCAN_MAX_BYTES", cutoff)
+        limited.setattr(agy_hooks.os, "fstat", before_growth)
+        run("post-invocation", base(transcript), monkeypatch, capsys)
+    assert state()["last_step_index"] == 1
+
+    run("stop", base(transcript), monkeypatch, capsys)
+    all_records = [r for payload in spooled() for r in records(payload)]
+    assert [
+        (r["message.id"], r.get("call_id"))
+        for r in all_records
+        if r["event.name"] == "agy.tool_decision"
+    ] == [
+        (f"{CONVERSATION}:1", call_digest("t1")),
+        (f"{CONVERSATION}:3", call_digest("t3")),
+    ]
+
+
+def test_partial_spool_failure_preserves_latency_for_redelivery(
+    tmp_path, monkeypatch, capsys, clock
+):
+    monkeypatch.setattr(agy_hooks, "OTLP_MAX_RECORDS", 2)
+    transcript = write_transcript(
+        tmp_path,
+        [
+            planner(1),
+            planner(2),
+            planner(3),
+            planner(7, ["Read"]),
+            {"type": "GENERIC", "step_index": 8, "status": "DONE"},
+        ],
+    )
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 900
+    run("pre-tool-use", base(**tool("tool-7", "Read"), stepIdx=8), monkeypatch, capsys)
+
+    real_spool = agy_hooks._spool
+    calls = 0
+
+    def fail_after_first(directory, text, limit, *, bound):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return False
+        return real_spool(directory, text, limit, bound=bound)
+
+    with monkeypatch.context() as partial:
+        partial.setattr(agy_hooks, "_spool", fail_after_first)
+        run("post-invocation", base(transcript), monkeypatch, capsys)
+
+    assert state()["last_step_index"] == 2
+    assert state()["pending_invocation"] is not None
+
+    run("stop", base(transcript), monkeypatch, capsys)
+    all_records = [r for payload in spooled() for r in records(payload)]
+    step7 = [r for r in all_records if r["message.id"] == f"{CONVERSATION}:7"]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step7
+    ] == [
+        ("agy.tool_decision", call_digest("tool-7"), None),
+        ("agy.invocation_completed", None, "900"),
+    ]
+    assert state()["pending_invocation"] is None
+    assert state()["pending_tools"] == []
+
+
+def test_scan_truncation_preserves_indexed_tool_and_latency(
+    tmp_path, monkeypatch, capsys, clock
+):
+    # SCAN_MAX_STEPS=1 stops at planner 3, after planner 1's GENERIC 2.
+    row1 = planner(1, ["Read"])
+    gen2 = {"type": "GENERIC", "step_index": 2, "status": "DONE"}
+    transcript = write_transcript(tmp_path, [row1, gen2, planner(3)])
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 500
+    run("pre-tool-use", base(**tool("read-1", "Read"), stepIdx=2), monkeypatch, capsys)
+    clock["ms"] += 40
+    run("post-tool-use", base(**tool("read-1", "Read"), stepIdx=2), monkeypatch, capsys)
+
+    with monkeypatch.context() as limited:
+        limited.setattr(agy_hooks, "SCAN_MAX_STEPS", 1)
+        run("post-invocation", base(transcript), monkeypatch, capsys)
+
+    (payload,) = spooled()
+    assert [
+        (r["event.name"], r["message.id"], r.get("call_id"), r.get("duration_ms"))
+        for r in records(payload)
+    ] == [
+        ("agy.tool_decision", f"{CONVERSATION}:1", call_digest("read-1"), "40"),
+        ("agy.invocation_completed", f"{CONVERSATION}:1", None, "500"),
+    ]
+    assert state()["last_step_index"] == 1
+    assert state()["byte_offset"] == sum(len(json.dumps(r)) + 1 for r in (row1, gen2))
+
+    run("stop", base(transcript), monkeypatch, capsys)
+    completions = [
+        r["message.id"]
+        for payload in spooled()
+        for r in records(payload)
+        if r["event.name"] == "agy.invocation_completed"
+    ]
+    assert completions == [f"{CONVERSATION}:1", f"{CONVERSATION}:3"]
+    assert state()["pending_tools"] == []
+    assert state()["pending_invocation"] is None
+
+
+def test_scan_byte_truncation_holds_back_final_planner_row(
+    tmp_path, monkeypatch, capsys, clock
+):
+    row1 = planner(1, ["Read"])
+    gen2 = {"type": "GENERIC", "step_index": 2, "status": "DONE"}
+    row3 = planner(3, ["Edit"])
+    gen4 = {"type": "GENERIC", "step_index": 4, "status": "DONE"}
+    transcript = write_transcript(tmp_path, [row1, gen2, row3, gen4])
+    # Budget ends right after row3, before gen4 can be read.
+    cutoff = sum(len(json.dumps(r)) + 1 for r in (row1, gen2, row3))
+
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 300
+    run("pre-tool-use", base(**tool("t1", "Read"), stepIdx=2), monkeypatch, capsys)
+    clock["ms"] += 20
+    run("post-tool-use", base(**tool("t1", "Read"), stepIdx=2), monkeypatch, capsys)
+
+    run("pre-invocation", base(initialNumSteps=3), monkeypatch, capsys)
+    clock["ms"] += 600
+    run("pre-tool-use", base(**tool("t3", "Edit"), stepIdx=4), monkeypatch, capsys)
+    clock["ms"] += 45
+    run("post-tool-use", base(**tool("t3", "Edit"), stepIdx=4), monkeypatch, capsys)
+
+    with monkeypatch.context() as limited:
+        limited.setattr(agy_hooks, "SCAN_MAX_BYTES", cutoff)
+        run("post-invocation", base(transcript), monkeypatch, capsys)
+
+    # Row 1 flushed; row 3 held back because scan was truncated before gen4.
+    assert state()["last_step_index"] == 1
+    assert state()["pending_invocation"] is not None
+    assert len(state()["pending_tools"]) == 1
+
+    run("stop", base(transcript), monkeypatch, capsys)
+    all_records = [r for payload in spooled() for r in records(payload)]
+    step1 = [r for r in all_records if r["message.id"] == f"{CONVERSATION}:1"]
+    step3 = [r for r in all_records if r["message.id"] == f"{CONVERSATION}:3"]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step1
+    ] == [
+        ("agy.tool_decision", call_digest("t1"), "20"),
+        ("agy.invocation_completed", None, None),
+    ]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step3
+    ] == [
+        ("agy.tool_decision", call_digest("t3"), "45"),
+        ("agy.invocation_completed", None, "600"),
+    ]
+    assert state()["last_step_index"] == 3
+    assert state()["pending_tools"] == []
+    assert state()["pending_invocation"] is None
+
+
+def test_final_stop_does_not_hold_back_final_planner_row(
+    tmp_path, monkeypatch, capsys, clock
+):
+    # Reviewer r4 Finding 1 repro: Stop (final=True) with a truncated scan must
+    # flush all scanned planner rows rather than holding back the last row.
+    row1 = planner(1, ["Read"])
+    gen2 = {"type": "GENERIC", "step_index": 2, "status": "DONE"}
+    row3 = planner(3, ["Edit"])
+    gen4 = {"type": "GENERIC", "step_index": 4, "status": "DONE"}
+    row5 = planner(5)
+    transcript = write_transcript(tmp_path, [row1, gen2, row3, gen4, row5])
+
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 300
+    run("pre-tool-use", base(**tool("t1", "Read"), stepIdx=2), monkeypatch, capsys)
+    clock["ms"] += 20
+    run("post-tool-use", base(**tool("t1", "Read"), stepIdx=2), monkeypatch, capsys)
+    run("pre-tool-use", base(**tool("t3", "Edit"), stepIdx=4), monkeypatch, capsys)
+    clock["ms"] += 45
+    run("post-tool-use", base(**tool("t3", "Edit"), stepIdx=4), monkeypatch, capsys)
+
+    with monkeypatch.context() as limited:
+        limited.setattr(agy_hooks, "SCAN_MAX_STEPS", 2)
+        run("stop", base(transcript), monkeypatch, capsys)
+
+    completions = [
+        r["message.id"]
+        for payload in spooled()
+        for r in records(payload)
+        if r["event.name"] == "agy.invocation_completed"
+    ]
+    assert completions == [f"{CONVERSATION}:1", f"{CONVERSATION}:3"]
+    assert state()["last_step_index"] == 3
+    assert state()["pending_tools"] == []
+    assert state()["byte_offset"] == sum(
+        len(json.dumps(r)) + 1 for r in (row1, gen2, row3, gen4)
+    )
+
+    # A subsequent flush picks up the remaining row beyond SCAN_MAX_STEPS.
+    run("stop", base(transcript), monkeypatch, capsys)
+    completions = sorted(
+        r["message.id"]
+        for payload in spooled()
+        for r in records(payload)
+        if r["event.name"] == "agy.invocation_completed"
+    )
+    assert completions == [
+        f"{CONVERSATION}:1",
+        f"{CONVERSATION}:3",
+        f"{CONVERSATION}:5",
+    ]
+    assert state()["last_step_index"] == 5
+
+
+def test_final_stop_byte_truncation_flushes_row_with_synthetic_tool_id(
+    tmp_path, monkeypatch, capsys, clock
+):
+    row1 = planner(1, ["Read"])
+    gen2 = {"type": "GENERIC", "step_index": 2, "status": "DONE"}
+    row3 = planner(3, ["Edit"])
+    gen4 = {"type": "GENERIC", "step_index": 4, "status": "DONE"}
+    transcript = write_transcript(tmp_path, [row1, gen2, row3, gen4])
+    cutoff = sum(len(json.dumps(r)) + 1 for r in (row1, gen2, row3))
+
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 200
+    run("pre-tool-use", base(**tool("t1", "Read"), stepIdx=2), monkeypatch, capsys)
+    clock["ms"] += 20
+    run("post-tool-use", base(**tool("t1", "Read"), stepIdx=2), monkeypatch, capsys)
+    run("pre-tool-use", base(**tool("t3", "Edit"), stepIdx=4), monkeypatch, capsys)
+    clock["ms"] += 45
+    run("post-tool-use", base(**tool("t3", "Edit"), stepIdx=4), monkeypatch, capsys)
+
+    with monkeypatch.context() as limited:
+        limited.setattr(agy_hooks, "SCAN_MAX_BYTES", cutoff)
+        run("stop", base(transcript), monkeypatch, capsys)
+
+    all_records = [r for payload in spooled() for r in records(payload)]
+    step1 = [r for r in all_records if r["message.id"] == f"{CONVERSATION}:1"]
+    step3 = [r for r in all_records if r["message.id"] == f"{CONVERSATION}:3"]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step1
+    ] == [
+        ("agy.tool_decision", call_digest("t1"), "20"),
+        ("agy.invocation_completed", None, "200"),
+    ]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step3
+    ] == [
+        ("agy.tool_decision", call_digest("3:0"), None),
+        ("agy.invocation_completed", None, None),
+    ]
+    assert state()["last_step_index"] == 3
+
+
+def test_unindexed_latency_omitted_when_only_older_invocation_row_is_visible(
+    tmp_path, monkeypatch, capsys, clock
+):
+    transcript = write_transcript(tmp_path, [])
+    run("pre-invocation", base(initialNumSteps=1), monkeypatch, capsys)
+    clock["ms"] += 700
+    run("pre-tool-use", base(**tool("inv1", "Read")), monkeypatch, capsys)
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+    assert spooled() == []
+
+    # Invocation 2 starts at step 4 and runs a tool at +300 ms, but only
+    # invocation 1's planner row (step 1) is on disk when Stop runs.
+    run("pre-invocation", base(initialNumSteps=4), monkeypatch, capsys)
+    clock["ms"] += 300
+    run("pre-tool-use", base(**tool("inv2", "Edit")), monkeypatch, capsys)
+    append(transcript, planner(1, ["Read"]))
+    run("stop", base(transcript), monkeypatch, capsys)
+
+    completions = [
+        r for payload in spooled() for r in records(payload) if "call_id" not in r
+    ]
+    assert [r["message.id"] for r in completions] == [f"{CONVERSATION}:1"]
+    assert "duration_ms" not in completions[0]
+
+
+def test_two_invocations_indexed_tools_flushed_together_on_stop(
+    tmp_path, monkeypatch, capsys, clock
+):
+    transcript = write_transcript(tmp_path, [])
+    run("pre-invocation", base(initialNumSteps=1), monkeypatch, capsys)
+    clock["ms"] += 700
+    run("pre-tool-use", base(**tool("inv1", "Read"), stepIdx=2), monkeypatch, capsys)
+    clock["ms"] += 30
+    run("post-tool-use", base(**tool("inv1", "Read"), stepIdx=2), monkeypatch, capsys)
+    run("post-invocation", base(transcript), monkeypatch, capsys)
+    assert spooled() == []
+
+    run("pre-invocation", base(initialNumSteps=4), monkeypatch, capsys)
+    clock["ms"] += 350
+    run("pre-tool-use", base(**tool("inv2", "Edit"), stepIdx=5), monkeypatch, capsys)
+    clock["ms"] += 55
+    run("post-tool-use", base(**tool("inv2", "Edit"), stepIdx=5), monkeypatch, capsys)
+    append(
+        transcript,
+        {"type": "USER_INPUT", "step_index": 0},
+        planner(1, ["Read"]),
+        {"type": "GENERIC", "step_index": 2, "status": "DONE"},
+        planner(4, ["Edit"]),
+        {"type": "GENERIC", "step_index": 5, "status": "DONE"},
+    )
+    run("stop", base(transcript), monkeypatch, capsys)
+
+    all_records = [r for payload in spooled() for r in records(payload)]
+    step1 = [r for r in all_records if r["message.id"] == f"{CONVERSATION}:1"]
+    step4 = [r for r in all_records if r["message.id"] == f"{CONVERSATION}:4"]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step1
+    ] == [
+        ("agy.tool_decision", call_digest("inv1"), "30"),
+        ("agy.invocation_completed", None, None),
+    ]
+    assert [
+        (r["event.name"], r.get("call_id"), r.get("duration_ms")) for r in step4
+    ] == [
+        ("agy.tool_decision", call_digest("inv2"), "55"),
+        ("agy.invocation_completed", None, "350"),
+    ]
+    assert state()["pending_tools"] == []
+    assert state()["pending_invocation"] is None
+
+
+def test_exact_match_step_idx_with_max_seen_guard(tmp_path, monkeypatch, capsys, clock):
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 250
+    run("pre-tool-use", base(**tool("exact", "Read"), stepIdx=1), monkeypatch, capsys)
+    clock["ms"] += 15
+    run("post-tool-use", base(**tool("exact", "Read"), stepIdx=1), monkeypatch, capsys)
+    transcript = write_transcript(tmp_path, [planner(1, ["Read"])])
+    run("stop", base(transcript), monkeypatch, capsys)
+
+    all_records = [r for payload in spooled() for r in records(payload)]
+    assert [
+        (r["event.name"], r["message.id"], r.get("call_id"), r.get("duration_ms"))
+        for r in all_records
+    ] == [
+        ("agy.tool_decision", f"{CONVERSATION}:1", call_digest("exact"), "15"),
+        ("agy.invocation_completed", f"{CONVERSATION}:1", None, "250"),
+    ]
+    assert state()["pending_tools"] == []
+    assert state()["pending_invocation"] is None
+
+
+@pytest.mark.parametrize(
+    ("first_step_idx", "expected_step"),
+    [
+        (2, 1),  # Tool step 2 follows PLANNER_RESPONSE step 1.
+        (5, 4),  # Tool step 5 follows PLANNER_RESPONSE step 4.
+        (0, None),  # Stale tool step before any flushed PLANNER_RESPONSE.
+    ],
+)
+def test_latency_maps_tool_step_idx_to_preceding_planner_step(
+    tmp_path, monkeypatch, capsys, clock, first_step_idx, expected_step
+):
+    run("pre-invocation", base(initialNumSteps=0), monkeypatch, capsys)
+    clock["ms"] += 900
+    run(
+        "pre-tool-use",
+        base(**tool("a", "run_command"), stepIdx=first_step_idx),
+        monkeypatch,
+        capsys,
+    )
+    run(
+        "pre-tool-use",
+        base(**tool("b", "read_file"), stepIdx=first_step_idx + 1),
+        monkeypatch,
+        capsys,
+    )
+    transcript = write_transcript(
+        tmp_path,
+        [
+            {"type": "USER_INPUT", "step_index": 0},
+            planner(1, ["run_command", "read_file"]),
+            {"type": "GENERIC", "step_index": 2, "status": "DONE"},
+            {"type": "GENERIC", "step_index": 3, "status": "DONE"},
+            planner(4, ["run_command"]),
+            {"type": "GENERIC", "step_index": 5, "status": "DONE"},
+            planner(6),
+        ],
+    )
+    run("stop", base(transcript), monkeypatch, capsys)
+    completions = {
+        r["message.id"]: r.get("duration_ms")
+        for payload in spooled()
+        for r in records(payload)
+        if "call_id" not in r
+    }
+    assert completions == {
+        f"{CONVERSATION}:1": "900" if expected_step == 1 else None,
+        f"{CONVERSATION}:4": "900" if expected_step == 4 else None,
+        f"{CONVERSATION}:6": None,
+    }
 
 
 def test_post_tool_use_without_pre_still_reports_the_tool(

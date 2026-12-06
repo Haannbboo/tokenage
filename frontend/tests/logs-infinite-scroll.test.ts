@@ -103,7 +103,7 @@ beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
     if (this.classList.contains('filter-bar')) return 100
     if (this.classList.contains('logs-table-head') || this.tagName === 'THEAD') return tableHeaderHeight
-    return this.tagName === 'TBODY' ? (this.querySelector('.expanded-row') ? 252 : 52) : 520
+    return this.tagName === 'TBODY' ? (this.querySelector('.expanded-row') ? 260 : 60) : 520
   })
   vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(100000)
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(520)
@@ -114,7 +114,7 @@ beforeEach(() => {
     if (this.classList.contains('filter-bar')) return rect(100, 0)
     // The header table sits on top of the body table, which holds the rows.
     if (this.tagName === 'TABLE') return rect(520, 300 + (this.closest('.logs-table-head') ? 0 : tableHeaderHeight) - scrollY)
-    if (this.tagName === 'TBODY') return rect(this.querySelector('.expanded-row') ? 252 : 52, 0)
+    if (this.tagName === 'TBODY') return rect(this.querySelector('.expanded-row') ? 260 : 60, 0)
     return rect(520, 0)
   })
 })
@@ -466,14 +466,14 @@ describe('Request Logs table', () => {
       const spacers = document.querySelectorAll<HTMLTableCellElement>('tr[aria-hidden] td')
       const first = Number(bodies[0].dataset.index)
       const last = Number(bodies.at(-1)!.dataset.index)
-      expect(spacers[0].style.height).toBe(`${first * 52}px`)
-      expect(spacers[1].style.height).toBe(`${(99 - last) * 52}px`)
+      expect(spacers[0].style.height).toBe(`${first * 60}px`)
+      expect(spacers[1].style.height).toBe(`${(99 - last) * 60}px`)
     }
     assertSpacers()
     scrollWindowTo(2000)
     await waitFor(() => expect(Number(document.querySelector<HTMLElement>('tbody[data-index]')!.dataset.index)).toBeGreaterThan(0))
     assertSpacers()
-    scrollWindowTo(5000)
+    scrollWindowTo(5900)
     await waitFor(() => expect(document.querySelector('tbody[data-index="99"]')).toBeTruthy())
     assertSpacers()
     // Neither the rows nor the sentinel may become the browser's anchor when another page appends.
@@ -497,7 +497,7 @@ describe('Request Logs table', () => {
     expect(document.querySelectorAll('tr.expandable-row').length).toBeGreaterThan(0)
     expect(document.querySelectorAll('tr.expandable-row').length).toBeLessThan(40)
     scrollWindowTo(25000)
-    await waitFor(() => expect(document.querySelector('tbody[data-index="480"]')).toBeTruthy())
+    await waitFor(() => expect(document.querySelector('tbody[data-index="416"]')).toBeTruthy())
     expect(document.querySelectorAll('tr.expandable-row').length).toBeLessThan(40)
     await intersectSentinel()
     expect(await screen.findByText('No more logs')).toBeTruthy()

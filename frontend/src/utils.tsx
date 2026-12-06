@@ -453,7 +453,7 @@ const MODEL_FAMILY_ICONS: Record<string, string> = {
   hunyuan: '/models/hunyuan-color.svg',
   openai: '/models/openai.svg',
   claude: '/models/claude-ai-icon.svg',
-  gemini: '/models/google-gemini-icon.svg',
+  gemini: '/models/google-gemini.svg',
   minimax: '/models/minimax-color.svg',
   xiaomi: '/models/xiaomi.svg',
   inclusionai: '/models/inclusionai.png',
@@ -488,7 +488,7 @@ export function getProviderIcon(provider: string, theme: Theme = getTheme()) {
   if (p.startsWith('tencent/')) return <img src="/models/hunyuan-color.svg" alt="" style={style} />
   if (p.includes('anthropic')) return <img src="/models/claude-ai-icon.svg" alt="" style={style} />
   if (p.includes('openai')) return <img src={dark ? '/models/openai-light.svg' : '/models/openai.svg'} alt="" style={style} />
-  if (p.includes('google')) return <img src="/models/google-gemini-icon.svg" alt="" style={style} />
+  if (p.includes('google')) return <img src="/models/google-gemini.svg" alt="" style={style} />
   if (p.includes('minimax')) return <img src="/models/minimax-color.svg" alt="" style={style} />
   if (p.includes('xiaomi')) return <img src="/models/xiaomi.svg" alt="" style={style} />
   if (p.includes('openrouter')) return <img src={dark ? '/models/openrouter-dark.svg' : '/models/openrouter.svg'} alt="" style={style} />

@@ -93,7 +93,7 @@ export function LogsPage() {
   const sentinelRef = useRef<HTMLDivElement>(null)
   const rowVirtualizer = useWindowVirtualizer({
     count: usageRows.length,
-    estimateSize: () => 52,
+    estimateSize: () => 60,
     getItemKey: useCallback((index: number) => usageRows[index].id, [usageRows]),
     overscan: 8,
     scrollMargin: tableTop,

@@ -30,8 +30,18 @@ export function getLocalTimezone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone
 }
 
+// Components resolve the zone on every render, and each lookup builds an
+// Intl.DateTimeFormat. 'auto' is read once per page load, so an OS zone
+// change shows after a reload.
+const resolvedTimezones = new Map<string, string>()
+
 export function resolveTimezone(tz: string): string {
-  return tz === 'auto' ? getLocalTimezone() : validateTimezone(tz)
+  let resolved = resolvedTimezones.get(tz)
+  if (resolved === undefined) {
+    resolved = tz === 'auto' ? getLocalTimezone() : validateTimezone(tz)
+    resolvedTimezones.set(tz, resolved)
+  }
+  return resolved
 }
 
 function validateTimezone(tz: string): string {
@@ -213,18 +223,27 @@ export function formatThroughput(val: number | null | undefined): string {
   return `${val.toFixed(1)} t/s`
 }
 
+// Building an Intl.DateTimeFormat costs far more than formatting with one, and
+// the request log formats a time per row on every render.
+const timeFormatters = new Map<string, Intl.DateTimeFormat>()
+
 export function formatTime(input: string | number, tz?: string) {
   const date = typeof input === 'number' ? new Date(input / 1000) : new Date(input)
   if (Number.isNaN(date.valueOf())) return String(input)
-  const options: Intl.DateTimeFormatOptions = {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
+  let fmt = timeFormatters.get(tz ?? '')
+  if (!fmt) {
+    const options: Intl.DateTimeFormatOptions = {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }
+    if (tz) options.timeZone = tz
+    fmt = new Intl.DateTimeFormat(undefined, options)
+    timeFormatters.set(tz ?? '', fmt)
   }
-  if (tz) options.timeZone = tz
-  return new Intl.DateTimeFormat(undefined, options).format(date)
+  return fmt.format(date)
 }
 
 function tzDateParts(date: Date, tz?: string): { year: number; month: number; day: number; hour: number; minute: number } {

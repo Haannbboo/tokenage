@@ -19,6 +19,7 @@ import sys
 import time
 import unicodedata
 import uuid
+from bisect import bisect_right
 from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
@@ -414,6 +415,7 @@ def _pre_invocation(state: dict, payload: dict, now_ms: int) -> None:
     number = payload.get("invocationNum")
     state["pending_invocation"] = {
         "invocation_num": number if _is_int(number) else None,
+        "initial_num_steps": initial if _is_int(initial) and initial >= 0 else None,
         "started_at_ms": now_ms,
         "first_tool_ts_ms": None,
         "first_tool_step_index": None,
@@ -475,7 +477,7 @@ def _row(raw: object, last: int) -> dict | None:
 
 def _scan(
     path: str, offset: int, inode: int | None, last: int, discarding: bool
-) -> tuple[list[dict], int, int, bool]:
+) -> tuple[list[dict], int, int, bool, int | None, set[int], bool, dict[int, int]]:
     """Read a bounded chunk, retaining the cursor after the last complete line.
 
     A line larger than the whole budget is discarded across scans. Its
@@ -495,31 +497,71 @@ def _scan(
         stream.seek(position)
         budget = remaining
         rows: dict[int, dict] = {}
+        row_starts: dict[int, int] = {}
+        max_seen: int | None = None
+        seen_planners: set[int] = set()
+        complete = False  # Every tool row of the rows read was read.
         for _ in range(SCAN_MAX_LINES):
-            if not remaining or len(rows) == SCAN_MAX_STEPS:
+            if not remaining:
                 break
+            line_start = position
             line = stream.readline(remaining)
             if not line:
+                complete = True
                 break
             if not line.endswith(b"\n"):
                 if discarding or len(line) == budget:
                     position += len(line)
                     discarding = True
+                elif position + len(line) >= info.st_size:
+                    complete = True
                 break
             remaining -= len(line)
             position += len(line)
             if discarding:
                 discarding = False
                 continue
-            if b"PLANNER_RESPONSE" not in line:
+            if b"step_index" not in line:
                 continue
             try:
-                row = _row(json.loads(line), last)
+                raw = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(raw, dict):
+                continue
+            row = _row(raw, last)
+            if (
+                row is not None
+                and row["step_index"] not in rows
+                and len(rows) == SCAN_MAX_STEPS
+            ):
+                # The next planner row starts here, so the rows read so far
+                # have all their tool rows.
+                position = line_start
+                complete = True
+                break
+            step = raw.get("step_index")
+            if _is_int(step) and 0 <= step <= _MAX_STEP_INDEX:
+                if max_seen is None or step > max_seen:
+                    max_seen = step
+                if raw.get("type") == "PLANNER_RESPONSE" and step > last:
+                    seen_planners.add(step)
+                    row_starts.setdefault(step, line_start)
             if row is not None:
                 rows[row["step_index"]] = row
-    return [rows[step] for step in sorted(rows)], position, info.st_ino, discarding
+        # The transcript can grow after fstat: look for unread bytes instead.
+        stream.seek(position)
+        truncated = not complete and stream.read(1) != b""
+    return (
+        [rows[step] for step in sorted(rows)],
+        position,
+        info.st_ino,
+        discarding,
+        max_seen,
+        seen_planners,
+        truncated,
+        row_starts,
+    )
 
 
 def _created_ns(value: object) -> int | None:
@@ -622,22 +664,55 @@ def _flush(
     bound: str | None,
 ) -> None:
     rows: list[dict] = []
-    scanned = None
+    scanned: tuple[int, int, bool] | None = None
+    max_seen: int | None = None
+    seen_planners: set[int] = set()
+    truncated = False
+    row_starts: dict[int, int] = {}
     path = payload.get("transcriptPath")
     if isinstance(path, str):
         try:
-            rows, *scanned = _scan(
-                path,
-                state["byte_offset"],
-                state["transcript_inode"],
-                state["last_step_index"],
-                state["discarding_line"],
+            rows, pos, ino, disc, max_seen, seen_planners, truncated, row_starts = (
+                _scan(
+                    path,
+                    state["byte_offset"],
+                    state["transcript_inode"],
+                    state["last_step_index"],
+                    state["discarding_line"],
+                )
             )
+            scanned = (pos, ino, disc)
         except OSError:
             pass
     # Signed out, or the login changed since these steps began: they belong to
     # nobody who is signed in now, so the cursor passes them unsent.
     skip = bound is None or state["resync"]
+
+    # A non-final flush stops before the first planner row whose tool rows a
+    # later scan still needs: one that is not DONE yet and that the transcript
+    # has not moved past, or (when more than one row was read) the last row of
+    # a scan the byte or line budget cut short. The cursor rewinds to that row
+    # so the next scan reads it with its tool rows. Stop and single-row
+    # truncations flush what they read (possibly with a synthetic tool id and
+    # no latency) so no row starves.
+    unfinished: set[int] = set()
+    if not skip and not final:
+        done_steps = {row["step_index"] for row in rows}
+        newest = max(done_steps, default=-1)
+        # ponytail: two not-DONE rows above the newest DONE row block on the lower one until Stop.
+        unfinished = {step for step in seen_planners - done_steps if step > newest}
+        if truncated and len(rows) > 1:
+            unfinished.add(rows[-1]["step_index"])
+    held_back = bool(unfinished)
+    if held_back:
+        cut = min(unfinished)
+        rows = [row for row in rows if row["step_index"] < cut]
+        assert scanned is not None  # Both come from this scan.
+        # Filtered by step index, rewound by byte offset: an out-of-order step
+        # index would drop a row forever. Real transcripts only append
+        # increasing step indices.
+        scanned = (row_starts[cut], scanned[1], False)
+
     if skip or not rows:
         if scanned:
             (
@@ -664,9 +739,27 @@ def _flush(
             0, invocation["first_tool_ts_ms"] - invocation["started_at_ms"]
         )
 
-    # Hooked calls match by step and name, or by name if no step is known. A call the
-    # transcript names but no hook saw (denied before PreToolUse) gets a
-    # synthetic id; a hooked call no step names stays with the last step.
+    # Hooked calls carry the tool execution step index (which follows the
+    # PLANNER_RESPONSE that requested it). Map every step index to its owning
+    # PLANNER_RESPONSE (the latest seen planner row at or before it), refusing
+    # to guess when the step is beyond this scan window or its nearest planner
+    # row is not DONE yet; a step index before every planner row is stale.
+    done_planners = {row["step_index"] for row in rows}
+    all_planners = sorted(seen_planners)
+
+    def owning_step(step_index: int) -> int | None:
+        if max_seen is None or step_index > max_seen:
+            return None
+        pos = bisect_right(all_planners, step_index)
+        if not pos:
+            return None
+        owner = all_planners[pos - 1]
+        return owner if owner in done_planners else None
+
+    # Hooked calls match by owning step and name, or by name if no step is
+    # known. A call the transcript names but no hook saw (denied before
+    # PreToolUse) gets a synthetic id; an unindexed hooked call no step names
+    # stays with the last step.
     pending = [
         tool
         for tool in state["pending_tools"]
@@ -680,7 +773,9 @@ def _flush(
     for tool in pending:
         step = tool.get("step_index")
         if _is_int(step):
-            pending_by_step[step, tool["tool_name"]].append(tool)
+            owner = owning_step(step)
+            if owner is not None:
+                pending_by_step[owner, tool["tool_name"]].append(tool)
         else:
             pending_by_name[tool["tool_name"]].append(tool)
     now_ns = now_ms * 1_000_000
@@ -717,23 +812,31 @@ def _flush(
                     }
                 )
         steps.append((row, tools, matched))
-    last_tools = steps[-1][1]
-    fallback = [
-        tool for tool in pending_by_id.values() if not _is_int(tool.get("step_index"))
-    ]
-    last_tools.extend(fallback[: max(0, AGY_MAX_BUFFERED_TOOLS - len(last_tools))])
+    # A held-back row may be the one that names them, so unindexed leftovers
+    # wait for the flush that reads it.
+    if not held_back:
+        last_tools = steps[-1][1]
+        fallback = [
+            tool
+            for tool in pending_by_id.values()
+            if not _is_int(tool.get("step_index"))
+        ]
+        last_tools.extend(fallback[: max(0, AGY_MAX_BUFFERED_TOOLS - len(last_tools))])
 
-    # Attach the invocation latency to the step its first tool names. Without
-    # an index, only a single tool-bearing step is unambiguous.
+    # Attach invocation latency to the owning step of its first tool. Without
+    # an index, only a single tool-bearing step at or after this invocation's
+    # baseline is unambiguous.
     first_step = invocation.get("first_tool_step_index") if invocation else None
+    baseline = invocation.get("initial_num_steps") if invocation else None
     latency_step = None
     if latency_ms is not None:
         if _is_int(first_step):
-            if any(row["step_index"] == first_step for row, _, _ in steps):
-                latency_step = first_step
+            latency_step = owning_step(first_step)
         else:
             tool_steps = [row["step_index"] for row, tools, _ in steps if tools]
-            if len(tool_steps) == 1:
+            if len(tool_steps) == 1 and (
+                not _is_int(baseline) or tool_steps[0] >= baseline
+            ):
                 latency_step = tool_steps[0]
 
     # Keep each step in one payload with its completion after the decisions.
@@ -780,23 +883,38 @@ def _flush(
             if not _spool(otlp_dir(), text, OTLP_MAX_FILES, bound=bound):
                 break
         done = complete
-    if done:
-        state["pending_invocation"] = None
-        state["last_step_index"] = steps[done - 1][0]["step_index"]
+    last_flushed = steps[done - 1][0]["step_index"] if done else None
+    if last_flushed is not None:
+        state["last_step_index"] = last_flushed
+        if (latency_step is not None and last_flushed >= latency_step) or (
+            latency_step is None
+            and done == len(steps)
+            and not held_back
+            and not (_is_int(first_step) and first_step > last_flushed)
+            and not (_is_int(baseline) and baseline > last_flushed)
+        ):
+            state["pending_invocation"] = None
     if done == len(steps):
         assert scanned is not None  # Every step came from this scan.
         state["byte_offset"], state["transcript_inode"], state["discarding_line"] = (
             scanned
         )
     # Keep tools a processed step did not report; a step-indexed tool waits for
-    # a flush that actually sees its step instead of landing on the last one.
+    # a flush that sees its step unless the cursor has already passed it.
     consumed: set[str] = set()
     for row, tools, matched in steps[:done]:
         consumed |= matched
         if any(key in row for key in TOKEN_KEYS):
             consumed.update(tool["call_id"] for tool in tools)
     state["pending_tools"] = [
-        tool for tool in state["pending_tools"] if tool.get("call_id") not in consumed
+        tool
+        for tool in state["pending_tools"]
+        if tool.get("call_id") not in consumed
+        and (
+            last_flushed is None
+            or not _is_int(tool.get("step_index"))
+            or tool["step_index"] > last_flushed
+        )
     ]
 
 

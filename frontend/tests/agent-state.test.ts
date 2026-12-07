@@ -41,6 +41,16 @@ describe('agent verdict', () => {
     expect(verdict.endpoints).toBe(true)
   })
 
+  it('flags a wired agent whose version cannot be read', () => {
+    const verdict = agentVerdict(row({ key: 'mcode', health: health({ status: 'unsupported', endpoint_matches: false }) }))
+    expect(verdict).toEqual({ tone: 'badge-error', label: 'Unsupported version', endpoints: false })
+  })
+
+  it('warns about a plugin turned off inside the agent', () => {
+    const verdict = agentVerdict(row({ key: 'mcode', health: health({ status: 'plugin_disabled', endpoint_matches: false }) }))
+    expect(verdict).toEqual({ tone: 'badge-warn', label: 'Plugin disabled', endpoints: false })
+  })
+
   it('does not call an uninstalled agent a wiring problem', () => {
     const verdict = agentVerdict(row({
       found: false,

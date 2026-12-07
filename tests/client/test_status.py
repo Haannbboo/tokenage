@@ -342,3 +342,24 @@ def test_unchosen_agent_is_not_unhealthy_or_given_a_setup_hint(
     assert output.count("  agents ") == 1
     assert "run tokenage setup" not in output
     assert "target unknown" not in output
+
+
+def test_an_unsupported_agent_is_told_to_update_not_rerun_setup() -> None:
+    def agent(state: str) -> dict:
+        return {
+            "status": state,
+            "configured": True,
+            "endpoint_matches": False,
+            "configured_endpoint": None,
+        }
+
+    data = {
+        "account": {"signed_in": True},
+        "agents": {"mcode": agent("unsupported")},
+        "detected": {"mcode": {"found": True}, "claude": {"found": True}},
+    }
+    assert status._fix_hint(data) == "run tokenage update"
+    data["agents"]["claude"] = agent("wrong_endpoint")
+    assert status._fix_hint(data) == "run tokenage setup"
+    data["agents"] = {"mcode": agent("plugin_disabled")}
+    assert status._fix_hint(data) == "run `mcode plugin enable tokenage`"

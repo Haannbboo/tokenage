@@ -8,7 +8,7 @@ export type AgentRow = {
 }
 
 export type AgentVerdict = {
-  tone: 'badge-neutral' | 'badge-success' | 'badge-error'
+  tone: 'badge-neutral' | 'badge-success' | 'badge-warn' | 'badge-error'
   /** Translation key, rendered with `t()`. */
   label: string
   /** Whether the row needs its endpoints spelled out. */
@@ -37,6 +37,12 @@ export function agentVerdict(row: AgentRow): AgentVerdict {
       return { tone: 'badge-error', label: 'Missing config', endpoints: true }
     case 'configured':
       return { tone: 'badge-neutral', label: 'Configured', endpoints: false }
+    case 'unsupported':
+      // Wired, but this agent version keeps its usage where tokenage cannot read it.
+      return { tone: 'badge-error', label: 'Unsupported version', endpoints: false }
+    case 'plugin_disabled':
+      // Installed, but turned off inside the agent (`mcode plugin enable tokenage`).
+      return { tone: 'badge-warn', label: 'Plugin disabled', endpoints: false }
     default:
       // A newer client may send a status this build does not know: fall back to
       // the structured fields so a row that needs fixing still shows it.

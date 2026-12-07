@@ -155,6 +155,10 @@ def main(argv: list[str]) -> int:
         from client.agy_hooks import main as agy_main
 
         return agy_main(argv[1:])
+    if argv[:1] == ["mcode"]:
+        from client.mcode_hooks import main as mcode_main
+
+        return mcode_main(argv[1:])
     parser = argparse.ArgumentParser(
         prog="tokenage hook",
         description="Locally spool a session's project name; no network or stdout.",

@@ -1,0 +1,933 @@
+"""MiniMax Code: plugin install, the ledger hooks and the OTLP spool."""
+
+import io
+import json
+import os
+import shlex
+import sqlite3
+import time
+from pathlib import Path
+
+import pytest
+
+from client import hooks, mcode_hooks, setup
+from client.agents import DONE, FAILED, SKIPPED, mcode
+from protocol.events import SpoolReport
+
+SECRET = "TOP-SECRET"
+SESSION = "mvs_0f1e2d3c"
+# The real table, from mcode 0.7.4 (docs/mcode-hooks-ledger.md).
+DDL = """
+CREATE TABLE local_runtime_token_usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  agent_name TEXT NOT NULL,
+  framework_type TEXT NOT NULL,
+  turn_id TEXT,
+  model TEXT,
+  ts INTEGER NOT NULL,
+  input_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL,
+  reasoning_tokens INTEGER NOT NULL,
+  cache_read_tokens INTEGER NOT NULL,
+  cache_write_tokens INTEGER NOT NULL,
+  cost_usd REAL,
+  raw TEXT
+);
+CREATE INDEX idx_local_runtime_token_usage_session_ts
+  ON local_runtime_token_usage (session_id, ts, id);
+"""
+
+
+@pytest.fixture(autouse=True)
+def isolated_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path / ".tokenage"))
+    monkeypatch.setenv("TOKENAGE_BIN_DIR", str(tmp_path / "bin dir"))
+    for key in ("MINIMAX_DATA_DIR", "MINIMAX_PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA"):
+        monkeypatch.delenv(key, raising=False)
+    sign_in("fake-ingest")
+
+
+def sign_in(token):
+    from client.auth import save_credentials
+
+    save_credentials({"server_url": "https://collector.example", "ingest_token": token})
+
+
+def ledger(data_dir: Path, ddl: str = DDL) -> Path:
+    db = data_dir / "v2" / "sqlite" / "runtime-state.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA journal_mode=wal")
+        conn.executescript(ddl)
+    return db
+
+
+def add_row(
+    db, turn="turn_1", model="minimax/MiniMax-M3.1-Flash", repeat=1, **counts
+) -> int:
+    values = {
+        "session_id": SESSION,
+        "agent_name": "build",
+        "framework_type": "native",
+        "turn_id": turn,
+        "model": model,
+        "ts": 1_796_585_618_822,
+        "input_tokens": 101,
+        "output_tokens": 40,
+        "reasoning_tokens": 3,
+        "cache_read_tokens": 10,
+        "cache_write_tokens": 4,
+        "cost_usd": 0.0,
+        "raw": f'{{"text": "{SECRET}"}}',
+        **counts,
+    }
+    with sqlite3.connect(db) as conn:  # One transaction, however many rows.
+        for _ in range(repeat):
+            cursor = conn.execute(
+                f"INSERT INTO local_runtime_token_usage ({', '.join(values)}) "
+                f"VALUES ({', '.join('?' * len(values))})",
+                tuple(values.values()),
+            )
+        return cursor.lastrowid
+
+
+@pytest.fixture
+def data_dir(tmp_path, monkeypatch):
+    """A data dir whose hooks see only the plugin cache path, as mcode does."""
+    directory = tmp_path / "profile"
+    ledger(directory)
+    use(directory, monkeypatch)
+    return directory
+
+
+def use(directory: Path, monkeypatch):
+    """What the plugin's hook command sets (mcode strips it from the hook)."""
+    monkeypatch.setenv("MINIMAX_DATA_DIR", str(directory))
+
+
+def run(event, payload, monkeypatch, capsys) -> None:
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    monkeypatch.setattr("sys.stdin", io.StringIO(raw))
+    assert hooks.main(["mcode", event]) == 0
+    assert capsys.readouterr().out == "{}\n"
+
+
+def hook(event, monkeypatch, capsys, **payload):
+    payload = {"session_id": SESSION, "prompt_id": "turn_1", **payload}
+    run(event, payload, monkeypatch, capsys)
+
+
+def spool_files(tmp_path) -> list[Path]:
+    directory = tmp_path / ".tokenage" / "spool" / "otlp"
+    return sorted(directory.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+
+
+def spooled(tmp_path) -> list[dict]:
+    """Every spooled record as {attribute: value, "_ts": timeUnixNano}."""
+    records = []
+    for path in spool_files(tmp_path):
+        text = path.read_text()
+        assert SECRET not in text
+        body = json.loads(text)
+        (resource,) = body["resourceLogs"]
+        assert resource["resource"]["attributes"] == [
+            {"key": "service.name", "value": {"stringValue": "mcode"}}
+        ]
+        for record in resource["scopeLogs"][0]["logRecords"]:
+            attributes = {
+                a["key"]: next(iter(a["value"].values())) for a in record["attributes"]
+            }
+            records.append({**attributes, "_ts": record["timeUnixNano"]})
+    return records
+
+
+def completions(tmp_path) -> list[dict]:
+    return [
+        r for r in spooled(tmp_path) if r["event.name"] == "mcode.message_completed"
+    ]
+
+
+def store_of(record) -> str:
+    return record["message.id"].split(":")[0]
+
+
+def row_of(record) -> int:
+    return int(record["message.id"].split(":")[1])
+
+
+# ----------------------------------------------------------------- hooks
+
+
+def test_first_run_starts_at_the_newest_row_then_sends_each_request(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    add_row(db)  # Before tokenage: never replayed.
+    hook("session-start", monkeypatch, capsys, cwd=str(tmp_path))
+    assert spool_files(tmp_path) == []
+    first = add_row(db)
+    second = add_row(
+        db,
+        model="custom_provider:OpenRouter/minimax/minimax-m4",  # BYOK, as 0.7.4 writes it
+        ts=1_796_585_619_000,
+    )
+    hook("stop", monkeypatch, capsys)
+
+    one, two = completions(tmp_path)
+    assert store_of(one) == store_of(two) and len(store_of(one)) == 16
+    assert one["message.id"] == f"{store_of(one)}:{first}:1796585618822"
+    assert two["message.id"] == f"{store_of(one)}:{second}:1796585619000"
+    assert one == {
+        "event.name": "mcode.message_completed",
+        "session.id": SESSION,
+        "message.id": one["message.id"],
+        "model": "MiniMax-M3.1-Flash",
+        "provider": "minimax",
+        "input_tokens": "101",
+        "output_tokens": "40",
+        "reasoning_token_count": "3",
+        "cache_read_tokens": "10",
+        "cache_creation_tokens": "4",
+        "http.response.status_code": "200",
+        "_ts": str(1_796_585_618_822 * 1_000_000),
+    }
+    assert (two["model"], two["provider"]) == ("minimax/minimax-m4", "openrouter")
+
+    hook("stop", monkeypatch, capsys)  # Nothing new: nothing resent.
+    assert len(completions(tmp_path)) == 2
+
+
+def test_byok_provider_id_is_reported_only_when_public(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    add_row(db, model="minimax/MiniMax-M4")
+    add_row(db, model="custom_provider:openrouter/minimax/minimax-m4")
+    add_row(db, model="custom_provider:acme-gw/gpt-5")  # User-chosen: private.
+    hook("stop", monkeypatch, capsys)
+
+    providers = [record["provider"] for record in completions(tmp_path)]
+    assert providers == ["minimax", "openrouter", "custom"]
+
+
+def test_session_start_spools_the_project(tmp_path, data_dir, monkeypatch, capsys):
+    project = tmp_path / "my-project"
+    project.mkdir()
+    hook("session-start", monkeypatch, capsys, cwd=str(project))
+    (path,) = (tmp_path / ".tokenage" / "spool").glob("*.json")
+    report = SpoolReport.model_validate_json(path.read_text())
+    assert (report.agent, report.session_id, report.project) == (
+        "mcode",
+        SESSION,
+        "my-project",
+    )
+
+
+def test_tool_calls_attach_to_the_request_that_made_them(
+    tmp_path, data_dir, monkeypatch, capsys, clock
+):
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    asked = add_row(db)
+    tool = {"tool_name": "read", "tool_use_id": "toolu_1", "tool_input": {"p": SECRET}}
+    hook("pre-tool-use", monkeypatch, capsys, **tool)
+    clock["ms"] += 50
+    hook("post-tool-use", monkeypatch, capsys, duration_ms=42, **tool)
+    # PostToolUse without its PreToolUse still records the call.
+    hook("post-tool-use", monkeypatch, capsys, tool_name="bash", tool_use_id="t2")
+    add_row(db)
+    hook("stop", monkeypatch, capsys)
+
+    records = spooled(tmp_path)
+    assert [r["event.name"].split(".")[1] for r in records] == [
+        "tool_decision",
+        "tool_decision",
+        "message_completed",
+        "message_completed",
+    ]
+    read, bash, completion = records[:3]
+    assert read["message.id"] == bash["message.id"] == completion["message.id"]
+    assert row_of(completion) == asked
+    assert (read["tool_name"], read["duration_ms"]) == ("read", "42")
+    assert read["_ts"] == str((clock["ms"] - 50) * 1_000_000)
+    assert len(read["call_id"]) == 32 and "toolu_1" not in read["call_id"]
+    assert bash["tool_name"] == "bash" and "duration_ms" not in bash
+    state = json.loads(next(mcode_hooks.state_dir().glob("*.json")).read_text())
+    assert state["tools"] == []
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = {"ms": 1_800_000_000_000}
+    monkeypatch.setattr(mcode_hooks.time, "time_ns", lambda: now["ms"] * 1_000_000)
+    return now
+
+
+def test_a_failed_turn_is_recovered_by_the_next_hook(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    """mcode skips Stop on errors and SIGINT, but has committed the rows."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    add_row(db)
+    tool = {"tool_name": "read", "tool_use_id": "toolu_1"}
+    hook("pre-tool-use", monkeypatch, capsys, **tool)
+    hook("post-tool-use", monkeypatch, capsys, duration_ms=7, **tool)
+    add_row(db, output_tokens=2)  # The partial, cancelled request.
+    # No Stop. The next session, any session, sends them.
+    hook("session-start", monkeypatch, capsys, session_id="mvs_next")
+    records = spooled(tmp_path)
+    assert [r["event.name"] for r in records] == [
+        "mcode.tool_decision",
+        "mcode.message_completed",
+        "mcode.message_completed",
+    ]
+    assert records[0]["duration_ms"] == "7"
+    hook("stop", monkeypatch, capsys, session_id="mvs_next")
+    assert len(spooled(tmp_path)) == 3
+
+
+def test_rows_with_no_model_are_skipped_not_guessed(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    add_row(db, model=None)
+    add_row(db, session_id="bad session")
+    kept = add_row(db, model="MiniMax-M3")  # No provider prefix.
+    hook("stop", monkeypatch, capsys)
+    (only,) = completions(tmp_path)
+    assert row_of(only) == kept
+    assert only["model"] == "MiniMax-M3" and "provider" not in only
+    state = json.loads(next(mcode_hooks.state_dir().glob("*.json")).read_text())
+    assert state["cursor"] == kept
+
+
+def test_two_data_dirs_keep_their_own_cursor_and_ids(tmp_path, monkeypatch, capsys):
+    first, second = tmp_path / "one", tmp_path / "two"
+    for directory in (first, second):
+        ledger(directory)
+        use(directory, monkeypatch)
+        hook("session-start", monkeypatch, capsys)
+    add_row(first / mcode_hooks.LEDGER)
+    add_row(second / mcode_hooks.LEDGER)
+    use(first, monkeypatch)
+    hook("stop", monkeypatch, capsys)
+    use(second, monkeypatch)
+    hook("stop", monkeypatch, capsys)
+
+    one, two = completions(tmp_path)
+    assert row_of(one) == row_of(two) == 1
+    assert store_of(one) != store_of(two)
+    assert len(list(mcode_hooks.state_dir().glob("*.json"))) == 2
+
+
+def test_data_dir_falls_back_to_the_default_profile(tmp_path, monkeypatch):
+    assert mcode_hooks.data_dir() == tmp_path / ".minimax"
+    monkeypatch.setenv("MINIMAX_DATA_DIR", "relative")
+    assert mcode_hooks.data_dir() == tmp_path / ".minimax"
+    # Not created yet is fine: the plugin's own data dir is never guessed.
+    monkeypatch.setenv("MINIMAX_DATA_DIR", str(tmp_path / "custom"))
+    assert mcode_hooks.data_dir() == tmp_path / "custom"
+
+
+def test_a_new_login_starts_at_the_newest_row(tmp_path, data_dir, monkeypatch, capsys):
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    add_row(db)
+    sign_in("another-token")  # The first login's row is never sent as this one.
+    hook("pre-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t")
+    hook("stop", monkeypatch, capsys)
+    assert spool_files(tmp_path) == []
+    kept = add_row(db, turn="turn_2")
+    hook("stop", monkeypatch, capsys)
+    (only,) = completions(tmp_path)
+    assert row_of(only) == kept
+
+
+def test_signed_out_rows_are_passed_unsent(tmp_path, data_dir, monkeypatch, capsys):
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    (tmp_path / ".tokenage" / "credentials.json").unlink()
+    add_row(db)
+    hook("stop", monkeypatch, capsys)
+    sign_in("fake-ingest")
+    hook("session-start", monkeypatch, capsys)
+    kept = add_row(db)
+    hook("stop", monkeypatch, capsys)
+    (only,) = completions(tmp_path)
+    assert row_of(only) == kept
+
+
+def test_a_failed_spool_keeps_the_rows_for_the_next_hook(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    add_row(db)
+    with monkeypatch.context() as patch:
+        patch.setattr(mcode_hooks, "_spool", lambda *a, **k: False)
+        hook("stop", monkeypatch, capsys)
+    assert spool_files(tmp_path) == []
+    hook("stop", monkeypatch, capsys)
+    assert len(completions(tmp_path)) == 1
+
+
+def test_a_long_backlog_is_split_into_bounded_files(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    add_row(db, repeat=250)
+    hook("stop", monkeypatch, capsys)
+    files = spool_files(tmp_path)
+    assert len(completions(tmp_path)) == 250
+    assert len({r["message.id"] for r in completions(tmp_path)}) == 250
+    for path in files:
+        records = json.loads(path.read_text())["resourceLogs"][0]["scopeLogs"][0]
+        assert len(records["logRecords"]) <= mcode_hooks.OTLP_MAX_RECORDS
+        assert path.stat().st_size <= mcode_hooks.OTLP_MAX_BYTES
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "CREATE TABLE something_else (id INTEGER PRIMARY KEY)",
+        DDL.replace("cache_write_tokens INTEGER NOT NULL,", ""),
+        DDL.replace("id INTEGER PRIMARY KEY AUTOINCREMENT", "id INTEGER"),
+    ],
+)
+def test_an_unknown_ledger_fails_open(tmp_path, monkeypatch, capsys, ddl):
+    directory = tmp_path / "future"
+    db = ledger(directory, ddl)
+    use(directory, monkeypatch)
+    for event in mcode_hooks.EVENTS:
+        hook(event, monkeypatch, capsys, tool_name="read", tool_use_id="t")
+    assert spool_files(tmp_path) == []
+    # At most the not-created-yet marker (cursor 0), never a drained cursor.
+    for path in mcode_hooks.state_dir().glob("*.json"):
+        assert json.loads(path.read_text())["cursor"] == 0
+    assert mcode_hooks.ledger_supported(directory) is False
+    assert mcode_hooks.ledger_supported(tmp_path / "missing") is None
+    with sqlite3.connect(db) as conn:  # Untouched: still opens, no new tables.
+        assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+
+
+@pytest.mark.parametrize("payload", ["", "not json", "[]", '{"session_id": 1}'])
+@pytest.mark.parametrize("event", [*mcode_hooks.EVENTS, "unknown"])
+def test_hooks_always_answer_and_never_fail(
+    tmp_path, data_dir, monkeypatch, capsys, event, payload
+):
+    run(event, payload, monkeypatch, capsys)
+
+
+def test_the_ledger_is_opened_read_only(tmp_path, data_dir):
+    db = data_dir / mcode_hooks.LEDGER
+    with pytest.raises(sqlite3.OperationalError):
+        with mcode_hooks.connect(db) as conn:
+            conn.execute("DELETE FROM local_runtime_token_usage")
+
+
+# ----------------------------------------------------------------- setup
+
+
+def target(tmp_path) -> Path:
+    return tmp_path / ".minimax" / "plugins" / "tokenage"
+
+
+def test_configure_installs_a_hooks_only_plugin(tmp_path):
+    assert mcode.configure(target(tmp_path), "https://unused") == DONE
+    manifest = target(tmp_path) / ".claude-plugin" / "plugin.json"
+    document = json.loads(manifest.read_text())
+    assert document["name"] == "tokenage" and document["author"] == {"name": "tokenage"}
+    command = document["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert shlex.split(command) == [
+        "env",
+        f"TOKENAGE_HOME={tmp_path / '.tokenage'}",
+        f"MINIMAX_DATA_DIR={tmp_path / '.minimax'}",
+        str(tmp_path / "bin dir" / "tokenage"),
+        *["hook", "mcode", "stop"],
+    ]
+    assert document["hooks"]["PreToolUse"][0]["matcher"] == "*"
+    assert "unused" not in manifest.read_text()
+    assert mcode.state(target(tmp_path)) is True
+    assert setup.agent_targets()["mcode"] == str(target(tmp_path))
+
+
+def test_state_needs_every_hook(tmp_path):
+    mcode.configure(target(tmp_path), "")
+    manifest = target(tmp_path) / ".claude-plugin" / "plugin.json"
+    document = json.loads(manifest.read_text())
+    del document["hooks"]["PostToolUse"]
+    manifest.write_text(json.dumps(document))
+    assert mcode.state(target(tmp_path)) is False
+
+
+def test_another_plugin_named_tokenage_is_left_alone(tmp_path):
+    manifest = target(tmp_path) / ".claude-plugin" / "plugin.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"name": "tokenage", "author": {"name": "someone"}}')
+    assert mcode.configure(target(tmp_path), "") == FAILED
+    assert mcode.disable(target(tmp_path), None) == SKIPPED
+    assert mcode.state(target(tmp_path)) is False
+    assert "someone" in manifest.read_text()
+
+
+def test_disable_removes_the_plugin_and_cursors(tmp_path, monkeypatch, capsys):
+    data = tmp_path / ".minimax"
+    ledger(data)
+    mcode.configure(target(tmp_path), "")
+    capsys.readouterr()
+    use(data, monkeypatch)
+    hook("session-start", monkeypatch, capsys)
+    assert any(mcode_hooks.state_dir().iterdir())
+    assert mcode.disable(target(tmp_path), None) == DONE
+    assert not target(tmp_path).exists()
+    assert not mcode_hooks.state_dir().exists()
+    assert (data / "plugins").is_dir()  # mcode's own directory stays.
+    assert mcode.disable(target(tmp_path), None) == SKIPPED
+
+
+def test_mcode_is_detected_off_path_and_health_reports_support(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    assert setup.agent_path("mcode") is None
+    executable = tmp_path / ".minimax-code" / "bin" / "mcode"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    assert setup.agent_path("mcode") == str(executable)
+    assert "mcode" in setup.installed_agents()
+
+    endpoint = "https://collector.example/otlp/v1/logs"
+    assert setup.read_agent_states(endpoint)["mcode"]["status"] == "missing_config"
+    mcode.configure(target(tmp_path), endpoint)
+    assert setup.read_agent_states(endpoint)["mcode"]["status"] == "ready"
+    ledger(tmp_path / ".minimax", "CREATE TABLE renamed (id INTEGER PRIMARY KEY)")
+    health = setup.read_agent_states(endpoint)["mcode"]
+    assert (health["status"], health["endpoint_matches"]) == ("unsupported", False)
+
+
+def test_mcode_data_dir_follows_minimax_data_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("MINIMAX_DATA_DIR", str(tmp_path / "profile"))
+    assert setup.agent_targets()["mcode"] == str(
+        tmp_path / "profile" / "plugins" / "tokenage"
+    )
+
+
+def test_disable_agents_sweeps_the_plugin_without_the_command(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    mcode.configure(target(tmp_path), "")
+    outcome = setup.disable_agents(expected_endpoint=None)
+    assert "mcode" in outcome.removed
+    assert not target(tmp_path).exists()
+
+
+def test_stop_untracked_agents_removes_an_unchosen_plugin(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    mcode.configure(target(tmp_path), "")
+    setup.stop_untracked_agents([], "https://collector.example/otlp/v1/logs")
+    assert not target(tmp_path).exists()
+
+
+# ------------------------------------------------------------ review fixes
+
+
+def test_a_ledger_reset_in_place_is_sent_from_its_first_row(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    add_row(db, repeat=5)
+    hook("session-start", monkeypatch, capsys)  # Cursor at row 5.
+    with sqlite3.connect(db) as conn:  # Same file and inode, ids restart.
+        conn.executescript("DROP TABLE local_runtime_token_usage;" + DDL)
+        conn.execute("DELETE FROM sqlite_sequence")
+    first = add_row(db, ts=1_796_585_700_000)
+    hook("stop", monkeypatch, capsys)
+    (only,) = completions(tmp_path)
+    assert row_of(only) == first == 1
+    # Not the id an old row 1 had: the server would dedup it away.
+    assert only["message.id"].endswith(":1:1796585700000")
+
+
+def test_a_reset_ledger_that_grew_past_the_cursor_is_detected(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    add_row(db, repeat=2)
+    hook("session-start", monkeypatch, capsys)  # Cursor at row 2.
+    db.unlink()
+    ledger(data_dir)
+    add_row(db, repeat=3, ts=1_796_585_700_000)  # Row 2 is another request now.
+    hook("stop", monkeypatch, capsys)
+    assert [row_of(r) for r in completions(tmp_path)] == [1, 2, 3]
+
+
+def test_a_replaced_file_with_the_same_rows_keeps_its_cursor(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    add_row(db)
+    hook("session-start", monkeypatch, capsys)
+    kept = add_row(db, turn="turn_2")  # Written before a cancelled turn's Stop.
+    copy = db.with_name("swap.sqlite")
+    with sqlite3.connect(db) as conn:
+        conn.execute("VACUUM INTO ?", (str(copy),))
+    copy.replace(db)  # A new inode, the same ledger.
+    db.with_name(db.name + "-wal").unlink(missing_ok=True)
+    db.with_name(db.name + "-shm").unlink(missing_ok=True)
+    hook("session-start", monkeypatch, capsys)
+    (only,) = completions(tmp_path)
+    assert row_of(only) == kept
+
+
+def test_a_fresh_profiles_first_turn_is_sent(tmp_path, monkeypatch, capsys):
+    directory = tmp_path / "new"
+    use(directory, monkeypatch)
+    hook("session-start", monkeypatch, capsys)  # mcode has not made the ledger.
+    first = add_row(ledger(directory), ts=time.time_ns() // 1_000_000)
+    hook("stop", monkeypatch, capsys)
+    (only,) = completions(tmp_path)
+    assert row_of(only) == first
+
+
+def test_a_ledger_that_appears_with_history_is_not_backfilled(
+    tmp_path, monkeypatch, capsys
+):
+    directory = tmp_path / "new"
+    use(directory, monkeypatch)
+    hook("session-start", monkeypatch, capsys)  # No ledger yet.
+    db = ledger(directory)
+    add_row(db, repeat=50)  # Old rows, e.g. migrated in.
+    first = add_row(db, ts=time.time_ns() // 1_000_000)
+    hook("stop", monkeypatch, capsys)
+    (only,) = completions(tmp_path)
+    assert row_of(only) == first
+
+
+def test_a_new_store_prunes_retired_states(tmp_path, data_dir, monkeypatch, capsys):
+    states = mcode_hooks.state_dir()
+    states.mkdir(parents=True)
+    old = states / "retired.json"
+    old.write_text("{}")
+    os.utime(old, (0, 0))
+    hook("session-start", monkeypatch, capsys)
+    assert not old.exists() and any(states.glob("*.json"))
+
+
+def test_health_waits_for_an_unmigrated_or_busy_ledger(tmp_path, monkeypatch):
+    directory = tmp_path / "profile"
+    db = directory / mcode_hooks.LEDGER
+    db.parent.mkdir(parents=True)
+    db.write_bytes(b"")  # Created, not migrated yet.
+    assert mcode_hooks.ledger_supported(directory) is None
+
+    def busy(_db):
+        raise sqlite3.OperationalError("database is locked")
+
+    ledger(directory)
+    monkeypatch.setattr(mcode_hooks, "connect", busy)
+    assert mcode_hooks.ledger_supported(directory) is None
+
+
+def test_state_checks_the_baked_tokenage_home(tmp_path, monkeypatch):
+    mcode.configure(target(tmp_path), "")
+    assert mcode.state(target(tmp_path)) is True
+    monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path / "moved"))
+    assert mcode.state(target(tmp_path)) is False
+
+
+def test_mcode_plugin_disable_is_its_own_status(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    db = ledger(tmp_path / ".minimax")
+    mcode.configure(target(tmp_path), "")
+    with sqlite3.connect(db) as conn:  # What `mcode plugin disable` records.
+        conn.execute(
+            "CREATE TABLE local_runtime_plugin_local_disabled "
+            "(canonical_root TEXT PRIMARY KEY, updated_at_ms INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO local_runtime_plugin_local_disabled VALUES (?, 0)",
+            (str(target(tmp_path)),),
+        )
+    health = setup.read_agent_states("https://c")["mcode"]
+    assert (health["status"], health["endpoint_matches"]) == ("plugin_disabled", False)
+    capsys.readouterr()
+    assert mcode.configure(target(tmp_path), "") == DONE
+    assert "run `mcode plugin enable tokenage`" in capsys.readouterr().out
+
+
+def test_a_new_data_dir_removes_the_old_profiles_plugin(tmp_path, monkeypatch):
+    first = tmp_path / "a" / "plugins" / "tokenage"
+    second = tmp_path / "b" / "plugins" / "tokenage"
+    mcode.configure(first, "")
+    mcode.configure(second, "")
+    assert not first.exists()
+    assert setup.disable_agents(expected_endpoint=None).removed == ["mcode"]
+    assert not second.exists()
+
+
+def test_a_relative_data_dir_is_ignored_like_the_hook_does(tmp_path, monkeypatch):
+    monkeypatch.setenv("MINIMAX_DATA_DIR", "profile")
+    assert mcode.default_data_dir() == tmp_path / ".minimax"
+
+
+def test_the_configured_data_dir_is_used_without_the_variable(tmp_path, monkeypatch):
+    profile = tmp_path / "work"
+    monkeypatch.setenv("MINIMAX_DATA_DIR", str(profile))
+    assert setup.wire_agents(logs_endpoint="https://c", token=None, agents=["mcode"])
+    monkeypatch.delenv("MINIMAX_DATA_DIR")  # The service, or another shell.
+    plugin = profile / "plugins" / "tokenage"
+    assert setup.agent_targets()["mcode"] == str(plugin)
+    assert setup.read_agent_states(None)["mcode"]["configured"] is True
+    assert "mcode" in setup.disable_agents(expected_endpoint=None).removed
+    assert not plugin.exists()
+
+
+def test_disable_keeps_a_lock_a_running_hook_holds(tmp_path, data_dir, monkeypatch):
+    import fcntl
+    import os
+
+    mcode.configure(data_dir / "plugins" / "tokenage", "")
+    states = mcode_hooks.state_dir()
+    states.mkdir(parents=True)
+    (states / "a.json").write_text("{}")
+    lock = states / "a.lock"
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert mcode.disable(data_dir / "plugins" / "tokenage", None) == DONE
+        assert lock.exists() and not (states / "a.json").exists()
+    finally:
+        os.close(fd)
+
+
+# ------------------------------------------------------------ CodeRabbit round
+
+
+def test_disable_also_removes_the_saved_profiles_plugin(tmp_path, monkeypatch):
+    saved = tmp_path / "a" / "plugins" / "tokenage"
+    mcode.configure(saved, "")
+    monkeypatch.setenv("MINIMAX_DATA_DIR", str(tmp_path / "b"))  # Points elsewhere.
+    assert setup.disable_agents(expected_endpoint=None).removed == ["mcode"]
+    assert not saved.exists()
+    mcode.configure(saved, "")
+    setup.stop_untracked_agents([], "https://collector.example/otlp/v1/logs")
+    assert not saved.exists()
+
+
+def test_a_failed_old_plugin_removal_keeps_the_saved_profile(tmp_path, monkeypatch):
+    first = tmp_path / "a" / "plugins" / "tokenage"
+    second = tmp_path / "b" / "plugins" / "tokenage"
+    mcode.configure(first, "")
+    real_unlink = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path == first / mcode.MANIFEST:
+            raise PermissionError(path)
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert mcode.configure(second, "") == FAILED
+    assert not (second / mcode.MANIFEST).exists()
+    assert mcode.default_data_dir() == tmp_path / "a"
+
+
+def test_a_cleanup_failure_after_the_manifest_is_gone_installs_the_new_profile(
+    tmp_path, monkeypatch
+):
+    first = tmp_path / "a" / "plugins" / "tokenage"
+    second = tmp_path / "b" / "plugins" / "tokenage"
+    mcode.configure(first, "")
+    states = mcode_hooks.state_dir()
+    states.mkdir(parents=True)
+    (states / "cursor.json").write_text("{}")
+    real_unlink = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path.parent == states:  # The cursor sweep: the manifest is gone by now.
+            raise PermissionError(path)
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    # Nothing is left of the old profile, so tracking moves instead of stopping.
+    assert mcode.configure(second, "") == DONE
+    assert not (first / mcode.MANIFEST).exists()
+    assert (second / mcode.MANIFEST).exists()
+    assert mcode.default_data_dir() == tmp_path / "b"
+
+
+def test_the_cursor_mark_reads_the_ledger_the_drain_read(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    add_row(db, repeat=2)
+    hook("session-start", monkeypatch, capsys)  # Cursor at row 2.
+    add_row(db, repeat=3)
+    drain = mcode_hooks._drain
+
+    def drain_then_reset(*args):
+        drain(*args)  # Cursor at row 5; then the ledger restarts in place.
+        with sqlite3.connect(db) as conn:
+            conn.execute("DELETE FROM local_runtime_token_usage")
+            conn.execute("DELETE FROM sqlite_sequence")
+        add_row(db, repeat=5, ts=1_796_585_700_000)
+
+    monkeypatch.setattr(mcode_hooks, "_drain", drain_then_reset)
+    hook("stop", monkeypatch, capsys)
+    monkeypatch.setattr(mcode_hooks, "_drain", drain)
+    hook("stop", monkeypatch, capsys)
+    new = [r for r in completions(tmp_path) if r["_ts"].startswith("1796585700000")]
+    assert sorted(row_of(r) for r in new) == [1, 2, 3, 4, 5]
+
+
+# ------------------------------------------------------ CodeRabbit round 2
+
+
+def test_a_symlinked_profile_is_not_a_switch(tmp_path):
+    """MINIMAX_DATA_DIR moved from a profile to a symlink to it selects the same
+    database: the plugin is one, and its cursor must not be swept."""
+    real, alias = tmp_path / "real", tmp_path / "alias"
+    (real / "plugins").mkdir(parents=True)
+    alias.symlink_to(real)
+    mcode.configure(real / "plugins" / "tokenage", "")
+    states = mcode_hooks.state_dir()
+    states.mkdir(parents=True, exist_ok=True)
+    (states / "cursor.json").write_text('{"cursor": 7}')
+
+    assert mcode.configure(alias / "plugins" / "tokenage", "") == DONE
+    assert (states / "cursor.json").exists()  # Pending rows are still tracked.
+    assert mcode.state(alias / "plugins" / "tokenage") is True
+    # The manifest is still rewritten for the environment path that changed.
+    command = json.loads((alias / "plugins" / "tokenage" / mcode.MANIFEST).read_text())[
+        "hooks"
+    ]["Stop"][0]["hooks"][0]["command"]
+    assert f"MINIMAX_DATA_DIR={alias}" in shlex.split(command)
+
+
+def test_the_cursor_needs_an_integer_rowid_alias(tmp_path):
+    """A TEXT primary key is not a rowid alias, so the cursor cannot order it."""
+    text = tmp_path / "text"
+    ledger(
+        text, DDL.replace("id INTEGER PRIMARY KEY AUTOINCREMENT", "id TEXT PRIMARY KEY")
+    )
+    assert mcode_hooks.ledger_supported(text) is False
+    # The same rowid alias, declared in any case.
+    lower = tmp_path / "lower"
+    ledger(
+        lower,
+        DDL.replace(
+            "id INTEGER PRIMARY KEY AUTOINCREMENT",
+            "id integer primary key autoincrement",
+        ),
+    )
+    assert mcode_hooks.ledger_supported(lower) is True
+
+
+def test_another_logins_waiting_checkpoint_is_replaced(tmp_path, monkeypatch, capsys):
+    directory = tmp_path / "new"
+    use(directory, monkeypatch)
+    hook("session-start", monkeypatch, capsys)  # No ledger yet: account A waits.
+    sign_in("another-token")
+    hook("session-start", monkeypatch, capsys)  # Account B: its own first turn.
+    first = add_row(ledger(directory), ts=time.time_ns() // 1_000_000)
+    hook("stop", monkeypatch, capsys)
+    (only,) = completions(tmp_path)
+    assert row_of(only) == first
+
+
+def test_the_same_logins_waiting_checkpoint_is_kept(tmp_path, monkeypatch, capsys):
+    directory = tmp_path / "new"
+    use(directory, monkeypatch)
+    hook("session-start", monkeypatch, capsys)
+    (path,) = mcode_hooks.state_dir().glob("*.json")
+    before = path.read_text()
+    hook("session-start", monkeypatch, capsys)
+    assert path.read_text() == before
+
+
+# ------------------------------------------------------ CodeRabbit round 3
+
+
+def test_a_timeout_after_a_spooled_batch_saves_its_cursor(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    """The hook's time budget can run out in the middle of a drain. What was
+    already spooled is saved then, or a slow system re-spools the same prefix
+    forever and never reaches the later rows."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)  # Cursor at 0.
+    add_row(db, repeat=250)
+    hook("pre-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t")
+    records = mcode_hooks._row_records
+    converted = []
+
+    def converting(row, *args):
+        converted.append(row[0])
+        if len(converted) > mcode_hooks.DRAIN_ROWS:  # The budget ends in page 2.
+            raise TimeoutError()  # What SIGALRM raises in main().
+
+        return records(row, *args)
+
+    monkeypatch.setattr(mcode_hooks, "_row_records", converting)
+    hook("stop", monkeypatch, capsys)
+    monkeypatch.setattr(mcode_hooks, "_row_records", records)
+
+    assert sorted(row_of(r) for r in completions(tmp_path)) == list(range(1, 101))
+    state = json.loads(next(mcode_hooks.state_dir().glob("*.json")).read_text())
+    assert state["cursor"] == 100
+    assert state["mark"] == [SESSION, 1_796_585_618_822]
+    assert [tool["row_id"] for tool in state["tools"]] == [250]
+
+    hook("stop", monkeypatch, capsys)  # Page 1 is not spooled a second time.
+    assert sorted(row_of(r) for r in completions(tmp_path)) == list(range(1, 251))
+    state = json.loads(next(mcode_hooks.state_dir().glob("*.json")).read_text())
+    assert state["tools"] == []
+
+
+def test_a_composite_primary_key_is_not_a_rowid_alias(tmp_path, monkeypatch, capsys):
+    """With PRIMARY KEY (id, session_id) an id can recur in another session, so
+    a row that lands below the cursor is never read and its usage is lost."""
+    directory = tmp_path / "composite"
+    ledger(
+        directory,
+        DDL.replace(
+            "id INTEGER PRIMARY KEY AUTOINCREMENT", "id INTEGER NOT NULL"
+        ).replace(
+            "  raw TEXT\n);",
+            "  raw TEXT,\n  PRIMARY KEY (id, session_id)\n);",
+        ),
+    )
+    use(directory, monkeypatch)
+    for event in mcode_hooks.EVENTS:
+        hook(event, monkeypatch, capsys, tool_name="read", tool_use_id="t")
+    assert spool_files(tmp_path) == []
+    assert mcode_hooks.ledger_supported(directory) is False
+
+
+def test_disable_finishes_a_cursor_cleanup_the_manifest_left_behind(
+    tmp_path, monkeypatch
+):
+    """A cleanup that failed after the manifest was unlinked leaves cursors a
+    later disable must still sweep: a re-enable would reuse them and send the
+    usage recorded while tracking was off."""
+    mcode.configure(target(tmp_path), "")
+    states = mcode_hooks.state_dir()
+    states.mkdir(parents=True)
+    (states / "cursor.json").write_text("{}")
+    real_unlink = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path.parent == states:  # The cursor sweep: the manifest is gone by now.
+            raise PermissionError(path)
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert mcode.disable(target(tmp_path), None) == FAILED
+    assert not (target(tmp_path) / mcode.MANIFEST).exists()
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+
+    assert mcode.disable(target(tmp_path), None) == SKIPPED
+    assert not mcode_hooks.state_dir().exists()

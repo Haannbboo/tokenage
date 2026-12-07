@@ -39,9 +39,14 @@ AGY_TOOL_DECISION_EVENT = "agy.tool_decision"
 AGY_MAX_BUFFERED_TOOLS = 100
 AGY_MAX_ID_LEN = 256
 _AGY_IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@+\-]{1,128}")  # Matches the client hook.
+MCODE_EVENT = "mcode.message_completed"
+MCODE_TOOL_DECISION_EVENT = "mcode.tool_decision"
+_MCODE_MODEL = re.compile(r"[A-Za-z0-9_.:@+/\-]{1,128}")  # Matches the client hook.
+_MCODE_PROVIDER = re.compile(r"[a-z0-9._\-]{1,64}")
 CODEX_SERVICE_NAMES = {"codex_cli_rs", "codex_exec", "codex-app-server"}
 KILO_SERVICE_NAMES = {"kilo"}
 AGY_SERVICE_NAMES = {"agy"}
+MCODE_SERVICE_NAMES = {"mcode"}
 RETIRED_SERVICE_NAMES = {"gemini-cli"}
 
 # State cache for merging Codex events: conversation key -> {duration_ms, ttft_ms, start_ms}
@@ -58,6 +63,7 @@ _opencode_tool_buffer = SharedMapping("otlp:opencode-tools")  # keyed by message
 _agy_tool_buffer = SharedMapping(
     "otlp:agy-tools"
 )  # keyed by user, device, session and message
+_mcode_tool_buffer = SharedMapping("otlp:mcode-tools")  # keyed like agy's
 
 # Most recent Claude usage row per prompt.id: prompt_key -> (usage_id, session_id, ts_ms).
 # Claude's prompt.id spans a whole user turn, so this lets a trailing tool_result
@@ -673,6 +679,106 @@ def _parse_agy_record(
             )
 
 
+_MCODE_TOKEN_ATTRIBUTES = {
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_creation_tokens",
+    "reasoning_token_count",
+}
+_MCODE_CHECKED = {"model", "provider", "tool_name", *_MCODE_TOKEN_ATTRIBUTES}
+
+
+def _valid_mcode_attribute(key: str, value: object) -> bool:
+    if key in _MCODE_TOKEN_ATTRIBUTES:
+        return (
+            isinstance(value, (int, str))
+            and not isinstance(value, bool)
+            # Non-negative, within int64, and int() cannot raise.
+            and re.fullmatch(r"[0-9]{1,18}", str(value)) is not None
+        )
+    if key == "model":
+        return isinstance(value, str) and _MCODE_MODEL.fullmatch(value) is not None
+    if key == "provider":
+        return isinstance(value, str) and _MCODE_PROVIDER.fullmatch(value) is not None
+    return _valid_agy_identifier(value)  # tool_name
+
+
+def _parse_mcode_record(
+    record: dict,
+    attrs: list,
+    session_id: str | None,
+    *,
+    user_id: str,
+    device_id: str,
+    session: Session,
+) -> None:
+    def token_count(key: str) -> int | None:
+        value = _attr(attrs, key)
+        return int(value) if value is not None else None
+
+    message_id = _attr(attrs, "message.id")
+    valid_id = isinstance(message_id, str) and 0 < len(message_id) <= AGY_MAX_ID_LEN
+    # Clear buffered decisions even for a duplicate or tokenless completion.
+    tool_calls = (
+        _mcode_tool_buffer.pop(
+            _agy_tool_key(message_id, user_id, device_id, session_id), []
+        )
+        if valid_id
+        else []
+    )
+    model = _attr(attrs, "model")
+    if not valid_id or not _valid_mcode_attribute("model", model):
+        return  # The ledger row id is the only dedup key; no model, no price.
+    raw_input = token_count("input_tokens")
+    cached = token_count("cache_read_tokens")
+    completion = token_count("output_tokens")
+    cache_creation = token_count("cache_creation_tokens")
+    provider = _attr(attrs, "provider")
+    # The ledger's input, cache read and cache write counts are disjoint.
+    # Pricing expects prompt tokens to include cache reads.
+    prompt_tokens = (raw_input or 0) + (cached or 0)
+    usage = record_usage(
+        ts=_usage_ts_us(record),
+        provider=provider
+        if _valid_mcode_attribute("provider", provider)
+        else "minimax",
+        model=model,
+        user_id=user_id,
+        device_id=device_id,
+        client_source="mcode",
+        session_id=session_id,
+        endpoint="otlp",
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion,
+        cached_tokens=cached,
+        cache_creation_tokens=cache_creation,
+        # ponytail: passed as reported; whether output_tokens includes it is
+        # unverified for mcode's OpenAI-style adapters.
+        reasoning_tokens=token_count("reasoning_token_count"),
+        total_tokens=prompt_tokens + (completion or 0) + (cache_creation or 0),
+        status=_optional_int_attr(attrs, "http.response.status_code"),
+        idempotency_key=message_id,
+        session=session,
+    )
+    if usage:
+        for tool_info in tool_calls:
+            tool_key = _agy_tool_key(
+                tool_info["tool_use_id"], user_id, device_id, session_id
+            )
+            record_tool_call(
+                tool_use_id=f"mcode:{hashlib.sha256(tool_key.encode()).hexdigest()}",
+                usage_id=usage.id,
+                session_id=usage.session_id,
+                tool_name=tool_info["tool_name"],
+                duration_ms=tool_info["duration_ms"],
+                user_id=user_id,
+                client_source="mcode",
+                ts=tool_info["ts"],
+                session=session,
+            )
+
+
 def _codex_state_for(attrs: list, user_id: str) -> tuple[str, dict] | None:
     """Return the key and mutable per-conversation Codex state.
 
@@ -961,6 +1067,28 @@ def _parse_log_record(
                 duration_ms=_optional_int_attr(attrs, "duration_ms"),
                 max_entries=AGY_MAX_BUFFERED_TOOLS,
             )
+    elif (
+        event_name == MCODE_TOOL_DECISION_EVENT and service_name in MCODE_SERVICE_NAMES
+    ):
+        message_id = _attr(attrs, "message.id")
+        tool_name = _attr(attrs, "tool_name")
+        call_id = _attr(attrs, "call_id")
+        if (
+            isinstance(message_id, str)
+            and 0 < len(message_id) <= AGY_MAX_ID_LEN
+            and _valid_agy_identifier(tool_name)
+            and isinstance(call_id, str)
+            and 0 < len(call_id) <= AGY_MAX_ID_LEN
+        ):
+            _buffer_tool_call(
+                _mcode_tool_buffer,
+                _agy_tool_key(message_id, user_id, device_id, usage_session_id),
+                tool_name=tool_name,
+                tool_use_id=call_id,
+                ts=ts_attr,
+                duration_ms=_optional_int_attr(attrs, "duration_ms"),
+                max_entries=AGY_MAX_BUFFERED_TOOLS,
+            )
 
     if (
         event_name == CLAUDE_EVENT or event_name == "api_request"
@@ -1050,6 +1178,15 @@ def _parse_log_record(
             device_id=device_id,
             session=session,
         )
+    elif event_name == MCODE_EVENT and service_name in MCODE_SERVICE_NAMES:
+        _parse_mcode_record(
+            record,
+            attrs,
+            usage_session_id,
+            user_id=user_id,
+            device_id=device_id,
+            session=session,
+        )
 
 
 # Runs only standalone (`uvicorn src.otlp:app`). src/api.py mounts this app
@@ -1131,7 +1268,9 @@ _QUEUE_ATTRIBUTES = frozenset(
 )
 
 
-def _queue_record(record: dict, service_name: str = "") -> dict:
+def _queue_record(record: dict, service_name: str = "") -> dict | None:
+    """The record's known attributes, or None for an mcode record with a
+    malformed token count: dropped whole, never stored as a zero."""
     attributes = []
     for attr in record.get("attributes", []):
         if attr.get("key") not in _QUEUE_ATTRIBUTES:
@@ -1149,6 +1288,24 @@ def _queue_record(record: dict, service_name: str = "") -> dict:
             and not _valid_agy_identifier(value.get("stringValue"))
         ):
             continue
+        if service_name in MCODE_SERVICE_NAMES and attr["key"] in _MCODE_CHECKED:
+            kind = (
+                "intValue" if attr["key"] in _MCODE_TOKEN_ATTRIBUTES else "stringValue"
+            )
+            # One kind only: _attr reads intValue before stringValue.
+            if list(value) != [kind] or not _valid_mcode_attribute(
+                attr["key"], value[kind]
+            ):
+                if kind == "intValue":
+                    # Reported, not hidden, like the records dropped past
+                    # otlp.max_records_per_request: the attribute key only,
+                    # never its value, tokens or any other content.
+                    log.warning(
+                        "Dropped an mcode record with a malformed token count for %s",
+                        attr["key"],
+                    )
+                    return None  # Its buffered tools expire unattached.
+                continue
         attributes.append({"key": attr["key"], "value": value})
     return {
         "timeUnixNano": record.get("timeUnixNano", "0"),
@@ -1193,19 +1350,13 @@ async def receive_logs(request: Request):
         )
         records = records[:max_records]
 
-    if records:
-        await asyncio.to_thread(
-            publish,
-            user_id,
-            [
-                {
-                    "kind": "otlp",
-                    "device_id": device_id,
-                    "record": (_queue_record(record, service), service, session),
-                }
-                for record, service, session in records
-            ],
-        )
+    queued = [
+        {"kind": "otlp", "device_id": device_id, "record": (q, service, session)}
+        for record, service, session in records
+        if (q := _queue_record(record, service)) is not None
+    ]
+    if queued:
+        await asyncio.to_thread(publish, user_id, queued)
     if rejected:
         # OTLP partial success: still 200 so the exporter does not retry the same
         # oversized batch forever, but the dropped count is reported, not hidden.

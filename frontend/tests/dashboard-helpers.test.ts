@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { fillPeriodGaps } from '../src/periodGaps'
 import { describePeriod, periodLabelText } from '../src/periodLabels'
 import { sparklineScale } from '../src/sparklineScale'
-import { sortTrendRows, trendTooltipX } from '../src/charts/trendTooltip'
+import { sortTrendRows, trendTooltipMaxWidth, trendTooltipX } from '../src/charts/trendTooltip'
 import type { DailyUsage } from '../src/types'
 import { DEFAULT_COL_WIDTHS } from '../src/hooks/useLogsData'
 import { DEFAULT_REQUEST_LOG_COLUMNS, REQUEST_LOG_COLUMNS } from '../src/hooks/useRequestLogColumns'
@@ -133,24 +133,49 @@ describe('trend tooltip helpers', () => {
     expect(sortTrendRows(tied, 'tokens').map(r => r.model)).toEqual(['b', 'a'])
   })
 
-  it('centres on the cursor in the middle', () => {
-    expect(trendTooltipX(500, 1000, 520, 192)).toBe(500)
+  it('places the tooltip beside the period on the right when it fits', () => {
+    expect(trendTooltipX(60, 1000, 300, 40)).toBe(88)
+    expect(trendTooltipX(500, 1000, 300, 40)).toBe(528)
   })
 
-  it('keeps moving near the edges instead of freezing', () => {
-    expect(trendTooltipX(0, 1000, 520, 192)).toBeLessThan(trendTooltipX(60, 1000, 520, 192))
-    expect(trendTooltipX(1000, 1000, 520, 192)).toBeGreaterThan(trendTooltipX(940, 1000, 520, 192))
+  it('flips to the left when there is no room on the right', () => {
+    expect(trendTooltipX(940, 1000, 300, 40)).toBe(612)
+    expect(trendTooltipX(700, 1000, 300, 40)).toBe(372)
   })
 
-  it('never drifts past the available overflow', () => {
-    expect(trendTooltipX(0, 1000, 520, 0)).toBe(268)
-    expect(trendTooltipX(0, 1000, 520, 192)).toBe(76)
-    expect(trendTooltipX(1000, 1000, 520, 0)).toBe(732)
-    expect(trendTooltipX(1000, 1000, 520, 192)).toBe(924)
+  it.each([280, 360, 420, 510, 800, 1000, 1400])('places tooltips for real bucket widths on a %ipx chart', chartWidth => {
+    const paddingX = 60
+    const plotWidth = 1000 - 2 * paddingX
+    for (const count of [1, 2, 5, 7, 21, 90, 365]) {
+      const periodWidth = plotWidth / count * chartWidth / 1000
+      for (let index = 0; index < count; index++) {
+        const centre = paddingX * chartWidth / 1000 + (index + 0.5) * periodWidth
+        const clearance = periodWidth / 2 + 8
+        const left = centre - clearance
+        const right = chartWidth - centre - clearance
+        const cap = trendTooltipMaxWidth(centre, chartWidth, periodWidth)
+        for (const naturalWidth of [200, 280, 400, 520]) {
+          const width = Math.min(naturalWidth, cap)
+          // offsetWidth rounds the rendered width before placement.
+          const x = trendTooltipX(centre, chartWidth, Math.round(width), periodWidth)
+          const epsilon = 0.5 + 1e-9
+          expect(x).toBeGreaterThanOrEqual(0)
+          expect(x + width).toBeLessThanOrEqual(chartWidth + epsilon)
+          if (Math.max(left, right) < 160) {
+            expect(cap).toBe(Math.min(520, chartWidth - 16))
+            expect(x).toBeLessThan(centre)
+            expect(x + width).toBeGreaterThan(centre)
+          } else {
+            expect(cap).toBe(Math.min(520, Math.max(left, right)))
+            expect(x >= centre + clearance - epsilon || x + width <= left + epsilon).toBe(true)
+          }
+        }
+      }
+    }
   })
 
   it('handles a zero-width chart', () => {
-    expect(trendTooltipX(10, 0, 520, 0)).toBe(0)
+    expect(trendTooltipX(0, 0, 520, 0)).toBe(0)
   })
 })
 

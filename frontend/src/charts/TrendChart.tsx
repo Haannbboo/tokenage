@@ -7,7 +7,7 @@ import { describePeriod, periodLabelText } from '../periodLabels'
 import { useApp } from '../contexts/AppContext'
 import { ChartTooltip, TooltipRow, TooltipDivider, TooltipTitle } from './ChartTooltip'
 import { TREND_NEUTRAL, trendSeriesColors } from './trendColors'
-import { sortTrendRows, trendTooltipX } from './trendTooltip'
+import { sortTrendRows, trendTooltipMaxWidth, trendTooltipX } from './trendTooltip'
 import { trendBarHeight, trendDotScale, trendLabelIndices } from './trendScale'
 import { getLang, LANG_LOCALES, t } from '../i18n/index.ts'
 import { ReadState, useReadRetry } from '../components/ReadState'
@@ -62,7 +62,7 @@ export function TrendChart({
   const [highlightedModel, setHighlightedModel] = useState<string | null>(null);
   const chartAreaRef = useRef<HTMLDivElement>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
-  const tooltipXRef = useRef(268);
+  const tooltipIndexRef = useRef(0);
   const tooltipWidthRef = useRef(520);
   const chartId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const hoverBandId = `trend-hover-band-${chartId}`;
@@ -94,27 +94,23 @@ export function TrendChart({
 
   const hoveredData = hoveredIdx !== null ? filled[hoveredIdx] : null;
   const hoverColor = 'var(--text-muted)';
-  // Follow the cursor without re-rendering the chart: only a bucket change
-  // updates React state, while the tooltip moves on its own transform.
-  // Near the edges the tooltip slows down and drifts past the plot instead of
-  // pinning itself a full tooltip-width away from the pointer.
+  // Anchor to the period so the tooltip stays put as the pointer moves within a bar.
   const placeTooltip = (rect: DOMRect, measure = false) => {
     const tooltip = tooltipRef.current;
     if (!tooltip || rect.width === 0) return;
+    const periodWidth = chartWidth / filled.length * rect.width / 1000;
+    const periodX = paddingX * rect.width / 1000 + (tooltipIndexRef.current + 0.5) * periodWidth;
+    tooltip.style.maxWidth = `${trendTooltipMaxWidth(periodX, rect.width, periodWidth)}px`;
     if (measure) tooltipWidthRef.current = tooltip.offsetWidth || tooltipWidthRef.current;
-    const overflow = Math.min(
-      Math.max(0, rect.left - 8),
-      Math.max(0, window.innerWidth - rect.right - 8),
-    );
-    const x = trendTooltipX(tooltipXRef.current, rect.width, tooltipWidthRef.current, overflow);
-    tooltip.style.transform = `translate3d(${x}px, 0, 0) translateX(-50%)`;
+    const x = trendTooltipX(periodX, rect.width, tooltipWidthRef.current, periodWidth);
+    tooltip.style.transform = `translate3d(${x}px, 0, 0)`;
   };
   const handlePointer = (e: PointerEvent<SVGRectElement>) => {
     const rect = chartAreaRef.current?.getBoundingClientRect();
     if (!rect || rect.width === 0) return;
     const ratio = (((e.clientX - rect.left) / rect.width) * 1000 - paddingX) / chartWidth;
     const idx = Math.min(filled.length - 1, Math.max(0, Math.floor(ratio * filled.length)));
-    tooltipXRef.current = e.clientX - rect.left;
+    tooltipIndexRef.current = idx;
     setHoveredIdx(prev => (prev === idx ? prev : idx));
     placeTooltip(rect);
   };
@@ -294,8 +290,9 @@ export function TrendChart({
                 style={{
                   width: 'max-content',
                   maxWidth: 'min(520px, calc(100% - 16px))',
+                  minWidth: 0,
                   fontVariantNumeric: 'tabular-nums',
-                  transform: 'translate3d(268px, 0, 0) translateX(-50%)',
+                  transform: 'translate3d(0, 0, 0)',
                   willChange: 'transform',
                   animation: 'trend-tooltip-in 120ms ease-out',
                 }}

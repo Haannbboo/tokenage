@@ -1,4 +1,4 @@
-import { Fragment, useState, useEffect, useLayoutEffect, useCallback, useRef, type CSSProperties } from 'react'
+import { Fragment, memo, useState, useEffect, useLayoutEffect, useCallback, useRef, type CSSProperties, type Dispatch, type SetStateAction } from 'react'
 import { useWindowVirtualizer } from '@tanstack/react-virtual'
 import { useSearchParams } from 'react-router-dom'
 import { useApp } from '../contexts/AppContext'
@@ -17,11 +17,62 @@ import { shortSessionId, resolveTimezone } from '../utils'
 import { renderRequestCell } from '../components/RequestCell'
 import { PageHeader, RefreshButton, SourceFilter } from '../components/PageHeader'
 import { expandableRowProps } from '../expandableRow'
+import type { UsageRow } from '../types'
+
+type LogRowProps = {
+  row: UsageRow
+  index: number
+  columns: { id: RequestLogColumnId }[]
+  tz: string
+  // Not read by the row: the cells translate and pick their theme-dependent
+  // icons at render time, so memo has to see both change to render them again.
+  lang: 'en' | 'zh'
+  theme: 'light' | 'dark'
+  colWidths: Record<RequestLogColumnId, number>
+  sessionHovered: boolean
+  recalculating: boolean
+  expanded: boolean
+  toolCalls: TimelineTool[] | null
+  measure: (el: HTMLTableSectionElement | null) => void
+  setExpandedRow: Dispatch<SetStateAction<string | null>>
+  setHoveredSession: (id: string | null) => void
+  setSessionFilter: (id: string | null) => void
+  handleRecalculateCost: (id: string) => Promise<void>
+  showToast: (message: string) => void
+}
+
+// Memoized on per-row values: scrolling re-renders LogsPage on every range
+// change, and only rows that enter the window (or change) should render again.
+const LogRow = memo(function LogRow({ row, index, columns, tz, colWidths, sessionHovered, recalculating, expanded, toolCalls, measure, setExpandedRow, setHoveredSession, setSessionFilter, handleRecalculateCost, showToast }: LogRowProps) {
+  const cellOptions = { tz, colWidths, hoveredSession: sessionHovered ? row.session_id ?? null : null, setSessionFilter, recalculatingId: recalculating ? row.id : null, handleRecalculateCost }
+  return (
+    <tbody data-index={index} ref={measure}>
+      <tr
+        {...expandableRowProps(expanded, () => setExpandedRow(expanded ? null : row.id))}
+        onMouseEnter={() => setHoveredSession(row.session_id ?? null)}
+        onMouseLeave={() => setHoveredSession(null)}
+      >
+        {columns.map((column) => (
+          <Fragment key={column.id}>{renderRequestCell(row, column.id, cellOptions)}</Fragment>
+        ))}
+      </tr>
+      {expanded && (
+        <tr className="expanded-row">
+          <td colSpan={columns.length}>
+            <div className="logs-visible">
+              <RequestDetail row={row} toolCalls={toolCalls} showToast={showToast} />
+            </div>
+          </td>
+        </tr>
+      )}
+    </tbody>
+  )
+})
 
 export function LogsPage() {
   // ?session=<id> deep-links the session filter; it stays in the URL so reload and Back keep it.
   const [searchParams, setSearchParams] = useSearchParams()
-  const { showToast, requestUsageRefresh, activeFilter, setActiveFilter, activeSource, setActiveSource, activeDevice, setActiveDevice, timezone, refreshTrigger } = useApp()
+  const { showToast, requestUsageRefresh, activeFilter, setActiveFilter, activeSource, setActiveSource, activeDevice, setActiveDevice, timezone, refreshTrigger, lang, theme } = useApp()
   const tz = resolveTimezone(timezone)
   const {
     columns,
@@ -39,12 +90,12 @@ export function LogsPage() {
 
   // Session filter state (local to logs view)
   const sessionFilter = searchParams.get('session')
-  const setSessionFilter = (id: string | null) => {
+  const setSessionFilter = useCallback((id: string | null) => {
     const next = new URLSearchParams(searchParams)
     if (id) next.set('session', id)
     else next.delete('session')
     setSearchParams(next, { replace: true })
-  }
+  }, [searchParams, setSearchParams])
 
   // Tool filter state (local to logs view)
   const [toolFilter, setToolFilter] = useState<string | null>(null)
@@ -77,9 +128,10 @@ export function LogsPage() {
   // The visible header is its own table, outside the rows' sideways scroller:
   // inside it, the scroller (not the window) would be the header's sticky
   // container. It scrolls sideways too, so its scrollbar sits under the sticky
-  // header, and the two mirror each other's scrollLeft.
+  // header, and either pane can drive the other's scrollLeft.
   const headRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const mirroredScrollLeft = useRef(new WeakMap<HTMLElement, number>())
   // The scroller's visible width: what full-width rows (empty state, details) fit.
   const [visibleWidth, setVisibleWidth] = useState<number | null>(null)
   // The body table: its document offset is where the virtualized rows start.
@@ -92,7 +144,7 @@ export function LogsPage() {
   const sentinelRef = useRef<HTMLDivElement>(null)
   const rowVirtualizer = useWindowVirtualizer({
     count: usageRows.length,
-    estimateSize: () => 52,
+    estimateSize: () => 60,
     getItemKey: useCallback((index: number) => usageRows[index].id, [usageRows]),
     overscan: 8,
     scrollMargin: tableTop,
@@ -120,7 +172,9 @@ export function LogsPage() {
   }, [filterHeight])
   useLayoutEffect(() => {
     const table = tableRef.current
-    if (!table) return
+    // Reading the offset forces a layout on every scroll commit; nothing above
+    // the table moves mid-scroll, and the commit that ends scrolling re-reads it.
+    if (!table || rowVirtualizer.isScrolling) return
     const top = table.getBoundingClientRect().top + window.scrollY
     setTableTop(prev => (Math.abs(prev - top) < 1 ? prev : top))
   })
@@ -154,8 +208,15 @@ export function LogsPage() {
     return () => observer.disconnect()
   }, [])
   const syncScroll = (from: HTMLElement, to: HTMLElement | null) => {
-    // Same value is a no-op, so mirroring both ways cannot loop.
-    if (to && to.scrollLeft !== from.scrollLeft) to.scrollLeft = from.scrollLeft
+    const offset = from.scrollLeft
+    const mirrored = mirroredScrollLeft.current
+    // Ignore echoes at the follower's actual position, including clamped offsets.
+    if (!to || mirrored.get(from) === offset) return
+    mirrored.delete(from)
+    const max = Math.max(0, to.scrollWidth - to.clientWidth)
+    const target = Math.max(0, Math.min(max, offset))
+    if (to.scrollLeft !== target) to.scrollLeft = target
+    mirrored.set(to, to.scrollLeft)
   }
   useEffect(() => {
     window.addEventListener('scroll', rememberAnchor, { passive: true })
@@ -194,7 +255,7 @@ export function LogsPage() {
 
   // Per-row cost recalculation
   const [recalculatingId, setRecalculatingId] = useState<string | null>(null)
-  const handleRecalculateCost = async (usageId: string) => {
+  const handleRecalculateCost = useCallback(async (usageId: string) => {
     if (recalculatingId !== null) return
     setRecalculatingId(usageId)
     try {
@@ -217,7 +278,7 @@ export function LogsPage() {
     } finally {
       setRecalculatingId(null)
     }
-  }
+  }, [recalculatingId, showToast, setUsageRows])
 
   // Both tables take their column widths from the same colgroup, so the header
   // lines up with the rows; wider than the panel, the rows scroll sideways.
@@ -339,7 +400,12 @@ export function LogsPage() {
 
       <div className="panel" style={visibleWidth ? { '--logs-table-visible': `${visibleWidth}px` } as CSSProperties : undefined}>
           {/* Visual only: the body table carries the column headers for assistive tech. */}
-          <div ref={headRef} className="logs-table-head" aria-hidden="true" onScroll={(e) => syncScroll(e.currentTarget, scrollRef.current)}>
+          <div
+            ref={headRef}
+            className="logs-table-head"
+            aria-hidden="true"
+            onScroll={(e) => syncScroll(e.currentTarget, scrollRef.current)}
+          >
             <table
               className="table"
               style={{ tableLayout: 'fixed', borderCollapse: 'separate', borderSpacing: 0 }}
@@ -392,27 +458,28 @@ export function LogsPage() {
             </tbody>
               {virtualRows.map(virtualRow => {
                 const row = usageRows[virtualRow.index]
+                const expanded = expandedRow === row.id
                 return (
-                <tbody key={row.id} data-index={virtualRow.index} ref={rowVirtualizer.measureElement}>
-                  <tr
-                    {...expandableRowProps(expandedRow === row.id, () => setExpandedRow(expandedRow === row.id ? null : row.id))}
-                    onMouseEnter={() => setHoveredSession(row.session_id ?? null)}
-                    onMouseLeave={() => setHoveredSession(null)}
-                  >
-                    {visibleColumns.map((column) => (
-                      <Fragment key={column.id}>{renderRequestCell(row, column.id, { tz, colWidths, hoveredSession, setSessionFilter, recalculatingId, handleRecalculateCost })}</Fragment>
-                    ))}
-                  </tr>
-                  {expandedRow === row.id && (
-                    <tr className="expanded-row">
-                      <td colSpan={visibleColumns.length}>
-                        <div className="logs-visible">
-                          <RequestDetail row={row} toolCalls={expandedToolCalls} showToast={showToast} />
-                        </div>
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
+                  <LogRow
+                    key={row.id}
+                    row={row}
+                    index={virtualRow.index}
+                    columns={visibleColumns}
+                    tz={tz}
+                    lang={lang}
+                    theme={theme}
+                    colWidths={colWidths}
+                    sessionHovered={hoveredSession !== null && hoveredSession === row.session_id}
+                    recalculating={recalculatingId === row.id}
+                    expanded={expanded}
+                    toolCalls={expanded ? expandedToolCalls : null}
+                    measure={rowVirtualizer.measureElement}
+                    setExpandedRow={setExpandedRow}
+                    setHoveredSession={setHoveredSession}
+                    setSessionFilter={setSessionFilter}
+                    handleRecalculateCost={handleRecalculateCost}
+                    showToast={showToast}
+                  />
                 )
               })}
             <tbody>

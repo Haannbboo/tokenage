@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fillGaps, formatProviderName, netThroughput, resolveTimezone } from '../src/utils'
+import { fillGaps, formatProviderName, formatTime, netThroughput, resolveTimezone } from '../src/utils'
 import { getSinceDate } from '../src/dateRange'
 import { overrideBody, pricingSourceOrder } from '../src/hooks/usePricingData'
 import { buildTimelineData } from '../src/components/RequestTimeline'
@@ -39,6 +39,26 @@ describe('date ranges and usage gaps', () => {
     expect(netThroughput(200, 500)).toBe(400)
     expect(netThroughput(200, 0)).toBe(0)
     expect(netThroughput(null, 500)).toBe(0)
+  })
+  it('formats times with a cached formatter per timezone', () => {
+    const ts = '2025-01-01T23:30:00Z'
+    const date = new Date(ts)
+    // Built the same way formatTime builds them: the default locale decides
+    // the digits, so matching a literal '23:30' would fail under e.g. ar_EG.
+    const expected = (timeZone: string) => new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone,
+    }).format(date)
+    const utc = formatTime(ts, 'UTC')
+    const tokyo = formatTime(ts, 'Asia/Tokyo')
+    expect(utc).toBe(expected('UTC'))
+    expect(tokyo).toBe(expected('Asia/Tokyo'))
+    expect(utc).not.toBe(tokyo)
+    expect(formatTime(ts, 'UTC')).toBe(utc)
   })
 })
 

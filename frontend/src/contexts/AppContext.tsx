@@ -2,7 +2,7 @@ import { createContext, useContext, useState, useCallback, useEffect } from 'rea
 import type { ReactNode } from 'react'
 import { toggleTheme, getTheme } from '../theme'
 import { useLang } from '../i18n/index.ts'
-import { getSavedTimezone, saveTimezone } from '../utils'
+import { getSavedTimezone, saveTimezone, getLocalTimezone, forgetLocalTimezone } from '../utils'
 import type { ActiveFilter, AuthUser, DateRangeOption } from '../types.ts'
 
 export type AuthState = {
@@ -80,6 +80,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [dateRange, setDateRange] = useState<DateRangeOption>('24h')
   const [timezone, setTimezoneState] = useState<string>(getSavedTimezone)
   const setTimezone = useCallback((tz: string) => { setTimezoneState(tz); saveTimezone(tz) }, [])
+  const [localTimezone, setLocalTimezone] = useState<string>(getLocalTimezone)
+
+  // An OS or browser zone change mid-session would otherwise stay invisible
+  // until a reload: 'auto', an unset zone and the fallback for a rejected zone
+  // all read a cached resolution. A hidden tab is the only moment worth
+  // re-checking, and one comparison is cheap. Publishing the new zone is what
+  // makes consumers re-render, so their next resolveTimezone/formatTime read
+  // follows it.
+  useEffect(() => {
+    const check = () => {
+      if (document.visibilityState !== 'visible') return
+      const local = getLocalTimezone()
+      if (local === localTimezone) return
+      forgetLocalTimezone()
+      setLocalTimezone(local)
+    }
+    document.addEventListener('visibilitychange', check)
+    return () => document.removeEventListener('visibilitychange', check)
+  }, [localTimezone])
 
   const [toast, setToast] = useState<{ message: string; visible: boolean }>({ message: '', visible: false })
   const showToast = useCallback((message: string) => {

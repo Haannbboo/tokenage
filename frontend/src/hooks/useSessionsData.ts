@@ -23,6 +23,7 @@ export function sessionFilterQuery(source: string | null, device: string | null,
 }
 export function useSessionsData(opts: { activeSource: string | null; dateRange: DateRangeOption; bucket: SessionBucket | null; project?: string | null }) {
   const { refreshTrigger, activeDevice, activeFilter, timezone } = useApp()
+  const tz = resolveTimezone(timezone)
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [distribution, setDistribution] = useState<SessionDistribution | null>(null)
   const [loadedFilter, setLoadedFilter] = useState<string | null>(null)
@@ -53,12 +54,12 @@ export function useSessionsData(opts: { activeSource: string | null; dateRange: 
     const params = new URLSearchParams(query)
     if (project !== null) params.set('project', project)
     params.set('granularity', parallelGranularity(opts.dateRange))
-    params.set('tz_offset', getTimezoneOffset(resolveTimezone(timezone)))
-    params.set('tz', resolveTimezone(timezone))
+    params.set('tz_offset', getTimezoneOffset(tz))
+    params.set('tz', tz)
     setDistributionLoading(true); setDistributionError(false)
     fetch(`/sessions/distribution?${params}`, { signal: controller.signal }).then(r => { if (!r.ok) throw new Error(); return r.json() }).then(setDistribution).catch(() => { if (!controller.signal.aborted) { setDistribution(null); setDistributionError(true) } }).finally(() => { if (!controller.signal.aborted) setDistributionLoading(false) })
     return () => controller.abort()
-  }, [query, project, opts.dateRange, timezone, refreshTrigger])
+  }, [query, project, opts.dateRange, tz, refreshTrigger])
   useEffect(() => {
     const filterKey = `${query}|${bucketKey}|${project}`
     if (previousFilter.current !== filterKey) {

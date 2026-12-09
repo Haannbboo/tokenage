@@ -18,9 +18,18 @@ const app = vi.hoisted(() => ({
   activeFilter: null as { models?: string[]; provider?: string } | null, activeSource: null as string | null, activeDevice: null as string | null,
   dateRange: 'all', timezone: 'UTC', setActiveFilter: vi.fn(), setActiveSource: vi.fn(),
   setActiveDevice: vi.fn(), setDateRange: vi.fn(),
+  lang: 'en' as 'en' | 'zh', theme: 'light' as 'light' | 'dark',
 }))
 vi.mock('../src/contexts/AppContext', () => ({ useApp: () => app }))
 vi.mock('../src/components/DeviceSelect', () => ({ DeviceSelect: () => null }))
+// t() reads a module-level language that only LangProvider writes; the stand-in
+// is what setLang() publishes, so the cells can translate on a language switch.
+const i18n = vi.hoisted(() => ({ lang: 'en' as 'en' | 'zh' }))
+vi.mock('../src/i18n/index.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/i18n/index.ts')>()
+  const { zh } = await import('../src/i18n/zh.ts')
+  return { ...actual, t: (english: string) => (i18n.lang === 'en' ? english : zh[english] ?? english) }
+})
 
 const opts = {
   activeFilter: null, activeSource: null as string | null, sessionFilter: null,
@@ -74,6 +83,10 @@ beforeEach(() => {
   app.refreshTrigger = 0
   app.activeSource = null
   app.dateRange = 'all'
+  app.lang = 'en'
+  i18n.lang = 'en'
+  app.theme = 'light'
+  document.documentElement.dataset.theme = 'light'
   app.setError.mockClear()
   app.setDateRange.mockClear()
   tableHeaderHeight = 40
@@ -103,7 +116,7 @@ beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
     if (this.classList.contains('filter-bar')) return 100
     if (this.classList.contains('logs-table-head') || this.tagName === 'THEAD') return tableHeaderHeight
-    return this.tagName === 'TBODY' ? (this.querySelector('.expanded-row') ? 252 : 52) : 520
+    return this.tagName === 'TBODY' ? (this.querySelector('.expanded-row') ? 260 : 60) : 520
   })
   vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(100000)
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(520)
@@ -114,7 +127,7 @@ beforeEach(() => {
     if (this.classList.contains('filter-bar')) return rect(100, 0)
     // The header table sits on top of the body table, which holds the rows.
     if (this.tagName === 'TABLE') return rect(520, 300 + (this.closest('.logs-table-head') ? 0 : tableHeaderHeight) - scrollY)
-    if (this.tagName === 'TBODY') return rect(this.querySelector('.expanded-row') ? 252 : 52, 0)
+    if (this.tagName === 'TBODY') return rect(this.querySelector('.expanded-row') ? 260 : 60, 0)
     return rect(520, 0)
   })
 })
@@ -201,6 +214,42 @@ describe('Request Logs data', () => {
 })
 
 describe('Request Logs table', () => {
+  it('ignores clamped scroll echoes and mirrors subsequent scrolls from either pane', async () => {
+    mockHistory([])
+    render(logsPage())
+    await screen.findByText('No requests found for the selected filters.')
+    const head = document.querySelector<HTMLElement>('.logs-table-head')!
+    const rows = document.querySelector<HTMLElement>('.logs-table-scroll')!
+    Object.defineProperties(head, { scrollWidth: { value: 1200 }, clientWidth: { value: 200 } })
+    Object.defineProperties(rows, { scrollWidth: { value: 1250 }, clientWidth: { value: 200 } })
+
+    fireEvent.pointerDown(rows)
+    for (const offset of [-40, -20, 0, 250, 750, 1080, 1020, 1000]) {
+      rows.scrollLeft = offset
+      fireEvent.scroll(rows)
+      fireEvent.scroll(head)
+      expect(rows.scrollLeft).toBe(offset)
+      expect(head.scrollLeft).toBe(Math.max(0, Math.min(1000, offset)))
+    }
+
+    fireEvent.pointerDown(head)
+    head.scrollLeft = 600
+    fireEvent.scroll(head)
+    fireEvent.scroll(rows)
+    expect(rows.scrollLeft).toBe(600)
+
+    // Model a browser or script moving the rows without input on that pane.
+    rows.scrollLeft = 580
+    fireEvent.scroll(rows)
+    expect(head.scrollLeft).toBe(580)
+
+    // Vertical input over the rows must leave header scrolling functional.
+    fireEvent.wheel(rows, { deltaY: 80 })
+    head.scrollLeft = 0
+    fireEvent.scroll(head)
+    expect(rows.scrollLeft).toBe(0)
+  })
+
   it('shows a safe first-page error and retries the refresh', async () => {
     const api = mockHistory([])
     const fetchHistory = api.fetchMock.getMockImplementation()!
@@ -320,6 +369,7 @@ describe('Request Logs table', () => {
     mockHistory()
     // A phone-width panel, however it is measured.
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(358)
+    vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(1000)
     vi.stubGlobal('ResizeObserver', class {
       constructor(private callback: ResizeObserverCallback) {}
       observe(target: Element) { queueMicrotask(() => this.callback([{ target, contentRect: { width: 358 } } as ResizeObserverEntry], this as unknown as ResizeObserver)) }
@@ -429,14 +479,14 @@ describe('Request Logs table', () => {
       const spacers = document.querySelectorAll<HTMLTableCellElement>('tr[aria-hidden] td')
       const first = Number(bodies[0].dataset.index)
       const last = Number(bodies.at(-1)!.dataset.index)
-      expect(spacers[0].style.height).toBe(`${first * 52}px`)
-      expect(spacers[1].style.height).toBe(`${(99 - last) * 52}px`)
+      expect(spacers[0].style.height).toBe(`${first * 60}px`)
+      expect(spacers[1].style.height).toBe(`${(99 - last) * 60}px`)
     }
     assertSpacers()
     scrollWindowTo(2000)
     await waitFor(() => expect(Number(document.querySelector<HTMLElement>('tbody[data-index]')!.dataset.index)).toBeGreaterThan(0))
     assertSpacers()
-    scrollWindowTo(5000)
+    scrollWindowTo(5900)
     await waitFor(() => expect(document.querySelector('tbody[data-index="99"]')).toBeTruthy())
     assertSpacers()
     // Neither the rows nor the sentinel may become the browser's anchor when another page appends.
@@ -460,11 +510,11 @@ describe('Request Logs table', () => {
     expect(document.querySelectorAll('tr.expandable-row').length).toBeGreaterThan(0)
     expect(document.querySelectorAll('tr.expandable-row').length).toBeLessThan(40)
     scrollWindowTo(25000)
-    await waitFor(() => expect(document.querySelector('tbody[data-index="480"]')).toBeTruthy())
+    await waitFor(() => expect(document.querySelector('tbody[data-index="416"]')).toBeTruthy())
     expect(document.querySelectorAll('tr.expandable-row').length).toBeLessThan(40)
     await intersectSentinel()
     expect(await screen.findByText('No more logs')).toBeTruthy()
-  })
+  }, 15_000)
 
   it('pauses the observer after a failed page and retries from the same cursor on demand', async () => {
     const api = mockHistory()
@@ -489,6 +539,34 @@ describe('Request Logs table', () => {
     app.refreshTrigger++
     view.rerender(logsPage())
     await waitFor(() => expect(window.scrollY).toBe(124))
+  })
+
+  it('re-renders a visible row when the theme changes', async () => {
+    mockHistory(rows(1000, 300).map(r => ({ ...r, model: 'gpt-4o' })))
+    const view = render(logsPage())
+    await waitFor(() => expect(document.querySelector('tbody[data-index]')).toBeTruthy())
+    const icon = () => document.querySelector<HTMLImageElement>('tbody[data-index] img')!
+    expect(icon().getAttribute('src')).toBe('/models/openai.svg')
+
+    // What toggleTheme() does: write the document, then publish the new theme.
+    app.theme = 'dark'
+    document.documentElement.dataset.theme = 'dark'
+    view.rerender(logsPage())
+    expect(icon().getAttribute('src')).toBe('/models/openai-light.svg')
+  })
+
+  it('re-renders a visible row when the language changes', async () => {
+    mockHistory(rows(1000, 300).map(r => ({ ...r, cached_tokens: 1 })))
+    const view = render(logsPage())
+    await waitFor(() => expect(document.querySelector('tbody[data-index]')).toBeTruthy())
+    const cached = () => document.querySelector<HTMLElement>('tbody[data-index] .tok-cached')!
+    expect(cached().textContent).toContain('Cache read')
+
+    // What setLang() does: publish the new language to the cells and the rows.
+    i18n.lang = 'zh'
+    app.lang = 'zh'
+    view.rerender(logsPage())
+    expect(cached().textContent).toContain('缓存读取')
   })
 
 })

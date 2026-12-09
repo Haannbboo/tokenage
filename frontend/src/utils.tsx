@@ -30,8 +30,20 @@ export function getLocalTimezone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone
 }
 
+// Components resolve the zone on every render, and each lookup builds an
+// Intl.DateTimeFormat. Resolutions stay cached for the page's lifetime —
+// including 'auto' and the fallback for a zone this browser rejects, both of
+// which follow the OS zone. AppContext clears the caches when it notices the
+// local zone changed, so the next read follows the new one.
+const resolvedTimezones = new Map<string, string>()
+
 export function resolveTimezone(tz: string): string {
-  return tz === 'auto' ? getLocalTimezone() : validateTimezone(tz)
+  let resolved = resolvedTimezones.get(tz)
+  if (resolved === undefined) {
+    resolved = tz === 'auto' ? getLocalTimezone() : validateTimezone(tz)
+    resolvedTimezones.set(tz, resolved)
+  }
+  return resolved
 }
 
 function validateTimezone(tz: string): string {
@@ -41,6 +53,16 @@ function validateTimezone(tz: string): string {
   } catch {
     return getLocalTimezone()
   }
+}
+
+/**
+ * Drop every cached zone and the formatter for an unset zone, so the next read
+ * follows the current local zone. An OS or browser zone change is rare enough
+ * that rebuilding the formatters it invalidates costs nothing.
+ */
+export function forgetLocalTimezone(): void {
+  resolvedTimezones.clear()
+  timeFormatters.delete('')
 }
 
 export function getSavedTimezone(): string {
@@ -213,18 +235,27 @@ export function formatThroughput(val: number | null | undefined): string {
   return `${val.toFixed(1)} t/s`
 }
 
+// Building an Intl.DateTimeFormat costs far more than formatting with one, and
+// the request log formats a time per row on every render.
+const timeFormatters = new Map<string, Intl.DateTimeFormat>()
+
 export function formatTime(input: string | number, tz?: string) {
   const date = typeof input === 'number' ? new Date(input / 1000) : new Date(input)
   if (Number.isNaN(date.valueOf())) return String(input)
-  const options: Intl.DateTimeFormatOptions = {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
+  let fmt = timeFormatters.get(tz ?? '')
+  if (!fmt) {
+    const options: Intl.DateTimeFormatOptions = {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }
+    if (tz) options.timeZone = tz
+    fmt = new Intl.DateTimeFormat(undefined, options)
+    timeFormatters.set(tz ?? '', fmt)
   }
-  if (tz) options.timeZone = tz
-  return new Intl.DateTimeFormat(undefined, options).format(date)
+  return fmt.format(date)
 }
 
 function tzDateParts(date: Date, tz?: string): { year: number; month: number; day: number; hour: number; minute: number } {
@@ -453,7 +484,7 @@ const MODEL_FAMILY_ICONS: Record<string, string> = {
   hunyuan: '/models/hunyuan-color.svg',
   openai: '/models/openai.svg',
   claude: '/models/claude-ai-icon.svg',
-  gemini: '/models/google-gemini-icon.svg',
+  gemini: '/models/google-gemini.svg',
   minimax: '/models/minimax-color.svg',
   xiaomi: '/models/xiaomi.svg',
   inclusionai: '/models/inclusionai.png',
@@ -488,7 +519,7 @@ export function getProviderIcon(provider: string, theme: Theme = getTheme()) {
   if (p.startsWith('tencent/')) return <img src="/models/hunyuan-color.svg" alt="" style={style} />
   if (p.includes('anthropic')) return <img src="/models/claude-ai-icon.svg" alt="" style={style} />
   if (p.includes('openai')) return <img src={dark ? '/models/openai-light.svg' : '/models/openai.svg'} alt="" style={style} />
-  if (p.includes('google')) return <img src="/models/google-gemini-icon.svg" alt="" style={style} />
+  if (p.includes('google')) return <img src="/models/google-gemini.svg" alt="" style={style} />
   if (p.includes('minimax')) return <img src="/models/minimax-color.svg" alt="" style={style} />
   if (p.includes('xiaomi')) return <img src="/models/xiaomi.svg" alt="" style={style} />
   if (p.includes('openrouter')) return <img src={dark ? '/models/openrouter-dark.svg' : '/models/openrouter.svg'} alt="" style={style} />

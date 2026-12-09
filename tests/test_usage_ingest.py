@@ -342,3 +342,29 @@ def test_auth_lookup_timeout_returns_503(api_module, monkeypatch):
     )
     assert response.status_code == 503
     assert response.headers["retry-after"] == "5"
+
+
+@pytest.mark.parametrize(
+    ("sent", "stored"),
+    [
+        ("https://user:pw@api.example.com:8443/v1?key=x", "https://api.example.com"),
+        ("http://10.0.0.5:11434/v1", None),
+        ("http://localhost:4000", None),
+    ],
+)
+def test_proxy_base_url_is_stored_host_only(api_module, fresh_db, sent, stored):
+    """Whatever an older client sends: host only, never a private one."""
+    from src.database import get_engine
+    from src.database.models import BaseUrl
+
+    token, _ = _token(fresh_db)
+    r = TestClient(api_module.app).post(
+        "/ingest/v1/usage",
+        json=_report(base_url=sent),
+        headers={"x-tokenage-token": token},
+    )
+    drain()
+    assert r.status_code == 204
+    with Session(get_engine(fresh_db.db_path)) as s:
+        urls = s.execute(select(BaseUrl.base_url)).scalars().all()
+    assert urls == ([stored] if stored else [])

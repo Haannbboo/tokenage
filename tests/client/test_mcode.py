@@ -185,6 +185,7 @@ def test_first_run_starts_at_the_newest_row_then_sends_each_request(
         "message.id": one["message.id"],
         "model": "MiniMax-M3.1-Flash",
         "provider": "minimax",
+        "tokenage.base_url_host": "agent.minimax.io",  # The managed default.
         "input_tokens": "101",
         "output_tokens": "40",
         "reasoning_token_count": "3",

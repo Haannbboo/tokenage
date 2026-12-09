@@ -4,6 +4,7 @@ import { MAX_TRACKED_MESSAGES } from "./prompt.js"
 import { buildOtlpPayload, buildToolEventPayload, emitOtlp } from "./otlp.js"
 import { claim, isClaimed, release } from "./dedupe.js"
 import { resolveOptions, toolTimeWithin } from "./plugin.js"
+import { providerFor } from "./provider.js"
 
 // OpenCode 2 publishes its public event stream through `ctx.event.subscribe()`.
 // Unlike v1 there is no message/part snapshot: one assistant message is one
@@ -20,7 +21,7 @@ type V2Event = {
 
 type StepState = {
   sessionId: string
-  provider: string
+  providerID: unknown
   model: string
   variant: unknown
   startedAt: number
@@ -51,6 +52,7 @@ function createV2Tracker(
   clientSource: string,
   endpoint: string,
   headers: Record<string, string> | undefined,
+  reportBaseUrl: boolean,
 ) {
   const steps = new Map<string, StepState>()
   const tools = new Map<string, ToolState>()
@@ -98,12 +100,14 @@ function createV2Tracker(
         ? parts.reduce<number>((sum, value) => sum + (value ?? 0), 0)
         : null
 
+      const { provider, host } = await providerFor(clientSource, step?.providerID, reportBaseUrl)
       const payload = buildOtlpPayload(
         {
           sessionId: capturedSessionId,
           messageId: capturedMessageId,
           model: step?.model ?? "unknown",
-          provider: step?.provider ?? "unknown",
+          provider,
+          baseUrlHost: host,
           promptLength,
           inputTokens,
           outputTokens,
@@ -165,11 +169,9 @@ function createV2Tracker(
       case "session.step.started": {
         if (!data.assistantMessageID) return
         // A retried step reuses the message id; time the attempt that finishes.
-        const provider =
-          typeof data.model?.providerID === "string" ? data.model.providerID.trim().toLowerCase() : ""
         steps.set(data.assistantMessageID, {
           sessionId: data.sessionID,
-          provider: provider || "unknown",
+          providerID: data.model?.providerID,
           model: data.model?.id || "unknown",
           variant: data.model?.variant,
           startedAt: finiteNumber(data.started) ?? created,
@@ -235,9 +237,9 @@ export function createPluginV2(clientSource: string) {
       // OpenCode 1.19+ also calls `setup` with a context that has no event
       // stream; `server` already tracks there.
       if (typeof ctx?.event?.subscribe !== "function") return
-      const { endpoint, headers } = resolveOptions(ctx.options)
+      const { endpoint, headers, reportBaseUrl } = resolveOptions(ctx.options)
       if (!endpoint) return
-      const handle = createV2Tracker(clientSource, endpoint, headers)
+      const handle = createV2Tracker(clientSource, endpoint, headers, reportBaseUrl)
       const controller = new AbortController()
       const projects = new Map<string, { attempts: number; inFlight: boolean; done: boolean }>()
       async function project(event: V2Event) {

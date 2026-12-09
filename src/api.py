@@ -22,6 +22,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from protocol import MAX_SUPPORTED_GENERATION, MIN_SUPPORTED_GENERATION
 from protocol.device_status import DeviceStatusReport
 from protocol.events import EventBatch
+from protocol.provider import base_url_host, is_private_host, valid_host
 from protocol.usage_report import UsageReport
 from src.config.app import CONFIG, _config_lock
 from src.config.server_config import resolve_server_urls
@@ -930,8 +931,14 @@ async def ingest_usage(request: Request):
         del fields["effort"]
     if fields["ts"] is None:
         fields["ts"] = time.time_ns() // 1000
+    # Host only, never a private one, whatever an older client sends.
+    host = base_url_host(report.base_url)
     fields.update(
-        base_url=report.base_url,
+        base_url=(
+            f"https://{host}"
+            if valid_host(host) and not is_private_host(host)
+            else None
+        ),
         base_url_provider=report.provider,
         base_url_source="proxy_config",
         tool_calls=[(tc.tool_use_id, tc.tool_name) for tc in report.tool_calls],

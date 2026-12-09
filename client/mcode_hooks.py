@@ -50,6 +50,13 @@ from client.agy_hooks import (
     otlp_dir,
 )
 from client.paths import tracker_home
+from client.provider import report_base_url
+from protocol.provider import (
+    HOST_ATTRIBUTE,
+    base_url_host,
+    resolve,
+    valid_provider,
+)
 
 EVENTS = ("session-start", "pre-tool-use", "post-tool-use", "stop")
 LEDGER = Path("v2", "sqlite", "runtime-state.sqlite")
@@ -70,7 +77,6 @@ PENDING_TOOLS_MAX = 500
 DB_TIMEOUT_SECONDS = 0.5
 _SESSION_ID = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
 _MODEL = re.compile(r"[A-Za-z0-9_.:@+/\-]{1,128}")  # Matches src.otlp.
-_PROVIDER = re.compile(r"[a-z0-9._\-]{1,64}")  # Matches src.otlp.
 # Only public provider ids are reported: a BYOK id is user-chosen, so anything
 # else becomes "custom" (docs/prd/client-side-provider.md).
 _PUBLIC_PROVIDERS = frozenset(
@@ -98,6 +104,13 @@ _ATTRIBUTES = {
     "cache_write_tokens": "cache_creation_tokens",
     "reasoning_tokens": "reasoning_token_count",
 }
+
+
+_MINIMAX_DOMAINS = ("minimax.io", "minimaxi.com", "minimax.cn", "minimaxi.cn")
+_YAML_KEY = re.compile(
+    r"""( *)(?:"([^"]*)"|'([^']*)'|([^\s#'"][^:#]*?)) *:(?: +|$)(.*)"""
+)
+CONFIG_MAX_BYTES = 1024 * 1024
 
 
 def state_dir() -> Path:
@@ -308,6 +321,104 @@ def _with_store(bound: str | None, update) -> None:
             _prune(directory)
 
 
+# ------------------------------------------------------------- endpoints
+
+
+def _scalar(value: str) -> str:
+    value = value.strip()
+    if value[:1] in ("'", '"'):
+        end = value.find(value[0], 1)
+        return value[1:end] if end > 0 else ""
+    return value.split(" #", 1)[0].strip()
+
+
+def base_urls(text: str) -> dict[tuple[str, str], str]:
+    """The base URLs in mcode's ``config.yaml``, keyed ("provider", id) and
+    ("custom_provider", id): ``provider.<id>.options.baseURL``, and a custom
+    provider's ``baseURL``, ``baseUrl`` or ``options.baseURL``.
+
+    ponytail: block mappings only, the way mcode writes the file; a flow
+    mapping (``options: {baseURL: ...}``) reads as no URL. Every other value,
+    the API key included, is skipped unread.
+    """
+    found: dict[tuple[str, str], str] = {}
+    stack: list[tuple[int, str]] = []
+    for line in text.splitlines():
+        match = _YAML_KEY.fullmatch(line)
+        if not match:
+            continue  # Blank, comment, list item, document marker or wrapped value.
+        indent = len(match.group(1))
+        key = next(group for group in match.group(2, 3, 4) if group is not None)
+        value = match.group(5)
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        path = (*(name for _, name in stack), key)
+        if not value.strip() or value.lstrip()[0] in "|>#":
+            stack.append((indent, key))  # A mapping, or a block scalar to skip.
+            continue
+        if (
+            len(path) == 4
+            and path[0] == "provider"
+            and path[2:]
+            == (
+                "options",
+                "baseURL",
+            )
+        ):
+            found.setdefault(("provider", path[1]), _scalar(value))
+        elif path[0] == "custom_provider" and path[2:] in (
+            ("baseURL",),
+            ("baseUrl",),
+            ("options", "baseURL"),
+        ):
+            found.setdefault(("custom_provider", path[1]), _scalar(value))
+    return found
+
+
+def _endpoints(directory: Path) -> tuple[dict[tuple[str, str], str], str, bool]:
+    """(base URLs, managed region host, report_base_url), read once per hook:
+    mcode rewrites a stale managed URL, so nothing is cached across hooks."""
+    try:
+        with open(directory / "config.yaml", encoding="utf-8") as handle:
+            urls = base_urls(handle.read(CONFIG_MAX_BYTES))
+    except (OSError, UnicodeError):
+        urls = {}
+    try:
+        region = json.loads(
+            (directory / "preferences" / "mcode-region.json").read_text("utf-8")
+        )["regions"]["prod"]
+    except (OSError, ValueError, KeyError, TypeError):
+        region = None
+    host = "agent.minimax.cn" if region == "cn" else "agent.minimax.io"
+    return urls, host, report_base_url()
+
+
+def _minimax_host(host: str | None) -> bool:
+    return host is not None and any(
+        host == domain or host.endswith(f".{domain}") for domain in _MINIMAX_DOMAINS
+    )
+
+
+def _row_endpoint(
+    prefix: str, provider: str, endpoints: tuple
+) -> tuple[str, str | None]:
+    """(provider, host to send) for a row whose model is ``<prefix>/<model>``."""
+    urls, region_host, report = endpoints
+    kind, _, name = prefix.rpartition(":")
+    if kind == "custom_provider":
+        url = urls.get(("custom_provider", name)) or urls.get(("provider", name))
+    else:
+        url = urls.get(("provider", prefix))
+    if not url:
+        host = region_host if prefix == "minimax" else None
+        return provider, host if report else None
+    host = base_url_host(url)
+    if prefix == "minimax" and _minimax_host(host):
+        return provider, host if report else None  # The managed endpoint.
+    # Any other base URL is an override, the same rule as every other agent.
+    return resolve(provider, url, report)
+
+
 # ------------------------------------------------------------ tool hooks
 
 
@@ -370,9 +481,16 @@ def _payload(records: list[dict]) -> str:
     )
 
 
-def _row_records(row: tuple, store: str, tools: list[dict], now_ns: int) -> list[dict]:
+def _row_records(
+    row: tuple,
+    store: str,
+    tools: list[dict],
+    now_ns: int,
+    endpoints: tuple | None = None,
+) -> list[dict]:
     """A row's tool decisions, then its completion; empty for a row that is
-    never sent (no model, or not a usage row this hook understands)."""
+    never sent (no model, or not a usage row this hook understands).
+    ``endpoints`` (from ``_endpoints``) adds the base-URL host and its rules."""
     row_id, session, _turn, raw_model, ts, *counts = row
     if (
         not isinstance(session, str)
@@ -418,8 +536,13 @@ def _row_records(row: tuple, store: str, tools: list[dict], now_ns: int) -> list
     provider = prefix.rpartition(":")[2].lower()
     if prefix and provider not in _PUBLIC_PROVIDERS:
         provider = "custom"
-    if _PROVIDER.fullmatch(provider):
+    host = None
+    if prefix and endpoints is not None:
+        provider, host = _row_endpoint(prefix, provider, endpoints)
+    if valid_provider(provider):
         attributes.append(_text("provider", provider))
+    if host:
+        attributes.append(_text(HOST_ATTRIBUTE, host))
     for column, count in zip(TOKEN_COLUMNS, counts):
         attributes.append(_number(_ATTRIBUTES[column], count))
     attributes.append(_number("http.response.status_code", 200))
@@ -442,6 +565,7 @@ def _drain(
     never spools the same batch again."""
     now_ns = now_ms * 1_000_000
     envelope = len(_payload([]))
+    endpoints = _endpoints(data_dir())
 
     def checkpoint(last: int) -> None:
         state["cursor"] = last
@@ -460,7 +584,7 @@ def _drain(
         previous = state["cursor"]
         for row in rows:
             tools = [tool for tool in state["tools"] if tool["row_id"] == row[0]]
-            records = _row_records(row, store, tools, now_ns)
+            records = _row_records(row, store, tools, now_ns, endpoints)
             sizes = [len(json.dumps(r, separators=(",", ":"))) + 1 for r in records]
             # Long ids can exhaust the byte budget before the tool cap does.
             while len(records) > 1 and envelope + sum(sizes) > OTLP_MAX_BYTES:

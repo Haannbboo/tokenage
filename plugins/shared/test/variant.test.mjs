@@ -5,6 +5,9 @@ import { createPlugin } from "../../opencode/dist/shared/src/plugin.js"
 import { createPluginV2 } from "../../opencode/dist/shared/src/v2.js"
 import { release } from "../../opencode/dist/shared/src/dedupe.js"
 
+// Missing agent config: never read the real one.
+process.env.HOME = "/nonexistent-tokenage-test-home"
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const attributesOf = (payload) => payload.resourceLogs[0].scopeLogs[0].logRecords[0].attributes
 const variantOf = (payload) => attributesOf(payload).find((a) => a.key === "variant")?.value.stringValue

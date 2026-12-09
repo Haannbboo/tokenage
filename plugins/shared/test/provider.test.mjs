@@ -1,0 +1,165 @@
+import assert from "node:assert/strict"
+import { after, test } from "node:test"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { baseUrlHost, isPrivateHost, resolveProvider, validHost } from "../../opencode/dist/shared/src/provider.js"
+import { createPlugin } from "../../opencode/dist/shared/src/plugin.js"
+import { createPluginV2 } from "../../opencode/dist/shared/src/v2.js"
+import { release } from "../../opencode/dist/shared/src/dedupe.js"
+
+// Never the real agent config.
+const originalHome = process.env.HOME
+const root = await mkdtemp(join(tmpdir(), "tokenage-provider-test-"))
+after(async () => {
+  process.env.HOME = originalHome
+  await rm(root, { recursive: true, force: true })
+})
+
+// Same cases as tests/test_protocol_provider.py.
+test("baseUrlHost keeps only the host", () => {
+  for (const [url, host] of [
+    ["https://user:pw@OpenRouter.ai:8443/api/v1?key=x", "openrouter.ai"],
+    ["openrouter.ai/api", "openrouter.ai"],
+    ["http://[::1]:8080/v1", "::1"],
+    ["https://gw.example.com./v1", "gw.example.com"],
+    ["", undefined],
+    [null, undefined],
+    ["https://", undefined],
+  ]) assert.equal(baseUrlHost(url), host, url)
+})
+
+test("private and public hosts", () => {
+  for (const host of [
+    "localhost", "127.0.0.1", "127.9.9.9", "::1", "10.1.2.3", "172.20.0.1", "192.168.1.10", "100.100.1.1",
+    "169.254.1.1", "fe80::1", "fd12::1", "0.0.0.0", "::ffff:10.0.0.1", "printer.local", "gw.corp.internal",
+    "box.lan", "node.tail1234.ts.net", "app.localhost", "llm-gateway",
+    "llm.corp", "gateway.home.arpa", "api.intranet", "foo.private", "host.localdomain", "127.1", "0177.0.0.1",
+  ]) assert.equal(isPrivateHost(host), true, host)
+  for (const host of ["openrouter.ai", "api.anthropic.com", "8.8.8.8", "gw.example.com"]) {
+    assert.equal(isPrivateHost(host), false, host)
+  }
+})
+
+test("validHost", () => {
+  assert.equal(validHost("openrouter.ai"), true)
+  assert.equal(validHost("-bad.example"), false)
+  assert.equal(validHost("a".repeat(254)), false)
+  assert.equal(validHost("Upper.example"), false)
+})
+
+const config = {
+  provider: {
+    anthropic: { models: {} },
+    openrouter: { options: { baseURL: "https://openrouter.ai/api/v1" } },
+    "corp-gw": { npm: "@ai-sdk/openai-compatible", name: "Corp", options: { baseUrl: "https://gw.example.com/v1" } },
+    named: { name: "Named only" },
+    lan: { options: { baseURL: "http://192.168.1.5:11434/v1" } },
+    v2native: { package: "x", settings: { baseURL: "https://llm.example.org" } },
+    odd: { options: { baseURL: "https://ü.example/v1" } },
+    templated: { options: { baseURL: "{env:OPENROUTER_URL}" } },
+  },
+}
+
+test("reporting on: id kept, public host sent, private host is local", () => {
+  assert.deepEqual(resolveProvider("anthropic", true, config), { provider: "anthropic" })
+  assert.deepEqual(resolveProvider("OpenRouter", true, config), { provider: "openrouter" })
+  assert.deepEqual(resolveProvider("openrouter", true, config), { provider: "openrouter", host: "openrouter.ai" })
+  assert.deepEqual(resolveProvider("corp-gw", true, config), { provider: "corp-gw", host: "gw.example.com" })
+  assert.deepEqual(resolveProvider("v2native", true, config), { provider: "v2native", host: "llm.example.org" })
+  assert.deepEqual(resolveProvider("lan", true, config), { provider: "local" })
+  // A base URL with no usable host is still an override, as in Python.
+  assert.deepEqual(resolveProvider("odd", true, config), { provider: "custom" })
+  assert.deepEqual(resolveProvider("templated", true, config), { provider: "custom" })
+})
+
+test("reporting off: no host, built-in id kept, user-defined or overridden is custom", () => {
+  assert.deepEqual(resolveProvider("anthropic", false, config), { provider: "anthropic" })
+  assert.deepEqual(resolveProvider("deepseek", false, config), { provider: "deepseek" })
+  for (const id of ["openrouter", "corp-gw", "named", "v2native", "odd"]) {
+    assert.deepEqual(resolveProvider(id, false, config), { provider: "custom" }, id)
+  }
+  assert.deepEqual(resolveProvider("lan", false, config), { provider: "local" })
+})
+
+test("invalid or missing id, missing config", () => {
+  for (const report of [true, false]) {
+    assert.deepEqual(resolveProvider("bad id!", report, config), { provider: "custom" })
+    assert.deepEqual(resolveProvider("x".repeat(65), report, config), { provider: "custom" })
+    assert.deepEqual(resolveProvider(undefined, report, config), { provider: "unknown" })
+    assert.deepEqual(resolveProvider("openrouter", report, undefined), { provider: "openrouter" })
+    assert.deepEqual(resolveProvider("constructor", report, config), { provider: "constructor" })
+  }
+})
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const attribute = (payload, key) =>
+  payload.resourceLogs[0].scopeLogs[0].logRecords[0].attributes.find((a) => a.key === key)?.value.stringValue
+
+async function capture(run) {
+  const sent = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body)
+    if (body.resourceLogs) sent.push(body)
+    return { ok: true }
+  }
+  try {
+    await run()
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  return sent
+}
+
+// A fresh HOME per case also bypasses the config cache (keyed by path).
+async function withHome(agent, agentConfig) {
+  const home = await mkdtemp(join(root, "home-"))
+  process.env.HOME = home
+  if (agentConfig) {
+    await mkdir(join(home, ".config", agent), { recursive: true })
+    await writeFile(join(home, ".config", agent, "opencode.json"), JSON.stringify(agentConfig))
+  }
+}
+
+async function v1Message(agent, options, providerID) {
+  const id = `v1-${agent}-${Math.random()}`
+  const sent = await capture(async () => {
+    const hooks = await createPlugin(agent)({}, { endpoint: "http://collector", ...options })
+    await hooks.event({ event: { type: "message.updated", properties: { info: {
+      id, role: "assistant", sessionID: "s", parentID: "p", providerID, modelID: "m",
+      time: { created: 1000, completed: 2000 }, tokens: { input: 1, output: 1 },
+    } } } })
+  })
+  release(`message:${id}`)
+  assert.equal(sent.length, 1)
+  return [attribute(sent[0], "provider"), attribute(sent[0], "tokenage.base_url_host")]
+}
+
+async function v2Message(agent, options, providerID) {
+  const id = `v2-${agent}-${Math.random()}`
+  const sent = await capture(async () => {
+    createPluginV2(agent).setup({ options: { endpoint: "http://collector", ...options }, event: { subscribe: async function* () {
+      yield { type: "session.step.started", created: 1000, data: { sessionID: "s", assistantMessageID: id, model: { providerID, id: "m" } } }
+      yield { type: "session.step.ended", created: 2000, data: { sessionID: "s", assistantMessageID: id, tokens: { input: 1, output: 1 } } }
+    } } })
+    await sleep(100)
+  })
+  release(`message:${id}`)
+  assert.equal(sent.length, 1)
+  return [attribute(sent[0], "provider"), attribute(sent[0], "tokenage.base_url_host")]
+}
+
+for (const agent of ["opencode", "kilo"]) {
+  for (const [name, message] of [["v1", v1Message], ["v2", v2Message]]) {
+    test(`${agent} ${name} sends provider and host from the agent config`, async () => {
+      await withHome(agent, config)
+      assert.deepEqual(await message(agent, {}, "openrouter"), ["openrouter", "openrouter.ai"])
+      assert.deepEqual(await message(agent, {}, "lan"), ["local", undefined])
+      assert.deepEqual(await message(agent, { reportBaseUrl: false }, "openrouter"), ["custom", undefined])
+      assert.deepEqual(await message(agent, { reportBaseUrl: false }, "anthropic"), ["anthropic", undefined])
+      await withHome(agent, undefined)
+      assert.deepEqual(await message(agent, {}, "openrouter"), ["openrouter", undefined])
+    })
+  }
+}

@@ -3,6 +3,7 @@ import { finiteNumber, statusCodeFromError, errorName } from "./helpers.js"
 import { makePromptState, MAX_TRACKED_MESSAGES } from "./prompt.js"
 import { claim, release } from "./dedupe.js"
 import { buildOtlpPayload, buildToolEventPayload, emitOtlp } from "./otlp.js"
+import { providerFor } from "./provider.js"
 
 declare const process: { env: Record<string, string | undefined> }
 
@@ -15,6 +16,7 @@ function getEndpoint(options?: Record<string, any>): string | undefined {
 export function resolveOptions(options?: Record<string, any>): {
   endpoint: string | undefined
   headers: Record<string, string> | undefined
+  reportBaseUrl: boolean
 } {
   const token = typeof options?.token === "string" ? options.token : undefined
   const headers = new Map<string, string>()
@@ -36,13 +38,9 @@ export function resolveOptions(options?: Record<string, any>): {
   return {
     endpoint: getEndpoint(options),
     headers: headers.size ? Object.fromEntries(headers) : undefined,
+    // Setup writes `reportBaseUrl: false` only when reporting is off.
+    reportBaseUrl: options?.reportBaseUrl !== false,
   }
-}
-
-function normalizedProvider(value: unknown): string {
-  if (typeof value !== "string") return "unknown"
-  const normalized = value.trim().toLowerCase()
-  return normalized || "unknown"
 }
 
 function nonNegativeNumber(value: unknown): number | null {
@@ -83,6 +81,7 @@ async function handleMessageUpdated(
   pending: Set<string>,
   promptState: ReturnType<typeof makePromptState>,
   toolIntervals: Map<string, [number, number][]>,
+  reportBaseUrl: boolean,
   headers?: Record<string, string>,
 ): Promise<void> {
   if (info.role === "user") {
@@ -102,7 +101,7 @@ async function handleMessageUpdated(
   let emitted = false
 
   try {
-    const provider = normalizedProvider(info.providerID)
+    const { provider, host } = await providerFor(clientSource, info.providerID, reportBaseUrl)
     const model = info.modelID || "unknown"
     const createdAt: number = finiteNumber(info.time?.created) ?? Date.now()
     const timestampMs = completedAt ?? Date.now()
@@ -134,6 +133,7 @@ async function handleMessageUpdated(
         messageId: info.id,
         model,
         provider,
+        baseUrlHost: host,
         promptLength,
         inputTokens,
         outputTokens,
@@ -177,7 +177,7 @@ export function createPlugin(clientSource: string) {
   const toolIntervals = new Map<string, [number, number][]>()
 
   return async (input: any, options?: Record<string, any>) => {
-    const { endpoint, headers } = resolveOptions(options)
+    const { endpoint, headers, reportBaseUrl } = resolveOptions(options)
     if (!endpoint) return {}
 
     return {
@@ -256,7 +256,7 @@ export function createPlugin(clientSource: string) {
         const info = event.properties?.info
         if (!info) return
 
-        await handleMessageUpdated(input, endpoint, info, clientSource, processed, pending, promptState, toolIntervals, headers)
+        await handleMessageUpdated(input, endpoint, info, clientSource, processed, pending, promptState, toolIntervals, reportBaseUrl, headers)
       },
     }
   }

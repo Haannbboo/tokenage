@@ -271,7 +271,7 @@ def test_non_streaming_report_fields(cfg):
         "test-model",
         "/v1/chat/completions",
     )
-    assert rep.base_url == "https://api.example.com/v1"
+    assert rep.base_url == "https://api.example.com"  # Host only.
     assert rep.client_source == "opencode"
     assert (rep.prompt_tokens, rep.completion_tokens, rep.total_tokens) == (10, 5, 15)
     assert rep.prompt_length == 5

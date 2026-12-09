@@ -28,6 +28,8 @@ from typing import TypeGuard
 
 from client.hooks import raw_project_name
 from client.paths import credentials_path, tracker_home
+from client.provider import report_base_url
+from protocol.provider import HOST_ATTRIBUTE, resolve
 
 try:
     import fcntl as _flock_module
@@ -606,12 +608,25 @@ def _payload(conversation: str, records: list[dict]) -> str:
     )
 
 
+def _provider_attributes() -> list[dict]:
+    """agy has no settings-level env: its base URL is in the env every hook
+    inherits (honoured on the Gemini API-key route)."""
+    url = os.environ.get("GOOGLE_GEMINI_BASE_URL") or os.environ.get(
+        "GOOGLE_VERTEX_BASE_URL"
+    )
+    provider, host = resolve("google", url, report_base_url())
+    return [_text("provider", provider)] + (
+        [_text(HOST_ATTRIBUTE, host)] if host else []
+    )
+
+
 def _step_records(
     conversation: str,
     row: dict,
     tools: list[dict],
     latency_ms: int | None,
     now_ns: int,
+    provider: list[dict],
 ) -> list[dict]:
     message = f"{conversation}:{row['step_index']}"
     records = []
@@ -639,6 +654,7 @@ def _step_records(
     ]
     if "model" in row:
         attributes.append(_text("model", row["model"]))
+    attributes += provider
     for key in TOKEN_KEYS:
         if key in row or key != "cache_creation_tokens":
             attributes.append(_number(key, row.get(key, 0)))
@@ -844,6 +860,7 @@ def _flush(
     batches: list[tuple[list[dict], int]] = []
     batch: list[dict] = []
     size = envelope
+    provider = _provider_attributes()
     for count, (row, tools, _) in enumerate(steps, 1):
         if not any(key in row for key in TOKEN_KEYS):
             continue
@@ -853,6 +870,7 @@ def _flush(
             tools,
             latency_ms if row["step_index"] == latency_step else None,
             now_ns,
+            provider,
         )
         sizes = [
             len(json.dumps(record, separators=(",", ":"))) + 1 for record in records

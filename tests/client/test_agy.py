@@ -28,6 +28,8 @@ def isolated_client(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path / ".tokenage"))
     monkeypatch.setenv("TOKENAGE_BIN_DIR", str(tmp_path / "bin dir"))
+    for key in ("GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL"):
+        monkeypatch.delenv(key, raising=False)
     from client.auth import save_credentials
 
     save_credentials(
@@ -452,7 +454,9 @@ def test_hook_module_imports_only_the_standard_library(tmp_path):
         "for event in agy_hooks.EVENTS:\n"
         '    sys.stdin = io.StringIO(\'{"conversationId": "c1", "cwd": "/"}\')\n'
         "    agy_hooks.main([event])\n"
-        "heavy = {'pydantic', 'httpx', 'yaml', 'protocol', 'src', 'client.auth'}\n"
+        # protocol.provider is standard library only; the other schemas are not.
+        "heavy = {'pydantic', 'httpx', 'yaml', 'src', 'client.auth',\n"
+        "         'protocol.events', 'protocol.device_status', 'protocol.usage_report'}\n"
         "print(sorted(heavy & {m.split('.')[0] for m in sys.modules} | "
         "heavy & set(sys.modules)), file=sys.stderr)\n"
     )
@@ -605,6 +609,7 @@ def test_invocation_with_tools_emits_one_payload(tmp_path, monkeypatch, capsys, 
         "session.id": CONVERSATION,
         "message.id": message,
         "model": "gemini-3.8-flash-low",
+        "provider": "google",
         "input_tokens": "16009",
         "cache_read_tokens": "7",
         "output_tokens": "40",
@@ -1803,6 +1808,7 @@ def test_only_allowlisted_metadata_is_stored_or_spooled(
         "tool_name",
         "duration_ms",
         "model",
+        "provider",
         "input_tokens",
         "cache_read_tokens",
         "output_tokens",

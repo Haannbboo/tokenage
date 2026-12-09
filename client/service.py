@@ -33,12 +33,21 @@ import httpx
 
 from client.auth import save_private_object
 from client.paths import client_commit, client_version, display_endpoint, tracker_home
-from client.setup import AGENT_MODULES, agent_path, intended_endpoint, read_agent_states
+from client.setup import (
+    AGENT_MODULES,
+    agent_path,
+    agent_targets,
+    agents_to_track,
+    intended_endpoint,
+    read_agent_states,
+)
 from protocol.device_status import DeviceStatusReport
 
 CHECK_INTERVAL_SECONDS = 60.0
 REPORT_TIMEOUT_SECONDS = 10.0
 PROXY_WAIT_SECONDS = 10.0
+# Agents whose provider lives in their own settings (the hooks resolve theirs).
+PROVIDER_CARRIERS = ("claude", "codex", "opencode", "kilo")
 
 UNIT_NAME = "tokenage-client.service"
 LAUNCHD_LABEL = "ai.tokenage.client"
@@ -416,8 +425,30 @@ def _report_once(state: dict[str, Any], payload: dict[str, Any]) -> None:
     state["last_report_status"] = "ok"
 
 
+def _refresh_providers(agents: dict[str, dict[str, Any]]) -> None:
+    """Rewrite stale provider carriers of tracked agents wired to our collector:
+    a changed base URL or ``report_base_url`` reaches new sessions without a
+    setup. Writes only on a change, never builds, never raises."""
+    try:
+        expected = intended_endpoint()
+        tracked = agents_to_track()
+    except Exception:
+        logger.exception("provider refresh skipped")
+        return
+    targets = agent_targets()
+    for name in PROVIDER_CARRIERS:
+        if name not in tracked or agents[name].get("status") != "ready":
+            continue
+        try:
+            if AGENT_MODULES[name].refresh_provider(targets[name], expected):
+                logger.info("provider settings refreshed for %s", name)
+        except Exception:
+            logger.exception("provider refresh failed for %s", name)
+
+
 def _check_once(state: dict[str, Any]) -> None:
     payload = health_payload()
+    _refresh_providers(payload["agents"])
     state["last_check_at"] = payload["collected_at"]
     _report_once(state, payload)
     _write_state(state)

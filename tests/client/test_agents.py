@@ -113,7 +113,10 @@ def test_codex_token_arg_writes_otlp_header(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     content = config.read_text()
-    assert 'headers = { "x-tokenage-token" = "ingest-secret" }' in content
+    assert (
+        'headers = { "x-tokenage-token" = "ingest-secret", '
+        '"x-tokenage-provider" = "openai" }'
+    ) in content
     parsed = tomllib.loads(content)
     assert (
         parsed["otel"]["exporter"]["otlp-http"]["headers"]["x-tokenage-token"]
@@ -158,6 +161,7 @@ endpoint = "https://traces.example"
         http["headers"]["x-tokenage-token"] = token
     else:
         http["headers"].pop("x-tokenage-token")
+    http["headers"]["x-tokenage-provider"] = "openai"
 
     result = _run(
         "codex",
@@ -179,7 +183,9 @@ environment = "production"
 endpoint = "https://old.example/v1/logs"
 timeout_ms = 8000""")
     expected = tomllib.loads(config.read_text())
-    expected["otel"]["exporter"]["otlp-http"].update(endpoint=ENDPOINT, protocol="json")
+    expected["otel"]["exporter"]["otlp-http"].update(
+        endpoint=ENDPOINT, protocol="json", headers={"x-tokenage-provider": "openai"}
+    )
 
     result = _run(
         "codex",
@@ -209,7 +215,13 @@ exporter = "none"
     assert result.returncode == 0, result.stderr
     assert tomllib.loads(config.read_text())["otel"] == {
         "environment": "production",
-        "exporter": {"otlp-http": {"endpoint": ENDPOINT, "protocol": "json"}},
+        "exporter": {
+            "otlp-http": {
+                "endpoint": ENDPOINT,
+                "protocol": "json",
+                "headers": {"x-tokenage-provider": "openai"},
+            }
+        },
     }
 
 

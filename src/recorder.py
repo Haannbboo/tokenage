@@ -61,14 +61,20 @@ def record_usage(
     effort: str | None = None,
     tool_calls: Sequence[tuple[str, str]] = (),
     idempotency_key: str | None = None,
+    return_on_repeat: bool = False,
     session: Session,
 ) -> Usage | None:
     """Record a single LLM usage event. Returns the Usage object, or None if skipped.
 
     *tool_calls* are ``(tool_use_id, tool_name)`` pairs reported with the usage
     itself (the proxy path); they are stored with the row in one transaction.
-    Repeated OTLP events return None so callers skip tools and follow-up work.
     Callers that learn about tool calls later use ``record_tool_call``.
+
+    A repeated OTLP event returns None so callers skip tools and follow-up work,
+    unless *return_on_repeat* is set: then the existing row comes back, still
+    without inserting anything, so a caller can republish its correlation. Only
+    the claude ``api_request`` path sets it; a replay must never re-attach
+    buffered tools to an older row.
 
     *idempotency_key* makes the usage row's primary key deterministic for a
     producer that has a stable per-event identity (agy's ``message.id``), so a
@@ -129,7 +135,10 @@ def record_usage(
         if match is not None:
             duplicate, repeated = match
             if repeated:
-                return None
+                # The row is already recorded. Hand it back only to a caller that
+                # asked for it, so it can republish its correlation; nothing is
+                # inserted, and a redelivered event's own tool_calls stay unapplied.
+                return duplicate if return_on_repeat else None
             for tool_use_id, tool_name in tool_calls:
                 record_tool_call(
                     tool_use_id=tool_use_id,
@@ -289,10 +298,23 @@ def record_tool_call(
     ts: int,
     session: Session,
 ) -> None:
-    """Record a tool call and update session tool_calls_json."""
-    from .database.sessions import upsert_session_from_tool_call
+    """Record a tool call and update session tool_calls_json.
 
+    A call that is already recorded is enriched, never duplicated: the proxy and
+    the OTLP collector report the same call with different amounts of data, so a
+    NULL column is filled from what the other path knew. A row owned by another
+    user is left alone, and a value is never replaced by NULL.
+    """
     normalized_tool_name = normalize_tool_name(tool_name)
+    if _enrich_tool_call(
+        session,
+        tool_use_id=tool_use_id,
+        user_id=user_id,
+        usage_id=usage_id,
+        session_id=session_id,
+        duration_ms=duration_ms,
+    ):
+        return
     tc = ToolCall(
         tool_use_id=tool_use_id,
         user_id=user_id,
@@ -303,13 +325,62 @@ def record_tool_call(
         duration_ms=duration_ms,
         ts=ts,
     )
-    if session.get(ToolCall, tool_use_id) is not None:
-        return  # already recorded; avoid double-counting on redelivery
     try:
         with session.begin_nested():
             session.add(tc)
             session.flush()
     except IntegrityError:
-        # Concurrent redelivery raced us to the same PK; already recorded.
+        # A concurrent writer won the primary key: enrich the row it wrote, so
+        # neither path loses what only it knew.
+        _enrich_tool_call(
+            session,
+            tool_use_id=tool_use_id,
+            user_id=user_id,
+            usage_id=usage_id,
+            session_id=session_id,
+            duration_ms=duration_ms,
+        )
         return
+    from .database.sessions import upsert_session_from_tool_call
+
     upsert_session_from_tool_call(tc, session=session)
+
+
+def _enrich_tool_call(
+    session: Session,
+    *,
+    tool_use_id: str,
+    user_id: str,
+    usage_id: str | None,
+    session_id: str | None,
+    duration_ms: int | None,
+) -> bool:
+    """Fill this user's NULL columns on an already-recorded tool call.
+
+    Returns whether the row already existed. The session is counted exactly once,
+    on the ``session_id`` NULL -> value transition, so a redelivery that only
+    repeats the same values cannot count the tool twice.
+    """
+    existing = session.get(ToolCall, tool_use_id)
+    if existing is None:
+        return False
+    if existing.user_id != user_id:
+        return True  # another user's id; never touch it
+    session_linked = existing.session_id is None and session_id is not None
+    changed = False
+    if usage_id is not None and existing.usage_id is None:
+        existing.usage_id = usage_id
+        changed = True
+    if session_id is not None and existing.session_id is None:
+        existing.session_id = session_id
+        changed = True
+    if duration_ms is not None and existing.duration_ms is None:
+        existing.duration_ms = duration_ms
+        changed = True
+    if changed:
+        session.flush()
+    if session_linked:
+        from .database.sessions import upsert_session_from_tool_call
+
+        upsert_session_from_tool_call(existing, session=session)
+    return True

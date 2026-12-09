@@ -32,6 +32,16 @@ def normalize_tool_name(tool_name: str) -> str:
     return tool_name.lower()
 
 
+def scoped_id(identifier: str, user_id: str) -> str:
+    """Namespace an identifier by user.
+
+    A provider's tool call id is only unique inside one user's traffic, and the
+    proxy and the OTLP collector both report the same call: scoping makes the two
+    paths store one row instead of two, and stops one user pre-empting another's.
+    """
+    return f"{user_id}:{identifier}"
+
+
 def replace_contents(target: dict, source: dict) -> None:
     """Update target in place to match source without a clear-then-fill window."""
     target.update(source)

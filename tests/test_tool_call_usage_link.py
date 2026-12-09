@@ -194,13 +194,18 @@ def test_in_order_turn_links_its_tools(ingest):
     _assert_linked_and_counted(ingest, "toolu_ok")
 
 
-def test_api_request_after_its_tool_result_still_links(ingest):
-    """A delayed api_request batch must not orphan the tools of its own turn.
+def test_tool_result_before_api_request_is_unlinked_and_counted_once(ingest):
+    """An uncorrelated tool_result is written unlinked and stays unlinked.
 
-    The exporter sends the tool events first (or the api_request batch is
-    retried after a 503 / queue-full), so the tool_result is ingested before
-    the usage row it belongs to exists.
+    Without a prior api_request for this prompt, the tool cannot be causally
+    attributed to a later request, so it is recorded with ``usage_id`` NULL and
+    counted once on the session.
     """
+    # An earlier turn establishes the session row; its different prompt id must
+    # not capture this turn's tool either.
+    ingest.post(
+        [_api_request(T0_MS - 30_000, input_tokens=700, prompt_value="prompt-prev")]
+    )
     ingest.post(
         [
             _record("tool_decision", tool_name="Bash", tool_use_id="toolu_late"),
@@ -215,9 +220,12 @@ def test_api_request_after_its_tool_result_still_links(ingest):
     )
     ingest.post([_api_request()])
 
-    # The tool row is written before its session row exists, so the session page
-    # cannot count it yet; the enrichment must not count it a second time.
-    _assert_linked_and_counted(ingest, "toolu_late", session_counted=False)
+    row = _tool_row(ingest, "toolu_late")
+    assert row is not None
+    assert row.usage_id is None
+    assert row.session_id == SESSION
+    assert row.duration_ms == 1200
+    assert _session_tools(ingest) == {"bash": 1}
 
 
 @pytest.mark.parametrize("prompt_attr", ["prompt_id", None])
@@ -346,45 +354,6 @@ def test_dropped_api_request_record_leaves_the_call_unlinked_but_counted(
     assert _session_tools(ingest) == {"bash": 1}
 
 
-def test_late_api_request_links_to_this_turn_not_the_previous_one(ingest):
-    """A previous turn's request must not capture this turn's tool.
-
-    Turn 1 records a request; turn 2's decision and result are ingested before
-    turn 2's own api_request. Only turn 2's request may link the tool.
-    """
-    ingest.post(
-        [_api_request(T0_MS - 30_000, input_tokens=700, prompt_value="prompt-old")]
-    )
-
-    ingest.post(
-        [
-            _record(
-                "tool_decision",
-                T0_MS + 10,
-                tool_name="Bash",
-                tool_use_id="toolu_new",
-                **{"prompt.id": "prompt-new"},
-            ),
-            _record(
-                "tool_result",
-                T0_MS + 1200,
-                tool_name="Bash",
-                tool_use_id="toolu_new",
-                duration_ms=1200,
-                **{"prompt.id": "prompt-new"},
-            ),
-        ]
-    )
-    # Written unlinked: no correlation for prompt-new yet, and no guessing.
-    assert _tool_row(ingest, "toolu_new").usage_id is None
-
-    ingest.post([_api_request(T0_MS, input_tokens=800, prompt_value="prompt-new")])
-
-    previous, current = _usage_ids(ingest)
-    assert _tool_row(ingest, "toolu_new").usage_id == current
-    assert _session_tools(ingest) == {"bash": 1}
-
-
 def test_slow_tool_result_after_last_usage_expires_is_linked(ingest, monkeypatch):
     """The two correlation maps share a 600 s TTL but are written at different times.
 
@@ -477,6 +446,69 @@ def _session_tools(ingest, session_id: str = SESSION) -> dict:
     return json.loads(row[0]) if row and row[0] else {}
 
 
+# === Option 1: proxy tool ids are scoped per user, and enrichment fills NULLs ===
+
+
+@pytest.fixture
+def both_paths(api_module, fresh_db):
+    """The real proxy report endpoint and the real OTLP endpoint, one ingest token."""
+    from src.auth.tokens import mint_token
+
+    token, user = mint_token(
+        "option1-161@example.com", kind="ingest", db_path=fresh_db.db_path
+    )
+    client = TestClient(api_module.app, headers={"x-tokenage-token": token})
+
+    def proxy(**overrides) -> None:
+        report = {
+            "ts": T0_MS * 1000,
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-5",
+            "endpoint": "/v1/messages",
+            "client_source": "claude",
+            "prompt_tokens": 1200,
+            "completion_tokens": 180,
+            "cached_tokens": 4000,
+            "total_tokens": 1380,
+            "latency_ms": 900,
+            "status": 200,
+            "tool_calls": [{"tool_use_id": "toolu_1", "tool_name": "Bash"}],
+            **overrides,
+        }
+        response = client.post("/ingest/v1/usage", json=report)
+        assert response.status_code == 204, response.text
+        drain()
+
+    def otlp(records: list[dict]) -> None:
+        response = client.post("/otlp/v1/logs", json=_otlp_body(records))
+        assert response.status_code == 200, response.text
+        drain()
+
+    return SimpleNamespace(
+        proxy=proxy,
+        otlp=otlp,
+        user_id=user.id,
+        db_path=fresh_db.db_path,
+        client=client,
+        token=token,
+    )
+
+
+def _otlp_turn(tool_use_id: str = "toolu_1", ts_ms: int = T0_MS) -> list[dict]:
+    """The claude events of one turn whose api_request matches the proxy report."""
+    return [
+        _record("tool_decision", ts_ms, tool_name="Bash", tool_use_id=tool_use_id),
+        _api_request(ts_ms, input_tokens=800, cache_read_tokens=400),
+        _record(
+            "tool_result",
+            ts_ms + 1200,
+            tool_name="Bash",
+            tool_use_id=tool_use_id,
+            duration_ms=1200,
+        ),
+    ]
+
+
 def _tool_rows(db_path) -> dict:
     from src.database import get_engine
 
@@ -490,6 +522,275 @@ def _tool_rows(db_path) -> dict:
                 )
             )
         }
+
+
+def test_proxy_first_then_otlp_keeps_one_enriched_row(both_paths):
+    """One request seen by both paths: one tool row, enriched from the OTLP side."""
+    both_paths.proxy()
+    rows = _tool_rows(both_paths.db_path)
+    assert list(rows) == [f"{both_paths.user_id}:toolu_1"]
+    assert rows[f"{both_paths.user_id}:toolu_1"].session_id is None
+
+    both_paths.otlp(_otlp_turn())
+
+    rows = _tool_rows(both_paths.db_path)
+    assert list(rows) == [f"{both_paths.user_id}:toolu_1"]
+    row = rows[f"{both_paths.user_id}:toolu_1"]
+    assert row.session_id == SESSION
+    assert row.duration_ms == 1200
+    assert row.usage_id is not None
+    assert _session_tools(both_paths) == {"bash": 1}
+
+
+def test_proxy_first_then_otlp_tool_result_enriches_duration_and_session(both_paths):
+    """A proxy-first row still gets duration_ms and session_id from OTLP tool_result."""
+    # Establish the session row so session tool counting is exercised too.
+    both_paths.otlp(
+        [_api_request(T0_MS - 30_000, input_tokens=700, prompt_value="prompt-prev")]
+    )
+    both_paths.proxy()
+    scoped = f"{both_paths.user_id}:toolu_1"
+    proxy_row = _tool_rows(both_paths.db_path)[scoped]
+    assert proxy_row.usage_id is not None
+    assert proxy_row.session_id is None
+    assert proxy_row.duration_ms is None
+
+    # Only the OTLP tool_result arrives (no api_request for this prompt):
+    # enrich_usage_id=False keeps proxy's usage_id and still fills session/duration.
+    both_paths.otlp(
+        [
+            _record(
+                "tool_result",
+                T0_MS + 1200,
+                tool_name="Bash",
+                tool_use_id="toolu_1",
+                duration_ms=1200,
+            )
+        ]
+    )
+
+    row = _tool_rows(both_paths.db_path)[scoped]
+    assert row.usage_id == proxy_row.usage_id
+    assert row.session_id == SESSION
+    assert row.duration_ms == 1200
+    assert _session_tools(both_paths) == {"bash": 1}
+
+
+def test_otlp_first_then_proxy_keeps_one_row(both_paths):
+    both_paths.otlp(_otlp_turn())
+    both_paths.proxy()
+
+    rows = _tool_rows(both_paths.db_path)
+    assert list(rows) == [f"{both_paths.user_id}:toolu_1"]
+    row = rows[f"{both_paths.user_id}:toolu_1"]
+    assert row.session_id == SESSION
+    assert row.duration_ms == 1200
+    assert row.usage_id is not None
+    assert _session_tools(both_paths) == {"bash": 1}
+
+
+def test_two_users_with_the_same_proxy_id_both_keep_their_row(api_module, fresh_db):
+    from src.auth.tokens import mint_token
+
+    ids = []
+    for email in ("scoped-a@example.com", "scoped-b@example.com"):
+        token, user = mint_token(email, kind="ingest", db_path=fresh_db.db_path)
+        report = {
+            "provider": "anthropic",
+            "model": "test-model",
+            "endpoint": "/v1/messages",
+            "client_source": "claude",
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "tool_calls": [{"tool_use_id": "call_0", "tool_name": "Bash"}],
+        }
+        response = TestClient(api_module.app, headers={"x-tokenage-token": token}).post(
+            "/ingest/v1/usage", json=report
+        )
+        assert response.status_code == 204
+        drain()
+        ids.append(user.id)
+
+    assert set(_tool_rows(fresh_db.db_path)) == {f"{uid}:call_0" for uid in ids}
+
+
+def test_crafted_other_users_scoped_id_does_not_pre_empt_it(api_module, fresh_db):
+    from src.auth.tokens import mint_token
+
+    victim_token, victim = mint_token(
+        "victim-161@example.com", kind="ingest", db_path=fresh_db.db_path
+    )
+    attacker_token, attacker = mint_token(
+        "attacker-161@example.com", kind="ingest", db_path=fresh_db.db_path
+    )
+    base = {
+        "provider": "anthropic",
+        "model": "test-model",
+        "endpoint": "/v1/messages",
+        "client_source": "claude",
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+    }
+    victim_client = TestClient(
+        api_module.app, headers={"x-tokenage-token": victim_token}
+    )
+    assert (
+        victim_client.post(
+            "/ingest/v1/usage",
+            json={
+                **base,
+                "tool_calls": [{"tool_use_id": "toolu_victim", "tool_name": "Bash"}],
+            },
+        ).status_code
+        == 204
+    )
+    drain()
+    assert (
+        TestClient(api_module.app, headers={"x-tokenage-token": attacker_token})
+        .post(
+            "/ingest/v1/usage",
+            json={
+                **base,
+                "tool_calls": [
+                    {
+                        "tool_use_id": f"{victim.id}:toolu_victim",
+                        "tool_name": "Bash",
+                    }
+                ],
+            },
+        )
+        .status_code
+        == 204
+    )
+    drain()
+
+    rows = _tool_rows(fresh_db.db_path)
+    assert set(rows) == {
+        f"{victim.id}:toolu_victim",
+        f"{attacker.id}:{victim.id}:toolu_victim",
+    }
+    assert rows[f"{victim.id}:toolu_victim"].user_id == victim.id
+
+
+def test_enrichment_never_writes_null_over_a_value(test_db):
+    """A redelivery that knows less must not erase what the other path recorded."""
+    from src.database import get_engine
+    from src.database.models import SessionRecord, ToolCall
+    from src.recorder import record_tool_call, record_usage
+
+    usage = ingest_write(
+        record_usage,
+        device_id="test-device",
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        endpoint="/v1/messages",
+        session_id="enrich-session",
+        prompt_tokens=10,
+        completion_tokens=5,
+        status=200,
+        db_path=test_db,
+        user_id="test-user",
+    )
+    assert usage is not None
+    for fields in (
+        {"usage_id": usage.id, "session_id": "enrich-session", "duration_ms": 1200},
+        {"usage_id": None, "session_id": None, "duration_ms": None},
+    ):
+        ingest_write(
+            record_tool_call,
+            tool_use_id="toolu_enrich",
+            tool_name="Bash",
+            client_source="claude-code",
+            ts=usage.ts // 1000,
+            db_path=test_db,
+            user_id="test-user",
+            **fields,
+        )
+
+    with Session(get_engine(test_db)) as session:
+        row = session.get(ToolCall, "toolu_enrich")
+        assert (row.usage_id, row.session_id, row.duration_ms) == (
+            usage.id,
+            "enrich-session",
+            1200,
+        )
+        record = session.get(SessionRecord, "enrich-session")
+        assert record is not None
+        assert json.loads(record.tool_calls_json) == {"bash": 1}
+
+
+def test_racing_writer_loses_the_primary_key_and_still_enriches(test_db, monkeypatch):
+    """A concurrent writer that wins the PK must not cost the loser its data.
+
+    The proxy inserted the scoped row first (no session, no duration) and the
+    OTLP insert hit the primary key: the row has to end up enriched, with the
+    session counted once.
+    """
+    from src.database import get_engine
+    from src.database.models import SessionRecord, ToolCall
+    from src.recorder import record_tool_call, record_usage
+
+    usage = ingest_write(
+        record_usage,
+        device_id="test-device",
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        endpoint="/v1/messages",
+        session_id="race-session",
+        prompt_tokens=10,
+        completion_tokens=5,
+        status=200,
+        db_path=test_db,
+        user_id="test-user",
+    )
+    assert usage is not None
+    ingest_write(
+        record_tool_call,
+        tool_use_id="toolu_race",
+        usage_id=usage.id,
+        tool_name="Bash",
+        client_source="claude",
+        ts=usage.ts // 1000,
+        db_path=test_db,
+        user_id="test-user",
+    )
+
+    with Session(get_engine(test_db)) as session:
+        # The loser's pre-check misses the winner's row, so its insert runs and
+        # raises IntegrityError; the re-read after that must find it.
+        real_get = session.get
+        blind = {"first": True}
+
+        def get(entity, ident, **kwargs):
+            if entity is ToolCall and blind["first"]:
+                blind["first"] = False
+                return None
+            return real_get(entity, ident, **kwargs)
+
+        monkeypatch.setattr(session, "get", get)
+        record_tool_call(
+            tool_use_id="toolu_race",
+            usage_id=usage.id,
+            session_id="race-session",
+            tool_name="Bash",
+            client_source="claude-code",
+            duration_ms=1200,
+            ts=usage.ts // 1000,
+            user_id="test-user",
+            session=session,
+        )
+        session.commit()
+        monkeypatch.undo()
+
+        row = session.get(ToolCall, "toolu_race")
+        assert (row.usage_id, row.session_id, row.duration_ms) == (
+            usage.id,
+            "race-session",
+            1200,
+        )
+        record = session.get(SessionRecord, "race-session")
+        assert record is not None
+        assert json.loads(record.tool_calls_json) == {"bash": 1}
 
 
 # === Round 2: a request may only claim what it could have produced ===
@@ -588,7 +889,24 @@ def test_late_redelivery_of_an_older_request_keeps_the_correlation(ingest):
     )
 
     _first, second = _usage_ids(ingest)
+    assert _tool_row(ingest, "toolu_1").usage_id == _first
     assert _tool_row(ingest, "toolu_2").usage_id == second
+    assert _session_tools(ingest) == {"bash": 1, "read": 1}
+
+
+def test_duplicate_tool_ids_in_one_proxy_report_keep_the_usage_row(both_paths):
+    """Postgres refuses an upsert that touches one row twice; the report must survive."""
+    both_paths.proxy(
+        tool_calls=[
+            {"tool_use_id": "call_dup", "tool_name": "Bash"},
+            {"tool_use_id": "call_dup", "tool_name": "Read"},
+        ]
+    )
+
+    scoped = f"{both_paths.user_id}:call_dup"
+    assert list(_tool_rows(both_paths.db_path)) == [scoped]
+    assert _tool_row(both_paths, "call_dup").tool_name == "bash"
+    assert len(_usage_ids(both_paths)) == 1
 
 
 def test_codex_redelivery_does_not_attach_the_next_requests_tools(
@@ -648,3 +966,246 @@ def test_codex_redelivery_does_not_attach_the_next_requests_tools(
     post([completed])  # the same completion again
 
     assert _tool_rows(fresh_db.db_path) == {}
+
+
+# === Round 3: redeliveries and out-of-order requests never produce a wrong link ===
+
+
+def _turn_tool(tid: str, decided: int, dur: int, name: str = "Bash") -> list[dict]:
+    return [
+        _record("tool_decision", decided, tool_name=name, tool_use_id=tid),
+        _record(
+            "tool_result",
+            decided + dur,
+            tool_name=name,
+            tool_use_id=tid,
+            duration_ms=dur,
+        ),
+    ]
+
+
+def test_redelivered_tool_batch_after_long_approval_stays_unlinked(ingest, monkeypatch):
+    """Scenario H: retrying [tool_decision, tool_result] after R2 must not link to R2."""
+    import src.shared_state as shared_state
+
+    clock = {"now": T0_MS / 1000}
+    monkeypatch.setattr(shared_state.time, "time", lambda: clock["now"])
+    ingest.post([_api_request(T0_MS)])
+
+    clock["now"] += 7200
+    t = T0_MS + 7_200_000
+    tool_batch = _turn_tool("toolu_wait", t, 1000)
+    ingest.post(tool_batch)
+    ingest.post([_api_request(t + 3000, input_tokens=1300)])
+    assert _tool_row(ingest, "toolu_wait").usage_id is None
+
+    ingest.post(tool_batch)  # client retry of the full tool batch lands after R2
+
+    row = _tool_row(ingest, "toolu_wait")
+    assert row is not None
+    assert row.usage_id is None
+    assert _session_tools(ingest) == {"bash": 1}
+
+
+def test_redelivered_result_after_buffer_expiry_stays_unlinked(ingest, monkeypatch):
+    """Scenario H3: synthesized entry after buffer expiry must not link to a later R2."""
+    import src.shared_state as shared_state
+
+    clock = {"now": T0_MS / 1000}
+    monkeypatch.setattr(shared_state.time, "time", lambda: clock["now"])
+    ingest.post(
+        [_api_request(T0_MS - 30_000, input_tokens=700, prompt_value="prompt-prev")]
+    )
+    tool_batch = _turn_tool("toolu_1", T0_MS + 100, 1000)
+    ingest.post(tool_batch + [_api_request(T0_MS + 3000, input_tokens=1300)])
+    assert _tool_row(ingest, "toolu_1").usage_id is None
+
+    clock["now"] += 700
+    ingest.post([tool_batch[1]])
+
+    row = _tool_row(ingest, "toolu_1")
+    assert row is not None
+    assert row.usage_id is None
+    assert _session_tools(ingest) == {"bash": 1}
+
+
+def test_synthesized_result_after_later_request_is_written_unlinked(ingest):
+    """A first-delivery tool_result without a decision must not link to a later request."""
+    ingest.post([_api_request(T0_MS + 3000, input_tokens=1300)])
+    ingest.post(
+        [
+            _record(
+                "tool_result",
+                T0_MS + 1100,
+                tool_name="Bash",
+                tool_use_id="toolu_synth_late",
+                duration_ms=1000,
+            )
+        ]
+    )
+
+    row = _tool_row(ingest, "toolu_synth_late")
+    assert row is not None
+    assert row.usage_id is None
+    assert _session_tools(ingest) == {"bash": 1}
+
+
+def test_older_late_request_does_not_claim_later_requests_tool(ingest):
+    """Scenario F: R1 and R2 both arrive after T1 and T2; no wrong link is stored."""
+    ingest.post(
+        [_api_request(T0_MS - 30_000, input_tokens=700, prompt_value="prompt-prev")]
+    )
+    ingest.post(
+        _turn_tool("toolu_1", T0_MS + 100, 1000)
+        + _turn_tool("toolu_2", T0_MS + 5100, 1000, name="Read")
+    )
+    ingest.post([_api_request(T0_MS), _api_request(T0_MS + 5000, input_tokens=1300)])
+
+    _prev, r1, r2 = _usage_ids(ingest)
+    t1 = _tool_row(ingest, "toolu_1")
+    t2 = _tool_row(ingest, "toolu_2")
+    assert t1 is not None and t1.usage_id in (None, r1)
+    assert t2 is not None and t2.usage_id in (None, r2)
+    assert _session_tools(ingest) == {"bash": 1, "read": 1}
+
+
+def test_older_late_request_does_not_claim_later_requests_tool_across_batches(ingest):
+    """Scenario G: same as F with each event in its own pass; T2 never links to R1."""
+    ingest.post(
+        [_api_request(T0_MS - 30_000, input_tokens=700, prompt_value="prompt-prev")]
+    )
+    for rec in _turn_tool("toolu_1", T0_MS + 100, 1000) + _turn_tool(
+        "toolu_2", T0_MS + 5100, 1000, name="Read"
+    ):
+        ingest.post([rec])
+    ingest.post([_api_request(T0_MS)])
+    ingest.post([_api_request(T0_MS + 5000, input_tokens=1300)])
+
+    _prev, r1, r2 = _usage_ids(ingest)
+    t1 = _tool_row(ingest, "toolu_1")
+    t2 = _tool_row(ingest, "toolu_2")
+    assert t1 is not None and t1.usage_id in (None, r1)
+    assert t2 is not None and t2.usage_id in (None, r2)
+    assert _session_tools(ingest) == {"bash": 1, "read": 1}
+
+
+# === Round 4: an unlinked row stays unlinked on every OTLP path ===
+
+
+def test_retried_decision_does_not_link_an_unlinked_row_to_a_later_request(ingest):
+    """Scenario S1: the decision batch is retried after R1; R2's flush must not link T1."""
+    decision = _record(
+        "tool_decision", T0_MS + 500, tool_name="Bash", tool_use_id="toolu_1"
+    )
+    ingest.post([decision])
+    ingest.post(
+        [
+            _record(
+                "tool_result",
+                T0_MS + 700,
+                tool_name="Bash",
+                tool_use_id="toolu_1",
+                duration_ms=200,
+            )
+        ]
+    )
+    ingest.post([_api_request(T0_MS + 1000)])  # R1, which produced T1
+    ingest.post([decision])  # client retry lands late
+    ingest.post([_api_request(T0_MS + 10_000, input_tokens=1300)])  # R2
+
+    r1, r2 = _usage_ids(ingest)
+    row = _tool_row(ingest, "toolu_1")
+    assert row is not None and row.usage_id in (None, r1)
+
+
+def test_decision_after_its_result_does_not_link_to_a_later_request(ingest):
+    """Scenario S2: the result is exported before its decision; same flush path."""
+    ingest.post(
+        [
+            _record(
+                "tool_result",
+                T0_MS + 700,
+                tool_name="Bash",
+                tool_use_id="toolu_1",
+                duration_ms=200,
+            )
+        ]
+    )
+    ingest.post([_api_request(T0_MS + 1000)])  # R1
+    ingest.post(
+        [_record("tool_decision", T0_MS + 500, tool_name="Bash", tool_use_id="toolu_1")]
+    )
+    ingest.post([_api_request(T0_MS + 10_000, input_tokens=1300)])  # R2
+
+    r1, r2 = _usage_ids(ingest)
+    row = _tool_row(ingest, "toolu_1")
+    assert row is not None and row.usage_id in (None, r1)
+
+
+# === Round 4b: the proxy's tool ids link an unlinked row on both proxy paths ===
+
+
+def _usage_ids_at(db_path, ts_ms: int) -> list[str]:
+    from src.database import get_engine
+
+    with get_engine(db_path).connect() as conn:
+        return [
+            row[0]
+            for row in conn.execute(
+                text("SELECT id FROM usage WHERE ts = :ts"), {"ts": ts_ms * 1000}
+            )
+        ]
+
+
+def _unlinked_otlp_tool() -> list[dict]:
+    """decision + result with no api_request yet: written unlinked (C1)."""
+    return [
+        _record("tool_decision", T0_MS, tool_name="Bash", tool_use_id="toolu_1"),
+        _record(
+            "tool_result",
+            T0_MS + 1200,
+            tool_name="Bash",
+            tool_use_id="toolu_1",
+            duration_ms=1200,
+        ),
+    ]
+
+
+def test_proxy_report_merged_into_otlp_usage_links_the_unlinked_tool(both_paths):
+    """C1 row, then the proxy report merges into its OTLP usage row: it gets linked."""
+    both_paths.otlp(
+        [_api_request(T0_MS - 30_000, input_tokens=700, prompt_value="prompt-prev")]
+    )
+    both_paths.otlp(_unlinked_otlp_tool())
+    both_paths.otlp([_api_request(T0_MS, input_tokens=800, cache_read_tokens=400)])
+    scoped = f"{both_paths.user_id}:toolu_1"
+    assert _tool_rows(both_paths.db_path)[scoped].usage_id is None
+
+    both_paths.proxy(cached_tokens=400)  # same shape: merges into the OTLP row
+
+    (usage_id,) = _usage_ids_at(both_paths.db_path, T0_MS)
+    rows = _tool_rows(both_paths.db_path)
+    assert list(rows) == [scoped]
+    assert rows[scoped].usage_id == usage_id
+    assert rows[scoped].session_id == SESSION
+    assert rows[scoped].duration_ms == 1200
+    assert _session_tools(both_paths) == {"bash": 1}
+
+
+def test_proxy_report_first_then_unlinked_otlp_tool_converges(both_paths):
+    """Proxy first (fresh row), then the same C1 order on OTLP: one linked row."""
+    both_paths.otlp(
+        [_api_request(T0_MS - 30_000, input_tokens=700, prompt_value="prompt-prev")]
+    )
+    both_paths.proxy(cached_tokens=400)  # same shape as the api_request below
+    both_paths.otlp(_unlinked_otlp_tool())
+    both_paths.otlp([_api_request(T0_MS, input_tokens=800, cache_read_tokens=400)])
+
+    (usage_id,) = _usage_ids_at(both_paths.db_path, T0_MS)
+    scoped = f"{both_paths.user_id}:toolu_1"
+    rows = _tool_rows(both_paths.db_path)
+    assert list(rows) == [scoped]
+    assert rows[scoped].usage_id == usage_id
+    assert rows[scoped].session_id == SESSION
+    assert rows[scoped].duration_ms == 1200
+    assert _session_tools(both_paths) == {"bash": 1}

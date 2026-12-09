@@ -21,7 +21,7 @@ from .database.base_url import resolve_base_url_id
 from .database.errors import TRANSIENT_DB_ERRORS
 from .database.model_prices import load_model_price_overrides
 from .database.models import ToolCall, Usage
-from .database.usage import log_usage, merge_duplicate_usage
+from .database.usage import log_usage, merge_duplicate_usage, upsert_tool_calls
 from .pricing.costs import ResolvedPricing, calculate_costs, resolve_pricing
 from .pricing.snapshots import ensure_price_snapshot
 from .utils import (
@@ -29,6 +29,7 @@ from .utils import (
     normalize_model_name,
     normalize_provider_name,
     normalize_tool_name,
+    scoped_id,
 )
 
 log = logging.getLogger(__name__)
@@ -101,6 +102,16 @@ def record_usage(
         else None
     )
 
+    # The proxy reports the provider's raw tool ids, which are unique only inside
+    # one user's traffic: scope them like the OTLP path so a request seen by both
+    # paths stores one tool row, and one user cannot pre-empt another's id.
+    # A report may repeat an id, and Postgres refuses an ON CONFLICT DO UPDATE
+    # that touches one row twice, so keep the first occurrence of each.
+    deduped_tools: dict[str, str] = {}
+    for tool_use_id, tool_name in tool_calls:
+        deduped_tools.setdefault(scoped_id(tool_use_id, user_id), tool_name)
+    tool_calls = tuple(deduped_tools.items())
+
     if usage_id is not None:
         # The key is the identity: a replay maps to the same row even when its
         # fallback timestamp changed, and two distinct steps never share one.
@@ -139,15 +150,13 @@ def record_usage(
                 # asked for it, so it can republish its correlation; nothing is
                 # inserted, and a redelivered event's own tool_calls stay unapplied.
                 return duplicate if return_on_repeat else None
-            for tool_use_id, tool_name in tool_calls:
-                record_tool_call(
-                    tool_use_id=tool_use_id,
-                    usage_id=duplicate.id,
-                    tool_name=tool_name,
-                    user_id=user_id,
-                    client_source=client_source,
-                    ts=duplicate.ts // 1000,  # ToolCall.ts is milliseconds
-                    session=session,
+            if tool_calls:
+                # Same upsert as a fresh row: the proxy's ids may link an
+                # OTLP-written row that was left unlinked.
+                upsert_tool_calls(
+                    session,
+                    duplicate.id,
+                    _tool_call_rows(tool_calls, user_id, client_source, duplicate.ts),
                 )
             return duplicate
 
@@ -226,17 +235,26 @@ def _persist_usage(
     log_usage(
         usage,
         session=session,
-        tool_calls=[
-            {
-                "tool_use_id": tool_use_id,
-                "user_id": user_id,
-                "tool_name": normalize_tool_name(tool_name),
-                "client_source": client_source,
-                "ts": usage_ts // 1000,  # ToolCall.ts is milliseconds
-            }
-            for tool_use_id, tool_name in tool_calls
-        ],
+        tool_calls=_tool_call_rows(tool_calls, user_id, client_source, usage_ts),
     )
+
+
+def _tool_call_rows(
+    tool_calls: Sequence[tuple[str, str]],
+    user_id: str,
+    client_source: str | None,
+    usage_ts: int,
+) -> list[dict]:
+    return [
+        {
+            "tool_use_id": tool_use_id,
+            "user_id": user_id,
+            "tool_name": normalize_tool_name(tool_name),
+            "client_source": client_source,
+            "ts": usage_ts // 1000,  # ToolCall.ts is milliseconds
+        }
+        for tool_use_id, tool_name in tool_calls
+    ]
 
 
 def _record_price_snapshot(
@@ -302,15 +320,17 @@ def record_tool_call(
 
     A call that is already recorded is enriched, never duplicated: the proxy and
     the OTLP collector report the same call with different amounts of data, so a
-    NULL column is filled from what the other path knew. A row owned by another
-    user is left alone, and a value is never replaced by NULL.
+    NULL session_id or duration_ms is filled from what the other path knew. A
+    row owned by another user is left alone, and a value is never replaced by
+    NULL. ``usage_id`` is never filled here: an existing row without one was left
+    unlinked on purpose, and only the proxy's upsert (``upsert_tool_calls``),
+    which reads tool ids from the response itself, may link it.
     """
     normalized_tool_name = normalize_tool_name(tool_name)
     if _enrich_tool_call(
         session,
         tool_use_id=tool_use_id,
         user_id=user_id,
-        usage_id=usage_id,
         session_id=session_id,
         duration_ms=duration_ms,
     ):
@@ -336,7 +356,6 @@ def record_tool_call(
             session,
             tool_use_id=tool_use_id,
             user_id=user_id,
-            usage_id=usage_id,
             session_id=session_id,
             duration_ms=duration_ms,
         )
@@ -351,7 +370,6 @@ def _enrich_tool_call(
     *,
     tool_use_id: str,
     user_id: str,
-    usage_id: str | None,
     session_id: str | None,
     duration_ms: int | None,
 ) -> bool:
@@ -368,9 +386,6 @@ def _enrich_tool_call(
         return True  # another user's id; never touch it
     session_linked = existing.session_id is None and session_id is not None
     changed = False
-    if usage_id is not None and existing.usage_id is None:
-        existing.usage_id = usage_id
-        changed = True
     if session_id is not None and existing.session_id is None:
         existing.session_id = session_id
         changed = True

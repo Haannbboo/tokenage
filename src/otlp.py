@@ -190,13 +190,8 @@ def _buffer_tool_call(
     ts: int,
     duration_ms: int | None = None,
     max_entries: int | None = None,
-    result_seen: bool = False,
 ) -> None:
-    """Buffer a tool call, merging on tool_use_id so redelivery can't double count.
-
-    *result_seen* marks an entry whose ``tool_result`` already arrived: its row is
-    written, and only the request that produced it may still link it.
-    """
+    """Buffer a tool call, merging on tool_use_id so redelivery can't double count."""
     if not key:
         return
     entries = buffer.setdefault(key, [])
@@ -206,7 +201,6 @@ def _buffer_tool_call(
                 entry["tool_name"] = tool_name
             if duration_ms is not None:
                 entry["duration_ms"] = duration_ms
-            entry["result_seen"] = entry.get("result_seen", False) or result_seen
             buffer[key] = entries
             return
     if max_entries is not None and len(entries) >= max_entries:
@@ -217,7 +211,6 @@ def _buffer_tool_call(
             "tool_use_id": tool_use_id,
             "ts": ts,
             "duration_ms": duration_ms,
-            "result_seen": result_seen,
         }
     )
 
@@ -272,37 +265,20 @@ def _flush_claude_tools(
     session_id: str | None,
     user_id: str,
     usage_start_ms: int,
-    usage_end_ms: int | None,
     session: Session,
 ) -> None:
-    """Record the buffered Claude tools this request has to own.
+    """Record buffered Claude tools that will never get a tool_result.
 
     A new api_request for the same prompt can only start after every tool of the
     previous request has produced its result, so any entry decided before this
     request started is result-less (for example a rejected tool).
-
-    An entry whose ``tool_result`` already arrived was written unlinked and is
-    waiting for the request that produced it. Only a request that completed no
-    later than the tool was decided can be that request: a later one consumed the
-    result instead, so the entry stays buffered (and the row unlinked) rather than
-    being attributed to the wrong request. *usage_end_ms* is the api_request
-    event's own timestamp, which the code treats as the request's completion
-    (``usage_start_ms`` is that minus the latency); None means the event carried
-    no time, and then nothing is linked.
     """
     entries = _claude_tool_buffer.get(prompt_key)
     if not entries:
         return
     remaining = []
     for entry in entries:
-        if entry.get("result_seen"):
-            if (
-                usage_end_ms is None
-                or usage_end_ms > entry["ts"] + CLAUDE_TOOL_FLUSH_GRACE_MS
-            ):
-                remaining.append(entry)
-                continue
-        elif entry["ts"] >= usage_start_ms:
+        if entry["ts"] >= usage_start_ms:
             remaining.append(entry)
             continue
         record_tool_call(
@@ -1021,11 +997,13 @@ def _parse_log_record(
         duration_ms = _optional_int_attr(attrs, "duration_ms")
         last = _claude_last_usage.get(prompt_key) if prompt_key else None
         entry = _pop_buffered_tool(_claude_tool_buffer, prompt_key, tool_use_id)
+        synthesized = False
         if entry is None and tool_use_id:
             # The decision expired while the tool waited, or never arrived: the
             # result event alone carries everything the row needs. Its decision
             # time is the result time minus the tool's own duration, when the
             # event carries a time at all.
+            synthesized = True
             entry = {
                 "tool_name": _attr(attrs, "tool_name") or "",
                 "tool_use_id": tool_use_id,
@@ -1034,10 +1012,20 @@ def _parse_log_record(
                 else ts_attr,
             }
         if entry is not None:
+            linked = (
+                last
+                if last is not None
+                and (
+                    not synthesized
+                    or last[2] <= entry["ts"] + CLAUDE_TOOL_FLUSH_GRACE_MS
+                )
+                else None
+            )
             record_tool_call(
                 tool_use_id=scoped_id(entry["tool_use_id"], user_id),
-                usage_id=last[0] if last else None,
-                session_id=(last[1] if last else None) or usage_session_id,
+                usage_id=linked[0] if linked is not None else None,
+                session_id=(linked[1] if linked is not None else None)
+                or usage_session_id,
                 tool_name=entry["tool_name"],
                 duration_ms=duration_ms,
                 user_id=user_id,
@@ -1045,21 +1033,6 @@ def _parse_log_record(
                 ts=entry["ts"],
                 session=session,
             )
-            if last is None and prompt_key:
-                # Unlinked: keep the call under its prompt so the api_request that
-                # produced it fills usage_id through record_tool_call's
-                # enrichment. Guessing a request by proximity would attribute the
-                # call to another turn for good, so the entry is marked and only a
-                # request that completed by the tool's decision may claim it.
-                _buffer_tool_call(
-                    _claude_tool_buffer,
-                    prompt_key,
-                    tool_name=entry["tool_name"],
-                    tool_use_id=entry["tool_use_id"],
-                    ts=entry["ts"],
-                    duration_ms=duration_ms,
-                    result_seen=True,
-                )
     elif event_name == "codex.tool_decision" and service_name in CODEX_SERVICE_NAMES:
         conv_id = _attr(attrs, "conversation.id")
         tool_name = _attr(attrs, "tool_name") or ""
@@ -1187,7 +1160,6 @@ def _parse_log_record(
                             usage.session_id,
                             user_id,
                             (usage_ts_ms if has_event_time else 0) - window_ms,
-                            usage_ts_ms if has_event_time else None,
                             session=session,
                         )
                         _claude_last_usage[prompt_key] = (

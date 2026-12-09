@@ -1617,12 +1617,9 @@ def test_claude_tool_result_duration_flows_to_record(otlp_module, monkeypatch):
         device_id="test-device",
     )
 
-    # The result arrives before its api_request: the row is recorded unlinked at
-    # once, then this prompt's request re-records it with the real usage id.
-    assert [tool["usage_id"] for tool in captured_tools] == [None, "u1"]
+    assert len(captured_tools) == 1
     assert captured_tools[0]["tool_name"] == "Bash"
     assert captured_tools[0]["duration_ms"] == 42
-    assert captured_tools[1]["duration_ms"] == 42
 
 
 def test_claude_tools_attach_to_the_request_that_produced_them(

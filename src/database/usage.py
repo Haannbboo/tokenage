@@ -27,6 +27,7 @@ from sqlalchemy import (
     select,
     update,
 )
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 
 from ..pricing.costs import calculate_costs, compute_input_split, resolve_pricing
@@ -134,7 +135,8 @@ def merge_duplicate_usage(
 
     Return the matching row and whether the OTLP event is a repeat.
     Repeated OTLP events in the same session return the existing row untouched.
-    The caller must drop these without attaching tools or running follow-up work.
+    The caller must not attach tools or run follow-up work for a repeat, except
+    to republish a correlation it owns (`record_usage`'s *return_on_repeat*).
 
     `is_otlp` is whether the call currently being recorded is OTLP-sourced;
     the cross-path lookup searches the opposite path (OTLP looks for a proxy row and
@@ -267,8 +269,9 @@ def log_usage(
     """Persist a single usage row and its rollups in one transaction.
 
     *tool_calls* are ``tool_calls`` rows (without ``usage_id``) reported with
-    this usage; they join the same transaction and a tool_use_id that is
-    already recorded is skipped, so a redelivered report cannot double count.
+    this usage; they join the same transaction, and a tool_use_id that is already
+    recorded keeps its row and only has its NULL columns filled, so a redelivered
+    report cannot double count.
 
     The row and its usage_hourly increment land together or not at all: the
     error propagates to the consumer, which owns the transaction and retry.
@@ -285,7 +288,7 @@ def log_usage(
     # Flush so usage.id exists for the session rollup.
     session.flush()
     if tool_calls:
-        _insert_tool_calls(session, usage.id, tool_calls)
+        upsert_tool_calls(session, usage.id, tool_calls)
     # ponytail: sum per key per batch if the 1,000 QPS measurement shows it.
     upsert_hourly_aggregate(session, usage)
     try:
@@ -302,7 +305,7 @@ def log_usage(
     session.flush()
 
 
-def _insert_tool_calls(
+def upsert_tool_calls(
     session: Session, usage_id: str, tool_calls: Sequence[dict[str, Any]]
 ) -> None:
     from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -311,11 +314,38 @@ def _insert_tool_calls(
     insert_fn = (
         pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
     )
-    session.execute(
-        insert_fn(ToolCall)
-        .values([{**tc, "usage_id": usage_id} for tc in tool_calls])
-        .on_conflict_do_nothing(index_elements=["tool_use_id"])
+    insert = insert_fn(ToolCall).values(
+        [{**tc, "usage_id": usage_id} for tc in tool_calls]
     )
+    excluded = insert.excluded
+    # The proxy reads these ids from the response itself, so they are the only
+    # source allowed to link an existing unlinked row (record_tool_call never does).
+    # A row the other path already wrote keeps its own values; only its NULLs are
+    # filled, and only for the same user. session_id is deliberately not filled:
+    # the proxy never carries one, and setting it here would skip the session
+    # count that record_tool_call owns.
+    session.execute(
+        insert.on_conflict_do_update(
+            index_elements=["tool_use_id"],
+            set_={
+                "usage_id": func.coalesce(ToolCall.usage_id, excluded.usage_id),
+                "duration_ms": func.coalesce(
+                    ToolCall.duration_ms, excluded.duration_ms
+                ),
+            },
+            where=ToolCall.user_id == excluded.user_id,
+        )
+    )
+    # The Core statement bypasses the ORM: a ToolCall already loaded in this
+    # session would keep a stale NULL usage_id and could write it back over the
+    # value just set, so drop those objects from the identity map.
+    mapper = sa_inspect(ToolCall)
+    for tool_call in tool_calls:
+        cached = session.identity_map.get(
+            mapper.identity_key_from_primary_key((tool_call["tool_use_id"],))
+        )
+        if cached is not None:
+            session.expire(cached)
 
 
 def _require_device_id(usage: Usage) -> None:

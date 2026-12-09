@@ -73,7 +73,7 @@ def test_valid_report_is_recorded_priced_and_attributed(
     assert row.total_cost_usd > 0  # server-priced
     assert row.ttft_ms == 120
     assert [(t.tool_use_id, t.tool_name, t.usage_id) for t in tools] == [
-        ("toolu_1", "bash", row.id)
+        (f"{user.id}:toolu_1", "bash", row.id)
     ]
 
 
@@ -149,7 +149,7 @@ def test_usage_ingest_is_rate_limited_per_token(api_module, fresh_db, monkeypatc
 
 
 def test_redelivered_report_does_not_double_count_tool_calls(api_module, fresh_db):
-    token, _ = _token(fresh_db)
+    token, user = _token(fresh_db)
     client = TestClient(api_module.app)
     report = _report(tool_calls=[{"tool_use_id": "toolu_dup", "tool_name": "Bash"}])
     for _ in range(2):
@@ -160,7 +160,7 @@ def test_redelivered_report_does_not_double_count_tool_calls(api_module, fresh_d
         assert r.status_code == 204
     usage, tools = _rows(fresh_db, None)
     assert len(usage) == 2  # the report itself is not deduplicated
-    assert [t.tool_use_id for t in tools] == ["toolu_dup"]
+    assert [t.tool_use_id for t in tools] == [f"{user.id}:toolu_dup"]
     assert tools[0].usage_id in {u.id for u in usage}
 
 

@@ -166,10 +166,29 @@ def test_provider_per_agent(otlp_module, fresh_db, service, record, default):
         ({}, (default, None, None, None)),
         # Switch off: provider only.
         ({"tokenage.provider": "custom"}, ("custom", None, None, None)),
-        # A private host is dropped before the queue and never stored.
+        # A private host is dropped before the queue and never stored; its
+        # `custom` provider is `local`, as new clients send.
         (
             {"tokenage.provider": "custom", "tokenage.base_url_host": "10.0.0.5"},
-            ("custom", None, None, None),
+            ("local", None, None, None),
+        ),
+        # So is any IP, public ones included, and any name that embeds one.
+        (
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "8.8.8.8"},
+            ("local", None, None, None),
+        ),
+        (
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "10.0.0.0x5"},
+            ("local", None, None, None),
+        ),
+        (
+            {"provider": "custom", "tokenage.base_url_host": "10.0.0.5.nip.io"},
+            ("local", None, None, None),
+        ),
+        # A named provider keeps its name.
+        (
+            {"tokenage.provider": "openai", "tokenage.base_url_host": "10.0.0.5"},
+            ("openai", None, None, None),
         ),
         # Invalid values are ignored.
         (

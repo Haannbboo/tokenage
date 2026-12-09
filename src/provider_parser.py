@@ -101,7 +101,7 @@ def provider_metadata(agent: str, attributes: Mapping[str, object]) -> dict:
         host = None
     elif is_private_host(host):
         # Defence in depth for direct callers: the client never sends one, and
-        # ingest drops it before the queue (so such a row stays `custom`).
+        # ingest drops it before the queue and stores `custom` as `local` too.
         host = None
         if provider == CUSTOM:
             provider = LOCAL

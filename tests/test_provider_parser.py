@@ -90,6 +90,11 @@ def _fields(provider, base_url=None, name=None):
             _fields("local"),
         ),
         (
+            "codex",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "1.1.1.1"},
+            _fields("local"),
+        ),
+        (
             "agy",
             {"tokenage.provider": "custom", "tokenage.base_url_host": "gw.corp.lan"},
             _fields("local"),

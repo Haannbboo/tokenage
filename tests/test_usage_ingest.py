@@ -350,10 +350,11 @@ def test_auth_lookup_timeout_returns_503(api_module, monkeypatch):
         ("https://user:pw@api.example.com:8443/v1?key=x", "https://api.example.com"),
         ("http://10.0.0.5:11434/v1", None),
         ("http://localhost:4000", None),
+        ("https://8.8.8.8/v1", None),
     ],
 )
 def test_proxy_base_url_is_stored_host_only(api_module, fresh_db, sent, stored):
-    """Whatever an older client sends: host only, never a private one."""
+    """Whatever an older client sends: host only, never a private one or an IP."""
     from src.database import get_engine
     from src.database.models import BaseUrl
 
@@ -368,3 +369,29 @@ def test_proxy_base_url_is_stored_host_only(api_module, fresh_db, sent, stored):
     with Session(get_engine(fresh_db.db_path)) as s:
         urls = s.execute(select(BaseUrl.base_url)).scalars().all()
     assert urls == ([stored] if stored else [])
+
+
+@pytest.mark.parametrize(
+    ("sent", "provider", "stored"),
+    [
+        ("http://10.0.0.5:11434/v1", "custom", "local"),
+        ("https://10.0.0.0x5/v1", "custom", "local"),
+        ("https://10.0.0.5.nip.io/v1", "custom", "local"),
+        ("http://10.0.0.5:11434/v1", "openai", "openai"),
+        ("https://api.example.com/v1", "custom", "custom"),
+    ],
+)
+def test_proxy_custom_provider_with_private_host_is_local(
+    api_module, fresh_db, sent, provider, stored
+):
+    """As new clients send it: a dropped private host makes `custom` `local`."""
+    token, _ = _token(fresh_db)
+    r = TestClient(api_module.app).post(
+        "/ingest/v1/usage",
+        json=_report(provider=provider, base_url=sent),
+        headers={"x-tokenage-token": token},
+    )
+    drain()
+    assert r.status_code == 204
+    [usage], _ = _rows(fresh_db)
+    assert usage.provider == stored

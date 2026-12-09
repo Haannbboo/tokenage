@@ -26,6 +26,9 @@ test("baseUrlHost keeps only the host", () => {
     ["", undefined],
     [null, undefined],
     ["https://", undefined],
+    // Only a port may follow a bracketed IPv6 literal.
+    ["https://[2606:4700:4700::1111]./v1", undefined],
+    ["https://[::1]x/v1", undefined],
   ]) assert.equal(baseUrlHost(url), host, url)
 })
 
@@ -35,8 +38,20 @@ test("private and public hosts", () => {
     "169.254.1.1", "fe80::1", "fd12::1", "0.0.0.0", "::ffff:10.0.0.1", "printer.local", "gw.corp.internal",
     "box.lan", "node.tail1234.ts.net", "app.localhost", "llm-gateway",
     "llm.corp", "gateway.home.arpa", "api.intranet", "foo.private", "host.localdomain", "127.1", "0177.0.0.1",
+    // Every IP literal, public ones included.
+    "8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8",
+    // A hex or mixed last label is a number to resolvers.
+    "0x7f.0.0.0x1", "10.0.0.0x5", "0x08.0x08.0x08.0x08", "0X7F.0.0.0X1",
+    // A name that embeds an IPv4 address (wildcard DNS).
+    "10.0.0.5.nip.io", "app.192.168.1.10.sslip.io",
   ]) assert.equal(isPrivateHost(host), true, host)
-  for (const host of ["openrouter.ai", "api.anthropic.com", "8.8.8.8", "gw.example.com"]) {
+  for (const host of [
+    "openrouter.ai", "api.anthropic.com", "gw.example.com",
+    // ASCII digits only, as in Python.
+    "foo.\u0661",
+    // Not four decimal octets in a row.
+    "1.2.3.example.com", "1.2.3.256.example.com", "1.2.3.4a.example.com", "1-2-3-4.sslip.io",
+  ]) {
     assert.equal(isPrivateHost(host), false, host)
   }
 })
@@ -55,6 +70,10 @@ const config = {
     "corp-gw": { npm: "@ai-sdk/openai-compatible", name: "Corp", options: { baseUrl: "https://gw.example.com/v1" } },
     named: { name: "Named only" },
     lan: { options: { baseURL: "http://192.168.1.5:11434/v1" } },
+    publicIp: { options: { baseURL: "https://8.8.8.8/v1" } },
+    publicV6: { options: { baseURL: "https://[::ffff:8.8.8.8]/v1" } },
+    hexIp: { options: { baseURL: "http://0x7f.0.0.0x1:11434/v1" } },
+    nipIo: { options: { baseURL: "https://10.0.0.5.nip.io/v1" } },
     v2native: { package: "x", settings: { baseURL: "https://llm.example.org" } },
     odd: { options: { baseURL: "https://ü.example/v1" } },
     templated: { options: { baseURL: "{env:OPENROUTER_URL}" } },
@@ -68,6 +87,10 @@ test("reporting on: id kept, public host sent, private host is local", () => {
   assert.deepEqual(resolveProvider("corp-gw", true, config), { provider: "corp-gw", host: "gw.example.com" })
   assert.deepEqual(resolveProvider("v2native", true, config), { provider: "v2native", host: "llm.example.org" })
   assert.deepEqual(resolveProvider("lan", true, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("publicIp", true, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("publicV6", true, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("hexIp", true, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("nipIo", true, config), { provider: "local" })
   // A base URL with no usable host is still an override, as in Python.
   assert.deepEqual(resolveProvider("odd", true, config), { provider: "custom" })
   assert.deepEqual(resolveProvider("templated", true, config), { provider: "custom" })

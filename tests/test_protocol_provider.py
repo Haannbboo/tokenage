@@ -13,6 +13,9 @@ from protocol.provider import base_url_host, is_private_host, resolve, valid_hos
         ("", None),
         (None, None),
         ("https://", None),
+        # Only a port may follow a bracketed IPv6 literal.
+        ("https://[2606:4700:4700::1111]./v1", None),
+        ("https://[::1]x/v1", None),
     ],
 )
 def test_base_url_host_keeps_only_the_host(url, host):
@@ -48,6 +51,19 @@ def test_base_url_host_keeps_only_the_host(url, host):
         "host.localdomain",
         "127.1",
         "0177.0.0.1",
+        # Every IP literal, public ones included.
+        "8.8.8.8",
+        "1.1.1.1",
+        "2606:4700:4700::1111",
+        "::ffff:8.8.8.8",
+        # A hex or mixed last label is a number to resolvers.
+        "0x7f.0.0.0x1",
+        "10.0.0.0x5",
+        "0x08.0x08.0x08.0x08",
+        "0X7F.0.0.0X1",
+        # A name that embeds an IPv4 address (wildcard DNS).
+        "10.0.0.5.nip.io",
+        "app.192.168.1.10.sslip.io",
     ],
 )
 def test_private_hosts(host):
@@ -55,7 +71,19 @@ def test_private_hosts(host):
 
 
 @pytest.mark.parametrize(
-    "host", ["openrouter.ai", "api.anthropic.com", "8.8.8.8", "gw.example.com"]
+    "host",
+    [
+        "openrouter.ai",
+        "api.anthropic.com",
+        "gw.example.com",
+        # ASCII digits only, as in TypeScript.
+        "foo.\u0661",
+        # Not four decimal octets in a row.
+        "1.2.3.example.com",
+        "1.2.3.256.example.com",
+        "1.2.3.4a.example.com",
+        "1-2-3-4.sslip.io",
+    ],
 )
 def test_public_hosts(host):
     assert not is_private_host(host)
@@ -73,7 +101,12 @@ def test_resolve_rules():
     assert resolve("openai", "http://127.0.0.1:4000/v1", False) == ("local", None)
     # Unusable or non-ASCII hosts are never sent.
     assert resolve("openai", "https://ü.example/v1", True) == ("custom", None)
-    assert resolve("openai", "https://[2606:4700::1111]/v1", True) == ("custom", None)
+    # Any IP literal is local, public ones included.
+    assert resolve("openai", "https://[2606:4700::1111]/v1", True) == ("local", None)
+    assert resolve("openai", "https://[::ffff:8.8.8.8]/v1", True) == ("local", None)
+    assert resolve("openai", "https://8.8.8.8/v1", True) == ("local", None)
+    assert resolve("openai", "http://0x7f.0.0.0x1:11434/v1", True) == ("local", None)
+    assert resolve("openai", "https://10.0.0.5.nip.io/v1", True) == ("local", None)
     # An unexpanded template (OpenCode's "{env:VAR}") names no host.
     assert resolve("openai", "{env:OPENROUTER_URL}", True) == ("custom", None)
 

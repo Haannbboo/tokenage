@@ -13,8 +13,10 @@ from fastapi import FastAPI, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from protocol.provider import (
+    CUSTOM,
     HOST_ATTRIBUTE,
     HOST_HEADER,
+    LOCAL,
     PROVIDER_ATTRIBUTE,
     PROVIDER_HEADER,
     is_private_host,
@@ -1506,7 +1508,8 @@ _QUEUE_ATTRIBUTES = frozenset(
 
 # Client-sent provider fields: one value of an allowed kind, of that kind's
 # type, that passes the check; else dropped here, so a private host never
-# reaches the queue and a check never sees an unexpected type.
+# reaches the queue and a check never sees an unexpected type. With a private
+# host dropped, a `custom` provider is stored as `local`, as new clients send.
 _KIND_TYPES = {"stringValue": str, "boolValue": bool}
 _PROVIDER_FIELDS: dict[str, tuple[tuple[str, ...], Callable[[Any], bool]]] = {
     PROVIDER_ATTRIBUTE: (("stringValue",), valid_provider),
@@ -1526,6 +1529,7 @@ def _queue_record(record: dict, service_name: str = "") -> dict | None:
     """The record's known attributes, or None for an mcode record with a
     malformed token count: dropped whole, never stored as a zero."""
     attributes = []
+    private_host = False
     for attr in record.get("attributes", []):
         if attr.get("key") not in _QUEUE_ATTRIBUTES:
             continue
@@ -1539,6 +1543,8 @@ def _queue_record(record: dict, service_name: str = "") -> dict | None:
         if attr["key"] in _PROVIDER_FIELDS:
             kinds, check = _PROVIDER_FIELDS[attr["key"]]
             [(kind, field)] = value.items() if len(value) == 1 else [("", None)]
+            if attr["key"] == HOST_ATTRIBUTE and valid_host(field):
+                private_host = private_host or is_private_host(field)
             if (
                 kind not in kinds
                 or not isinstance(field, _KIND_TYPES[kind])
@@ -1570,6 +1576,12 @@ def _queue_record(record: dict, service_name: str = "") -> dict | None:
                     return None  # Its buffered tools expire unattached.
                 continue
         attributes.append({"key": attr["key"], "value": value})
+    if private_host:
+        for attr in attributes:
+            if attr["key"] in (PROVIDER_ATTRIBUTE, "provider") and attr["value"] == {
+                "stringValue": CUSTOM
+            }:
+                attr["value"] = {"stringValue": LOCAL}
     return {
         "timeUnixNano": record.get("timeUnixNano", "0"),
         "observedTimeUnixNano": record.get("observedTimeUnixNano", "0"),

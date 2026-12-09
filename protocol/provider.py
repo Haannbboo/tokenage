@@ -37,7 +37,13 @@ _PRIVATE_SUFFIXES = (
     ".intranet",
     ".private",
 )
-_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+# A last label a resolver reads as a number (WHATWG "ends in a number"):
+# 127.1, 0177.0.0.1, 0x7f.0.0.0x1. ASCII only, as in TypeScript.
+_NUMERIC_LABEL = re.compile(r"0x[0-9a-f]*|[0-9]+")
+# Four dot-separated decimal octets anywhere in the name: an IP literal, or a
+# wildcard-DNS name that embeds one (10.0.0.5.nip.io).
+_OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+_EMBEDDED_IPV4 = re.compile(rf"(?<![^.]){_OCTET}(?:\.{_OCTET}){{3}}(?![^.])")
 
 
 def valid_provider(value: object) -> TypeGuard[str]:
@@ -52,7 +58,7 @@ def base_url_host(url: object) -> str | None:
     """The URL's host: lowercase, no scheme, port, path, query or credentials.
 
     None when there is no usable host. An IPv6 literal comes back bare
-    (``::1``); it never passes ``valid_host``, so it is never sent.
+    (``::1``); like every IP literal it is private, so it is never sent.
     """
     if not isinstance(url, str) or not url.strip():
         return None
@@ -67,29 +73,23 @@ def base_url_host(url: object) -> str | None:
 
 
 def is_private_host(host: str) -> bool:
-    """Loopback, private, CGNAT/tailnet, link-local, ULA, unspecified, a
-    single-label name, a numeric name that is not a canonical IP (``127.1``,
-    ``0177.0.0.1``: resolvers read them as addresses), or a local-only DNS
-    suffix."""
+    """Any IP literal (a raw address is no provider name and can identify the
+    user's own machine or network), a name that embeds an IPv4 address
+    (``10.0.0.5.nip.io``), localhost, a single-label name, a numeric last
+    label (``127.1``, ``0x7f.0.0.0x1``: resolvers read them as addresses), or
+    a local-only DNS suffix."""
     host = host.rstrip(".").lower()
     try:
-        address = ipaddress.ip_address(host)
+        ipaddress.ip_address(host)
+        return True
     except ValueError:
         return (
             host == "localhost"
             or "." not in host
-            or host.rpartition(".")[2].isdigit()
+            or _NUMERIC_LABEL.fullmatch(host.rpartition(".")[2]) is not None
+            or _EMBEDDED_IPV4.search(host) is not None
             or host.endswith(_PRIVATE_SUFFIXES)
         )
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-        address = address.ipv4_mapped
-    return (
-        address.is_loopback
-        or address.is_private
-        or address.is_link_local
-        or address.is_unspecified
-        or (isinstance(address, ipaddress.IPv4Address) and address in _CGNAT)
-    )
 
 
 def resolve(

@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises"
-import { BlockList, isIP } from "node:net"
+import { isIP } from "node:net"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
@@ -22,30 +22,13 @@ const PRIVATE_SUFFIXES = [
   ".intranet",
   ".private",
 ]
-
-function blockList(subnets: string[]): BlockList {
-  const list = new BlockList()
-  for (const subnet of subnets) {
-    const [address, prefix] = subnet.split("/")
-    list.addSubnet(address, Number(prefix), isIP(address) === 4 ? "ipv4" : "ipv6")
-  }
-  return list
-}
-
-// Python 3.13 ipaddress is_private (networks minus exceptions), which also
-// covers loopback, link-local and unspecified; plus 100.64.0.0/10. IPv4 rules
-// also match IPv4-mapped IPv6 addresses, as Python's ipv4_mapped does.
-const PRIVATE = blockList([
-  "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-  "192.0.0.0/24", "192.0.0.170/31", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
-  "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "255.255.255.255/32",
-  "::1/128", "::/128", "64:ff9b:1::/48", "100::/64", "2001::/23", "2001:db8::/32", "2002::/16",
-  "3fff::/20", "fc00::/7", "fe80::/10",
-])
-const NOT_PRIVATE = blockList([
-  "192.0.0.9/32", "192.0.0.10/32",
-  "2001:1::1/128", "2001:1::2/128", "2001:3::/32", "2001:4:112::/48", "2001:20::/28", "2001:30::/28",
-])
+// A last label a resolver reads as a number (WHATWG "ends in a number"):
+// 127.1, 0177.0.0.1, 0x7f.0.0.0x1. ASCII only, as in Python.
+const NUMERIC_LABEL = /^(?:0x[0-9a-f]*|[0-9]+)$/
+// Four dot-separated decimal octets anywhere in the name: an IP literal, or a
+// wildcard-DNS name that embeds one (10.0.0.5.nip.io).
+const OCTET = "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+const EMBEDDED_IPV4 = new RegExp(`(?<![^.])${OCTET}(?:\\.${OCTET}){3}(?![^.])`)
 
 export function validProvider(value: unknown): value is string {
   return typeof value === "string" && PROVIDER.test(value)
@@ -57,7 +40,7 @@ export function validHost(value: unknown): value is string {
 
 // The URL's host: lowercase, no scheme, port, path, query or credentials.
 // Hand-parsed like urlsplit: WHATWG URL would punycode non-ASCII hosts, which
-// are never sent. An IPv6 literal comes back bare and never passes validHost.
+// are never sent. An IPv6 literal comes back bare; like every IP it is private.
 export function baseUrlHost(url: unknown): string | undefined {
   if (typeof url !== "string" || !url.trim()) return
   let text = url.trim().replace(/[\t\r\n]/g, "")
@@ -70,7 +53,8 @@ export function baseUrlHost(url: unknown): string | undefined {
   const hostinfo = netloc.slice(netloc.lastIndexOf("@") + 1)
   let host: string
   if (hostinfo.includes("[") || hostinfo.includes("]")) {
-    const match = /^\[([^\]]*)\]/.exec(hostinfo)
+    // Like urlsplit: only a port may follow the closing bracket.
+    const match = /^\[([^\]]*)\](?=:|$)/.exec(hostinfo)
     if (!match || isIP(match[1].split("%", 1)[0]) !== 6) return
     host = match[1]
   } else {
@@ -81,23 +65,21 @@ export function baseUrlHost(url: unknown): string | undefined {
   return host && !/[{}]/.test(host) ? host : undefined
 }
 
-// Loopback, private, CGNAT/tailnet, link-local, ULA, unspecified, a
-// single-label name, or a local-only DNS suffix.
+// Any IP literal (a raw address is no provider name and can identify the
+// user's own machine or network), a name that embeds an IPv4 address
+// (10.0.0.5.nip.io), localhost, a single-label name, a numeric last label
+// (127.1, 0x7f.0.0.0x1: resolvers read them as addresses), or a local-only
+// DNS suffix.
 export function isPrivateHost(host: string): boolean {
   host = host.toLowerCase().replace(/\.+$/, "")
-  const address = host.includes(":") ? host.split("%", 1)[0] : host
-  const family = isIP(address)
-  // A numeric last label that is not a canonical IP (127.1, 0177.0.0.1) is
-  // read as an address by resolvers.
-  if (!family)
-    return (
-      host === "localhost" ||
-      !host.includes(".") ||
-      /^\d+$/.test(host.slice(host.lastIndexOf(".") + 1)) ||
-      PRIVATE_SUFFIXES.some((s) => host.endsWith(s))
-    )
-  const type = family === 4 ? "ipv4" : "ipv6"
-  return PRIVATE.check(address, type) && !NOT_PRIVATE.check(address, type)
+  if (isIP(host.includes(":") ? host.split("%", 1)[0] : host)) return true
+  return (
+    host === "localhost" ||
+    !host.includes(".") ||
+    NUMERIC_LABEL.test(host.slice(host.lastIndexOf(".") + 1)) ||
+    EMBEDDED_IPV4.test(host) ||
+    PRIVATE_SUFFIXES.some((s) => host.endsWith(s))
+  )
 }
 
 const CONFIG_TTL_MS = 5_000

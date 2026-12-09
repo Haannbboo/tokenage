@@ -18,6 +18,7 @@ control, which proves the harness links a well-formed turn) fails.
 
 from __future__ import annotations
 
+import itertools
 import json
 from types import SimpleNamespace
 
@@ -96,13 +97,13 @@ def _api_request(
     return {"attributes": _attrs(fields), "timeUnixNano": str(ts_ms * 1_000_000)}
 
 
-def _otlp_body(records: list[dict]) -> dict:
+def _otlp_body(records: list[dict], session_id: str = SESSION) -> dict:
     return {
         "resourceLogs": [
             {
                 "resource": {
                     "attributes": _attrs(
-                        {"service.name": "claude-code", "session.id": SESSION}
+                        {"service.name": "claude-code", "session.id": session_id}
                     )
                 },
                 "scopeLogs": [{"logRecords": records}],
@@ -146,9 +147,7 @@ def _tool_row(ingest, tool_use_id: str):
         ).one_or_none()
 
 
-def _assert_linked_and_counted(
-    ingest, tool_use_id: str, tool_name: str = "bash", *, session_counted: bool = True
-):
+def _assert_linked_and_counted(ingest, tool_use_id: str, tool_name: str = "bash"):
     """The tool row must point at a usage row and be visible in the dashboard."""
     from src.database import get_engine
     from src.database.usage import summarize_tool_calls
@@ -169,10 +168,8 @@ def _assert_linked_and_counted(
 
     summary = summarize_tool_calls(user_id=ingest.user_id, db_path=ingest.db_path)
     assert {item["tool_name"]: item["count"] for item in summary} == {tool_name: 1}
-    # The session page counts the same call exactly once. It counts nothing when
-    # the tool row was written before its session row existed, because
-    # upsert_session_from_tool_call returns early then (unchanged from main).
-    assert _session_tools(ingest) == ({tool_name: 1} if session_counted else {})
+    # The session page counts the same call exactly once.
+    assert _session_tools(ingest) == {tool_name: 1}
 
 
 def test_in_order_turn_links_its_tools(ingest):
@@ -793,6 +790,111 @@ def test_racing_writer_loses_the_primary_key_and_still_enriches(test_db, monkeyp
         assert json.loads(record.tool_calls_json) == {"bash": 1}
 
 
+def test_link_never_replaces_a_usage_id_its_session_has_not_seen(test_db):
+    """link_tool_call is one conditional UPDATE, not a read of a cached copy.
+
+    The row is loaded unlinked, then another writer links it behind the ORM's back
+    (another node, or the proxy's upsert). The stale copy must not win.
+    """
+    from sqlalchemy import update
+
+    from src.database import get_engine
+    from src.database.models import ToolCall
+    from src.recorder import link_tool_call, record_tool_call, record_usage
+
+    usages = [
+        ingest_write(
+            record_usage,
+            device_id="test-device",
+            provider="anthropic",
+            model="claude-sonnet-4-5",
+            endpoint="/v1/messages",
+            session_id="link-session",
+            prompt_tokens=prompt_tokens,
+            completion_tokens=5,
+            status=200,
+            db_path=test_db,
+            user_id="test-user",
+        )
+        for prompt_tokens in (10, 20)
+    ]
+    first, other = (usage.id for usage in usages)
+    ingest_write(
+        record_tool_call,
+        tool_use_id="toolu_link",
+        session_id="link-session",
+        tool_name="Bash",
+        client_source="claude-code",
+        ts=usages[0].ts // 1000,
+        db_path=test_db,
+        user_id="test-user",
+    )
+
+    with Session(get_engine(test_db)) as session:
+        stale = session.get(ToolCall, "toolu_link")  # held: the map is weak
+        assert stale.usage_id is None
+        session.execute(
+            update(ToolCall)
+            .where(ToolCall.tool_use_id == "toolu_link")
+            .values(usage_id=other)
+            .execution_options(synchronize_session=False)
+        )
+        link_tool_call(
+            tool_use_id="toolu_link",
+            usage_id=first,
+            session_id="link-session",
+            user_id="test-user",
+            session=session,
+        )
+        session.commit()
+        assert session.get(ToolCall, "toolu_link").usage_id == other
+
+
+def test_link_fills_a_missing_session_and_counts_it_once(test_db):
+    """A row recorded without a session gets its request's session, counted once."""
+    from src.database import get_engine
+    from src.database.models import SessionRecord, ToolCall
+    from src.recorder import link_tool_call, record_tool_call, record_usage
+
+    ingest_write(
+        record_tool_call,
+        tool_use_id="toolu_nosession",
+        tool_name="Bash",
+        client_source="claude-code",
+        ts=T0_MS,
+        db_path=test_db,
+        user_id="test-user",
+    )
+    usage = ingest_write(
+        record_usage,
+        device_id="test-device",
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        endpoint="/v1/messages",
+        session_id="fill-session",
+        prompt_tokens=10,
+        completion_tokens=5,
+        status=200,
+        db_path=test_db,
+        user_id="test-user",
+    )
+    for _ in range(2):  # a redelivered link changes nothing
+        ingest_write(
+            link_tool_call,
+            tool_use_id="toolu_nosession",
+            usage_id=usage.id,
+            session_id="fill-session",
+            user_id="test-user",
+            db_path=test_db,
+        )
+
+    with Session(get_engine(test_db)) as session:
+        row = session.get(ToolCall, "toolu_nosession")
+        assert (row.usage_id, row.session_id) == (usage.id, "fill-session")
+        record = session.get(SessionRecord, "fill-session")
+        assert json.loads(record.tool_calls_json) == {"bash": 1}
+
+
 # === Round 2: a request may only claim what it could have produced ===
 
 
@@ -1209,3 +1311,385 @@ def test_proxy_report_first_then_unlinked_otlp_tool_converges(both_paths):
     assert rows[scoped].session_id == SESSION
     assert rows[scoped].duration_ms == 1200
     assert _session_tools(both_paths) == {"bash": 1}
+
+
+# === Claude Code >= 2.1.310: tool events name their request (request_id) ===
+#
+# The orders below are replayed from captured Claude Code 2.1.337 sessions
+# (metadata only). The api_request is logged when its stream ends, so tools
+# usually start, and can finish, before it.
+
+
+def _req_tool(
+    event: str,
+    request_id: str,
+    tool_use_id: str,
+    ts_ms: int,
+    tool_name: str = "Bash",
+    **attrs,
+) -> dict:
+    return _record(
+        event,
+        ts_ms,
+        tool_name=tool_name,
+        tool_use_id=tool_use_id,
+        request_id=request_id,
+        **attrs,
+    )
+
+
+def _req_result(request_id: str, tool_use_id: str, ts_ms: int, **attrs) -> dict:
+    return _req_tool(
+        "tool_result", request_id, tool_use_id, ts_ms, duration_ms=100, **attrs
+    )
+
+
+_REQ_INPUT_TOKENS = itertools.count(1000)
+
+
+def _req_api(request_id: str, ts_ms: int, **attrs) -> dict:
+    # A distinct token count per request keeps same-shape deduplication out of it.
+    attrs.setdefault("input_tokens", next(_REQ_INPUT_TOKENS))
+    return _api_request(
+        ts_ms,
+        prompt_value=attrs.pop("prompt.id", PROMPT),
+        request_id=request_id,
+        **attrs,
+    )
+
+
+def _post(ingest, records: list[dict], batched: bool) -> None:
+    """One batch, or one batch (and consumer pass) per event."""
+    if batched:
+        ingest.post(records)
+    else:
+        for record in records:
+            ingest.post([record])
+
+
+def _warm_session(ingest) -> None:
+    """An earlier request, so the session row exists when the tools land."""
+    ingest.post([_req_api("req_warm", T0_MS - 60_000, input_tokens=700)])
+
+
+def _usage_at(ingest, ts_ms: int) -> str:
+    (usage_id,) = _usage_ids_at(ingest.db_path, ts_ms)
+    return usage_id
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("batched", [True, False])
+def test_request_id_links_sequential_tools_to_their_own_request(ingest, batched, warm):
+    """(a) Each decision arrives before its own api_request, its result after."""
+    if warm:
+        _warm_session(ingest)
+    records = []
+    for index, tool in enumerate(["Read", "Bash", "Read"]):
+        start = T0_MS + index * 10_000
+        request_id = f"req_seq_{index}"
+        records += [
+            _req_tool("tool_decision", request_id, f"toolu_seq_{index}", start, tool),
+            _req_api(request_id, start + 2000),
+            _req_result(request_id, f"toolu_seq_{index}", start + 2100, tool_name=tool),
+        ]
+    records.append(_req_api("req_seq_final", T0_MS + 40_000))
+    _post(ingest, records, batched)
+
+    for index in range(3):
+        row = _tool_row(ingest, f"toolu_seq_{index}")
+        assert row.usage_id == _usage_at(ingest, T0_MS + index * 10_000 + 2000)
+        assert row.duration_ms == 100
+        assert row.session_id == SESSION
+    assert _session_tools(ingest) == {"read": 2, "bash": 1}
+
+
+@pytest.mark.parametrize("batched", [True, False])
+def test_request_id_links_parallel_tools_finished_before_their_request(ingest, batched):
+    """(b) Two of three parallel tools finish before their api_request is logged."""
+    # The previous request of the same prompt: prompt.id + timing would pick it.
+    ingest.post([_req_api("req_prev", T0_MS - 5000)])
+    req = "req_parallel"
+    _post(
+        ingest,
+        [
+            _req_tool("tool_decision", req, "toolu_p1", T0_MS, "Read"),
+            _req_result(req, "toolu_p1", T0_MS + 100, tool_name="Read"),
+            _req_tool("tool_decision", req, "toolu_p2", T0_MS + 200, "Read"),
+            _req_result(req, "toolu_p2", T0_MS + 300, tool_name="Read"),
+            _req_tool("tool_decision", req, "toolu_p3", T0_MS + 400, "Read"),
+            _req_api(req, T0_MS + 4500),
+            _req_result(req, "toolu_p3", T0_MS + 4600, tool_name="Read"),
+        ],
+        batched,
+    )
+
+    usage_id = _usage_at(ingest, T0_MS + 4500)
+    for tool_use_id in ("toolu_p1", "toolu_p2", "toolu_p3"):
+        row = _tool_row(ingest, tool_use_id)
+        assert row.usage_id == usage_id
+        assert row.duration_ms == 100
+    assert _session_tools(ingest) == {"read": 3}
+
+
+def test_request_id_links_agent_result_after_subagent_to_main_request(ingest):
+    """(c) The Agent tool's result follows its sub-agent's requests, same prompt."""
+    sub = {"agent_id": "agent-sub-1"}
+    ingest.post(
+        [
+            _req_tool("tool_decision", "req_main", "toolu_agent", T0_MS + 500, "Agent"),
+            _req_api("req_main", T0_MS + 1000),
+            _req_tool(
+                "tool_decision",
+                "req_sub_1",
+                "toolu_sub_read",
+                T0_MS + 2000,
+                "Read",
+                **sub,
+            ),
+            _req_api("req_sub_1", T0_MS + 3000, **sub),
+            _req_result(
+                "req_sub_1", "toolu_sub_read", T0_MS + 3100, tool_name="Read", **sub
+            ),
+            _req_api("req_sub_final", T0_MS + 5000, **sub),
+            _req_result("req_main", "toolu_agent", T0_MS + 6000, tool_name="Agent"),
+        ]
+    )
+
+    assert _tool_row(ingest, "toolu_agent").usage_id == _usage_at(ingest, T0_MS + 1000)
+    assert _tool_row(ingest, "toolu_sub_read").usage_id == _usage_at(
+        ingest, T0_MS + 3000
+    )
+    assert _session_tools(ingest) == {"agent": 1, "read": 1}
+
+
+def test_request_id_holds_when_prompt_id_changes_mid_request(ingest):
+    """(c2) An async sub-agent's completion starts a new prompt.id mid-request."""
+    old, new = {"prompt.id": "prompt-old"}, {"prompt.id": "prompt-new"}
+    ingest.post(
+        [
+            # Another request of the old prompt ends first: a prompt-keyed guess.
+            _req_api("req_other", T0_MS, **old),
+            _req_tool("tool_decision", "req_h", "toolu_h_bash", T0_MS + 1000, **old),
+            _req_result("req_h", "toolu_h_bash", T0_MS + 1100, **new),
+            _req_tool(
+                "tool_decision", "req_h", "toolu_h_agent", T0_MS + 1200, "Agent", **new
+            ),
+            _req_api("req_h", T0_MS + 2000, **new),
+            _req_result(
+                "req_h", "toolu_h_agent", T0_MS + 9000, tool_name="Agent", **new
+            ),
+        ]
+    )
+
+    usage_id = _usage_at(ingest, T0_MS + 2000)
+    assert _tool_row(ingest, "toolu_h_bash").usage_id == usage_id
+    assert _tool_row(ingest, "toolu_h_agent").usage_id == usage_id
+    assert _session_tools(ingest) == {"bash": 1, "agent": 1}
+
+
+def test_request_id_without_api_request_leaves_the_tool_recorded_unlinked(ingest):
+    """An aborted or refused request never logs an api_request: the tool stays."""
+    ingest.post(
+        [
+            _req_tool("tool_decision", "req_aborted", "toolu_aborted", T0_MS),
+            _req_result("req_aborted", "toolu_aborted", T0_MS + 100),
+        ]
+    )
+    # The retry is a new request; it must not claim the aborted one's tool.
+    ingest.post([_req_api("req_retry", T0_MS + 5000)])
+
+    row = _tool_row(ingest, "toolu_aborted")
+    assert row is not None
+    assert row.usage_id is None
+    assert row.session_id == SESSION
+    assert row.duration_ms == 100
+    assert _session_tools(ingest) == {"bash": 1}
+
+
+def test_request_id_redelivery_is_idempotent(ingest):
+    """The same tool and api_request delivered twice: one usage, one linked tool."""
+    from src.database import get_engine
+
+    batch = [
+        _req_tool("tool_decision", "req_dup", "toolu_dup", T0_MS),
+        _req_result("req_dup", "toolu_dup", T0_MS + 100),
+        _req_api("req_dup", T0_MS + 2000),
+    ]
+    ingest.post(batch)
+    ingest.post(batch)
+    ingest.post([batch[2]])
+    ingest.post([batch[1]])
+
+    _assert_linked_and_counted(ingest, "toolu_dup")
+    with get_engine(ingest.db_path).connect() as conn:
+        assert (
+            conn.execute(
+                text("SELECT count(*) FROM usage WHERE ts = :ts"),
+                {"ts": (T0_MS + 2000) * 1000},
+            ).scalar_one()
+            == 1
+        )
+        assert conn.execute(text("SELECT count(*) FROM tool_calls")).scalar_one() == 1
+
+
+def test_request_id_is_scoped_per_user(ingest):
+    """Two users with the same raw request and tool ids never touch each other."""
+    from src.auth.tokens import mint_token
+
+    other_session = "ses-161-other"
+    token, other = mint_token(
+        "tool-link-161-other@example.com", kind="ingest", db_path=ingest.db_path
+    )
+    other_client = TestClient(ingest.module.app, headers={"x-tokenage-token": token})
+
+    def post_other(records):
+        response = other_client.post(
+            "/v1/logs", json=_otlp_body(records, session_id=other_session)
+        )
+        assert response.status_code == 200, response.text
+        drain()
+
+    other_ses = {"session.id": other_session}
+    ingest.post([_req_tool("tool_decision", "req_same", "toolu_same", T0_MS)])
+    post_other(
+        [_req_tool("tool_decision", "req_same", "toolu_same", T0_MS, **other_ses)]
+    )
+    # Only the first user's request arrives: the other user's tool stays unlinked.
+    ingest.post([_req_api("req_same", T0_MS + 2000)])
+    other_row_id = f"{other.id}:toolu_same"
+    rows = _tool_rows(ingest.db_path)
+    assert rows[f"{ingest.user_id}:toolu_same"].usage_id == _usage_at(
+        ingest, T0_MS + 2000
+    )
+    assert rows[other_row_id].usage_id is None
+
+    post_other([_req_api("req_same", T0_MS + 3000, input_tokens=1, **other_ses)])
+    rows = _tool_rows(ingest.db_path)
+    assert rows[other_row_id].usage_id == _usage_at(ingest, T0_MS + 3000)
+    assert rows[other_row_id].user_id == other.id
+    assert rows[f"{ingest.user_id}:toolu_same"].usage_id == _usage_at(
+        ingest, T0_MS + 2000
+    )
+
+
+def test_tool_events_without_request_id_keep_the_prompt_path(ingest):
+    """Older clients: request_id only on the api_request, tools linked by prompt."""
+    ingest.post(
+        [
+            _record("tool_decision", T0_MS, tool_name="Bash", tool_use_id="toolu_old"),
+            _req_api("req_old_client", T0_MS + 900),
+            _record(
+                "tool_result",
+                T0_MS + 1200,
+                tool_name="Bash",
+                tool_use_id="toolu_old",
+                duration_ms=1200,
+            ),
+        ]
+    )
+
+    _assert_linked_and_counted(ingest, "toolu_old")
+    assert _tool_row(ingest, "toolu_old").usage_id == _usage_at(ingest, T0_MS + 900)
+
+
+@pytest.mark.parametrize("batched", [True, False])
+def test_request_id_counts_first_request_tools_of_a_new_session(ingest, batched):
+    """Tools written before the session's first api_request are counted once.
+
+    The live shape: parallel Reads and two sub-agent launches, all decided while
+    the session's first request still streams, so no session row exists yet.
+    """
+    req = "req_first"
+    decided = [
+        ("toolu_r1", "Read"),
+        ("toolu_r2", "Read"),
+        ("toolu_r3", "Read"),
+        ("toolu_a1", "Agent"),
+        ("toolu_a2", "Agent"),
+    ]
+    records = [
+        _req_tool("tool_decision", req, tid, T0_MS + i * 10, name)
+        for i, (tid, name) in enumerate(decided)
+    ]
+    records.append(_req_result(req, "toolu_r1", T0_MS + 500, tool_name="Read"))
+    records.append(_req_api(req, T0_MS + 2000))
+    records += [
+        _req_result(req, tid, T0_MS + 3000, tool_name=name) for tid, name in decided[1:]
+    ]
+    _post(ingest, records, batched)
+    # A redelivery and the next request must not count any of them again.
+    ingest.post(records)
+    ingest.post([_req_api("req_next", T0_MS + 9000)])
+
+    usage_id = _usage_at(ingest, T0_MS + 2000)
+    for tid, _ in decided:
+        assert _tool_row(ingest, tid).usage_id == usage_id
+    assert _session_tools(ingest) == {"read": 3, "agent": 2}
+
+
+def test_request_id_result_before_decision_links_and_keeps_the_result(ingest):
+    """The result can be processed before its decision: one row, dated from it."""
+    from src.database import get_engine
+
+    ingest.post(
+        [
+            _req_result("req_rbd", "toolu_rbd", T0_MS + 500),
+            _req_tool("tool_decision", "req_rbd", "toolu_rbd", T0_MS),
+            _req_api("req_rbd", T0_MS + 2000),
+        ]
+    )
+
+    _assert_linked_and_counted(ingest, "toolu_rbd")
+    assert _tool_row(ingest, "toolu_rbd").duration_ms == 100
+    with get_engine(ingest.db_path).connect() as conn:
+        ts = conn.execute(
+            text("SELECT ts FROM tool_calls WHERE tool_use_id = :id"),
+            {"id": f"{ingest.user_id}:toolu_rbd"},
+        ).scalar_one()
+    assert ts == T0_MS + 400  # the result's time minus the tool's duration
+
+
+@pytest.mark.parametrize("proxy_first", [True, False])
+def test_request_id_converges_with_the_proxy_report(both_paths, proxy_first):
+    """The proxy reports the same request: one usage row, one linked tool row."""
+    decision = _req_tool("tool_decision", "req_px", "toolu_1", T0_MS)
+    api = _req_api("req_px", T0_MS, input_tokens=800, cache_read_tokens=400)
+    if proxy_first:
+        both_paths.proxy(cached_tokens=400)
+        both_paths.otlp([decision])
+    else:
+        both_paths.otlp([decision])
+        both_paths.proxy(cached_tokens=400)
+    both_paths.otlp([api])
+    both_paths.otlp([_req_result("req_px", "toolu_1", T0_MS + 1200)])
+
+    (usage_id,) = _usage_ids_at(both_paths.db_path, T0_MS)
+    scoped = f"{both_paths.user_id}:toolu_1"
+    rows = _tool_rows(both_paths.db_path)
+    assert list(rows) == [scoped]
+    assert rows[scoped].usage_id == usage_id
+    assert rows[scoped].session_id == SESSION
+    assert rows[scoped].duration_ms == 100
+    assert _session_tools(both_paths) == {"bash": 1}
+
+
+def test_request_id_caps_the_tools_remembered_per_request(ingest, monkeypatch):
+    """Past the cap, or with an over-long id, a tool is recorded but left unlinked."""
+    monkeypatch.setattr(ingest.module, "CLAUDE_MAX_REQUEST_TOOLS", 2)
+    long_id = "toolu_" + "x" * 300
+    ingest.post(
+        [
+            _req_tool("tool_decision", "req_cap", "toolu_c1", T0_MS),
+            _req_tool("tool_decision", "req_cap", long_id, T0_MS + 10),
+            _req_tool("tool_decision", "req_cap", "toolu_c2", T0_MS + 20),
+            _req_tool("tool_decision", "req_cap", "toolu_c3", T0_MS + 30),
+            _req_api("req_cap", T0_MS + 2000),
+        ]
+    )
+
+    usage_id = _usage_at(ingest, T0_MS + 2000)
+    assert _tool_row(ingest, "toolu_c1").usage_id == usage_id
+    assert _tool_row(ingest, "toolu_c2").usage_id == usage_id
+    assert _tool_row(ingest, "toolu_c3").usage_id is None
+    assert _tool_row(ingest, long_id).usage_id is None
+    assert _session_tools(ingest) == {"bash": 4}

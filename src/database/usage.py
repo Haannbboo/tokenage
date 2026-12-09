@@ -336,16 +336,21 @@ def upsert_tool_calls(
             where=ToolCall.user_id == excluded.user_id,
         )
     )
-    # The Core statement bypasses the ORM: a ToolCall already loaded in this
-    # session would keep a stale NULL usage_id and could write it back over the
-    # value just set, so drop those objects from the identity map.
-    mapper = sa_inspect(ToolCall)
     for tool_call in tool_calls:
-        cached = session.identity_map.get(
-            mapper.identity_key_from_primary_key((tool_call["tool_use_id"],))
-        )
-        if cached is not None:
-            session.expire(cached)
+        expire_cached_tool_call(session, tool_call["tool_use_id"])
+
+
+def expire_cached_tool_call(session: Session, tool_use_id: str) -> None:
+    """Drop a loaded copy of a tool call that a Core statement just changed.
+
+    The statement bypasses the ORM, so a ToolCall already loaded in this session
+    would keep a stale NULL and could write it back over the value just set.
+    """
+    cached = session.identity_map.get(
+        sa_inspect(ToolCall).identity_key_from_primary_key((tool_use_id,))
+    )
+    if cached is not None:
+        session.expire(cached)
 
 
 def _require_device_id(usage: Usage) -> None:

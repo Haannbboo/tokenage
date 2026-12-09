@@ -255,6 +255,19 @@ def _upsert_session_from_usage(session: Session, usage: Usage) -> None:
             else sqlite_insert
         )
         pending_project = _project_buffer().get(f"{usage.user_id}:{usage.session_id}")
+        # Tool calls recorded before the session row existed were never counted
+        # (upsert_session_from_tool_call needs the row), so the new row starts
+        # from them. Later ones are counted as they are recorded or linked.
+        recorded_tools = dict(
+            session.execute(
+                select(ToolCall.tool_name, func.count())
+                .where(
+                    ToolCall.user_id == usage.user_id,
+                    ToolCall.session_id == usage.session_id,
+                )
+                .group_by(ToolCall.tool_name)
+            ).all()
+        )
         created = session.execute(
             insert_fn(SessionRecord)
             .values(
@@ -262,6 +275,7 @@ def _upsert_session_from_usage(session: Session, usage: Usage) -> None:
                     usage.session_id, [usage], now=now, missing_ttft_as_zero=True
                 ),
                 project_name=pending_project,
+                tool_calls_json=json.dumps(recorded_tools),
             )
             .on_conflict_do_nothing(index_elements=["session_id"])
             # rowcount is -1 for this statement on psycopg; RETURNING is exact.

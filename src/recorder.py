@@ -21,7 +21,12 @@ from .database.base_url import resolve_base_url_id
 from .database.errors import TRANSIENT_DB_ERRORS
 from .database.model_prices import load_model_price_overrides
 from .database.models import ToolCall, Usage
-from .database.usage import log_usage, merge_duplicate_usage, upsert_tool_calls
+from .database.usage import (
+    expire_cached_tool_call,
+    log_usage,
+    merge_duplicate_usage,
+    upsert_tool_calls,
+)
 from .pricing.costs import ResolvedPricing, calculate_costs, resolve_pricing
 from .pricing.snapshots import ensure_price_snapshot
 from .utils import (
@@ -315,16 +320,19 @@ def record_tool_call(
     duration_ms: int | None = None,
     ts: int,
     session: Session,
-) -> None:
+) -> bool:
     """Record a tool call and update session tool_calls_json.
+
+    Returns whether a new row was written (False: an existing row was enriched).
 
     A call that is already recorded is enriched, never duplicated: the proxy and
     the OTLP collector report the same call with different amounts of data, so a
     NULL session_id or duration_ms is filled from what the other path knew. A
     row owned by another user is left alone, and a value is never replaced by
     NULL. ``usage_id`` is never filled here: an existing row without one was left
-    unlinked on purpose, and only the proxy's upsert (``upsert_tool_calls``),
-    which reads tool ids from the response itself, may link it.
+    unlinked on purpose. Only an exact source may link it: the proxy's upsert
+    (``upsert_tool_calls``), which reads tool ids from the response itself, and
+    ``link_tool_call``, keyed by the request_id Claude Code puts on tool events.
     """
     normalized_tool_name = normalize_tool_name(tool_name)
     if _enrich_tool_call(
@@ -334,7 +342,7 @@ def record_tool_call(
         session_id=session_id,
         duration_ms=duration_ms,
     ):
-        return
+        return False
     tc = ToolCall(
         tool_use_id=tool_use_id,
         user_id=user_id,
@@ -359,10 +367,58 @@ def record_tool_call(
             session_id=session_id,
             duration_ms=duration_ms,
         )
-        return
+        return False
     from .database.sessions import upsert_session_from_tool_call
 
     upsert_session_from_tool_call(tc, session=session)
+    return True
+
+
+def link_tool_call(
+    *,
+    tool_use_id: str,
+    usage_id: str,
+    session_id: str | None,
+    user_id: str,
+    session: Session,
+) -> None:
+    """Link this user's recorded, unlinked tool call to the request that produced it.
+
+    Only for an exact link (the event named its request). A missing row, another
+    user's row, or a row already linked is left alone: a usage_id is never replaced.
+    Each fill is one conditional UPDATE, so a value another writer committed in
+    the meantime is never overwritten. A NULL session_id is filled too, and the
+    session counted on that NULL -> value change, as ``_enrich_tool_call`` does.
+    """
+    mine = (ToolCall.tool_use_id == tool_use_id, ToolCall.user_id == user_id)
+    linked = session.execute(
+        update(ToolCall)
+        .where(*mine, ToolCall.usage_id.is_(None))
+        .values(usage_id=usage_id)
+        .returning(ToolCall.session_id)
+        .execution_options(synchronize_session=False)
+    ).first()
+    if linked is not None and linked.session_id is None and session_id is not None:
+        filled = session.execute(
+            update(ToolCall)
+            .where(*mine, ToolCall.session_id.is_(None))
+            .values(session_id=session_id)
+            .returning(ToolCall.tool_name)
+            .execution_options(synchronize_session=False)
+        ).first()
+        if filled is not None:
+            from .database.sessions import upsert_session_from_tool_call
+
+            upsert_session_from_tool_call(
+                ToolCall(
+                    tool_use_id=tool_use_id,
+                    user_id=user_id,
+                    session_id=session_id,
+                    tool_name=filled.tool_name,
+                ),
+                session=session,
+            )
+    expire_cached_tool_call(session, tool_use_id)
 
 
 def _enrich_tool_call(

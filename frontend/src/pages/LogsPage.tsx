@@ -24,6 +24,10 @@ type LogRowProps = {
   index: number
   columns: { id: RequestLogColumnId }[]
   tz: string
+  // Not read by the row: the cells translate and pick their theme-dependent
+  // icons at render time, so memo has to see both change to render them again.
+  lang: 'en' | 'zh'
+  theme: 'light' | 'dark'
   colWidths: Record<RequestLogColumnId, number>
   sessionHovered: boolean
   recalculating: boolean
@@ -68,7 +72,7 @@ const LogRow = memo(function LogRow({ row, index, columns, tz, colWidths, sessio
 export function LogsPage() {
   // ?session=<id> deep-links the session filter; it stays in the URL so reload and Back keep it.
   const [searchParams, setSearchParams] = useSearchParams()
-  const { showToast, requestUsageRefresh, activeFilter, setActiveFilter, activeSource, setActiveSource, activeDevice, setActiveDevice, timezone, refreshTrigger } = useApp()
+  const { showToast, requestUsageRefresh, activeFilter, setActiveFilter, activeSource, setActiveSource, activeDevice, setActiveDevice, timezone, refreshTrigger, lang, theme } = useApp()
   const tz = resolveTimezone(timezone)
   const {
     columns,
@@ -462,6 +466,8 @@ export function LogsPage() {
                     index={virtualRow.index}
                     columns={visibleColumns}
                     tz={tz}
+                    lang={lang}
+                    theme={theme}
                     colWidths={colWidths}
                     sessionHovered={hoveredSession !== null && hoveredSession === row.session_id}
                     recalculating={recalculatingId === row.id}

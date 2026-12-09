@@ -31,8 +31,10 @@ export function getLocalTimezone(): string {
 }
 
 // Components resolve the zone on every render, and each lookup builds an
-// Intl.DateTimeFormat. 'auto' is read once per page load, so an OS zone
-// change shows after a reload.
+// Intl.DateTimeFormat. Resolutions stay cached for the page's lifetime —
+// including 'auto' and the fallback for a zone this browser rejects, both of
+// which follow the OS zone. AppContext clears the caches when it notices the
+// local zone changed, so the next read follows the new one.
 const resolvedTimezones = new Map<string, string>()
 
 export function resolveTimezone(tz: string): string {
@@ -51,6 +53,16 @@ function validateTimezone(tz: string): string {
   } catch {
     return getLocalTimezone()
   }
+}
+
+/**
+ * Drop every cached zone and the formatter for an unset zone, so the next read
+ * follows the current local zone. An OS or browser zone change is rare enough
+ * that rebuilding the formatters it invalidates costs nothing.
+ */
+export function forgetLocalTimezone(): void {
+  resolvedTimezones.clear()
+  timeFormatters.delete('')
 }
 
 export function getSavedTimezone(): string {

@@ -18,9 +18,18 @@ const app = vi.hoisted(() => ({
   activeFilter: null as { models?: string[]; provider?: string } | null, activeSource: null as string | null, activeDevice: null as string | null,
   dateRange: 'all', timezone: 'UTC', setActiveFilter: vi.fn(), setActiveSource: vi.fn(),
   setActiveDevice: vi.fn(), setDateRange: vi.fn(),
+  lang: 'en' as 'en' | 'zh', theme: 'light' as 'light' | 'dark',
 }))
 vi.mock('../src/contexts/AppContext', () => ({ useApp: () => app }))
 vi.mock('../src/components/DeviceSelect', () => ({ DeviceSelect: () => null }))
+// t() reads a module-level language that only LangProvider writes; the stand-in
+// is what setLang() publishes, so the cells can translate on a language switch.
+const i18n = vi.hoisted(() => ({ lang: 'en' as 'en' | 'zh' }))
+vi.mock('../src/i18n/index.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/i18n/index.ts')>()
+  const { zh } = await import('../src/i18n/zh.ts')
+  return { ...actual, t: (english: string) => (i18n.lang === 'en' ? english : zh[english] ?? english) }
+})
 
 const opts = {
   activeFilter: null, activeSource: null as string | null, sessionFilter: null,
@@ -74,6 +83,10 @@ beforeEach(() => {
   app.refreshTrigger = 0
   app.activeSource = null
   app.dateRange = 'all'
+  app.lang = 'en'
+  i18n.lang = 'en'
+  app.theme = 'light'
+  document.documentElement.dataset.theme = 'light'
   app.setError.mockClear()
   app.setDateRange.mockClear()
   tableHeaderHeight = 40
@@ -526,6 +539,34 @@ describe('Request Logs table', () => {
     app.refreshTrigger++
     view.rerender(logsPage())
     await waitFor(() => expect(window.scrollY).toBe(124))
+  })
+
+  it('re-renders a visible row when the theme changes', async () => {
+    mockHistory(rows(1000, 300).map(r => ({ ...r, model: 'gpt-4o' })))
+    const view = render(logsPage())
+    await waitFor(() => expect(document.querySelector('tbody[data-index]')).toBeTruthy())
+    const icon = () => document.querySelector<HTMLImageElement>('tbody[data-index] img')!
+    expect(icon().getAttribute('src')).toBe('/models/openai.svg')
+
+    // What toggleTheme() does: write the document, then publish the new theme.
+    app.theme = 'dark'
+    document.documentElement.dataset.theme = 'dark'
+    view.rerender(logsPage())
+    expect(icon().getAttribute('src')).toBe('/models/openai-light.svg')
+  })
+
+  it('re-renders a visible row when the language changes', async () => {
+    mockHistory(rows(1000, 300).map(r => ({ ...r, cached_tokens: 1 })))
+    const view = render(logsPage())
+    await waitFor(() => expect(document.querySelector('tbody[data-index]')).toBeTruthy())
+    const cached = () => document.querySelector<HTMLElement>('tbody[data-index] .tok-cached')!
+    expect(cached().textContent).toContain('Cache read')
+
+    // What setLang() does: publish the new language to the cells and the rows.
+    i18n.lang = 'zh'
+    app.lang = 'zh'
+    view.rerender(logsPage())
+    expect(cached().textContent).toContain('缓存读取')
   })
 
 })

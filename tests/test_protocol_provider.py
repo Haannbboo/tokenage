@@ -1,6 +1,12 @@
 import pytest
 
-from protocol.provider import base_url_host, is_private_host, resolve, valid_host
+from protocol.provider import (
+    base_url_host,
+    is_private_host,
+    reported_private_host,
+    resolve,
+    valid_host,
+)
 
 
 @pytest.mark.parametrize(
@@ -64,6 +70,22 @@ def test_base_url_host_keeps_only_the_host(url, host):
         # A name that embeds an IPv4 address (wildcard DNS).
         "10.0.0.5.nip.io",
         "app.192.168.1.10.sslip.io",
+        "192-168-1-10.sslip.io",
+        "10-0-0-5.nip.io",
+        "1-2-3-4.sslip.io",
+        # Dashed anywhere in a label, between dashes or label edges.
+        "app-192-168-1-10.sslip.io",
+        "magic-10-0-0-5.nip.io",
+        "app-10-0-0-5-x.example.com",
+        # Wildcard-IP and loopback DNS services, any encoding.
+        "--1.sslip.io",
+        "fe80--1.sslip.io",
+        "c0a80001.nip.io",
+        "a.xip.io",
+        "app.traefik.me",
+        "app.localtest.me",
+        "localtest.me",
+        "lvh.me",
     ],
 )
 def test_private_hosts(host):
@@ -82,11 +104,44 @@ def test_private_hosts(host):
         "1.2.3.example.com",
         "1.2.3.256.example.com",
         "1.2.3.4a.example.com",
-        "1-2-3-4.sslip.io",
+        # Ordinary dashed names are not embedded addresses.
+        "api-2.example.com",
+        "gw-1.example.com",
+        "a1-2-3-4.example.com",
+        "1234-5-6-7.example.com",
+        "nip.io.example.com",
     ],
 )
 def test_public_hosts(host):
     assert not is_private_host(host)
+
+
+@pytest.mark.parametrize("host", ["", ".", "  ", " . "])
+def test_empty_host_is_not_private(host):
+    assert not is_private_host(host)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("10.0.0.5", True),
+        ("::1", True),
+        ("fe80::1%eth0", True),
+        ("llm-gateway", True),
+        ("gw.corp.internal", True),
+        ("openrouter.ai", False),
+        # Not a valid host or IP literal: not classified.
+        ("", False),
+        ("{env:VAR}", False),
+        ("-bad", False),
+        ("my_gw", False),
+        ("a b", False),
+        (None, False),
+        (5, False),
+    ],
+)
+def test_reported_private_host(value, expected):
+    assert reported_private_host(value) is expected
 
 
 def test_resolve_rules():
@@ -107,6 +162,10 @@ def test_resolve_rules():
     assert resolve("openai", "https://8.8.8.8/v1", True) == ("local", None)
     assert resolve("openai", "http://0x7f.0.0.0x1:11434/v1", True) == ("local", None)
     assert resolve("openai", "https://10.0.0.5.nip.io/v1", True) == ("local", None)
+    assert resolve("openai", "https://192-168-1-10.sslip.io/v1", True) == (
+        "local",
+        None,
+    )
     # An unexpanded template (OpenCode's "{env:VAR}") names no host.
     assert resolve("openai", "{env:OPENROUTER_URL}", True) == ("custom", None)
 

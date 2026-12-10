@@ -254,7 +254,7 @@ def test_disabled_provider_not_forwarded(cfg):
 # ------------------------------------------------------------------ reports
 
 
-def test_non_streaming_report_fields(cfg):
+def test_non_streaming_report_fields(cfg, home):
     reports = []
     client = make_client(cfg, Upstream(ok_json), reports)
     client.post(

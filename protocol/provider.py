@@ -36,14 +36,26 @@ _PRIVATE_SUFFIXES = (
     ".corp",
     ".intranet",
     ".private",
+    # Wildcard-DNS services that resolve a name to the IP it embeds, in any
+    # form (dashed, hex, IPv6), or to loopback.
+    ".nip.io",
+    ".sslip.io",
+    ".xip.io",
+    ".traefik.me",
+    ".localtest.me",
+    ".lvh.me",
 )
 # A last label a resolver reads as a number (WHATWG "ends in a number"):
 # 127.1, 0177.0.0.1, 0x7f.0.0.0x1. ASCII only, as in TypeScript.
 _NUMERIC_LABEL = re.compile(r"0x[0-9a-f]*|[0-9]+")
-# Four dot-separated decimal octets anywhere in the name: an IP literal, or a
-# wildcard-DNS name that embeds one (10.0.0.5.nip.io).
+# Four decimal octets embedded in a name: dotted as whole labels
+# (10.0.0.5.example), or dashed anywhere in a label between dashes or label
+# edges (app-192-168-1-10.example). The flanks keep api-2.example.com public.
 _OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
-_EMBEDDED_IPV4 = re.compile(rf"(?<![^.]){_OCTET}(?:\.{_OCTET}){{3}}(?![^.])")
+_EMBEDDED_IPV4 = re.compile(
+    rf"(?<![^.]){_OCTET}(?:\.{_OCTET}){{3}}(?![^.])"
+    rf"|(?<![^.-]){_OCTET}(?:-{_OCTET}){{3}}(?![^.-])"
+)
 
 
 def valid_provider(value: object) -> TypeGuard[str]:
@@ -52,6 +64,17 @@ def valid_provider(value: object) -> TypeGuard[str]:
 
 def valid_host(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and _HOST.fullmatch(value) is not None
+
+
+def ip_literal(value: object) -> TypeGuard[str]:
+    """An IP address; IPv6 bare (``::1``, ``fe80::1%eth0``)."""
+    if not isinstance(value, str):
+        return False
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 
 def base_url_host(url: object) -> str | None:
@@ -75,21 +98,28 @@ def base_url_host(url: object) -> str | None:
 def is_private_host(host: str) -> bool:
     """Any IP literal (a raw address is no provider name and can identify the
     user's own machine or network), a name that embeds an IPv4 address
-    (``10.0.0.5.nip.io``), localhost, a single-label name, a numeric last
-    label (``127.1``, ``0x7f.0.0.0x1``: resolvers read them as addresses), or
-    a local-only DNS suffix."""
-    host = host.rstrip(".").lower()
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        return (
-            host == "localhost"
-            or "." not in host
-            or _NUMERIC_LABEL.fullmatch(host.rpartition(".")[2]) is not None
-            or _EMBEDDED_IPV4.search(host) is not None
-            or host.endswith(_PRIVATE_SUFFIXES)
-        )
+    (``10.0.0.5.nip.io``, ``192-168-1-10.sslip.io``), localhost, a
+    single-label name, a numeric last label (``127.1``, ``0x7f.0.0.0x1``:
+    resolvers read them as addresses), or a local-only or wildcard-IP DNS
+    suffix. An empty host is not private: it names nothing."""
+    host = host.strip().strip(".").lower()
+    if not host:
+        return False
+    return (
+        ip_literal(host)
+        or host == "localhost"
+        or "." not in host
+        or _NUMERIC_LABEL.fullmatch(host.rpartition(".")[2]) is not None
+        or _EMBEDDED_IPV4.search(host) is not None
+        or f".{host}".endswith(_PRIVATE_SUFFIXES)
+    )
+
+
+def reported_private_host(value: object) -> bool:
+    """A host from an untrusted report that is a valid name or an IP literal
+    and private. The server classifies nothing else: an empty or malformed
+    value is dropped and leaves the provider as reported."""
+    return (valid_host(value) or ip_literal(value)) and is_private_host(value)
 
 
 def resolve(

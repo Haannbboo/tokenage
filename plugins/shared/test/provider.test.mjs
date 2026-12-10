@@ -43,14 +43,23 @@ test("private and public hosts", () => {
     // A hex or mixed last label is a number to resolvers.
     "0x7f.0.0.0x1", "10.0.0.0x5", "0x08.0x08.0x08.0x08", "0X7F.0.0.0X1",
     // A name that embeds an IPv4 address (wildcard DNS).
-    "10.0.0.5.nip.io", "app.192.168.1.10.sslip.io",
+    "10.0.0.5.nip.io", "app.192.168.1.10.sslip.io", "192-168-1-10.sslip.io", "10-0-0-5.nip.io", "1-2-3-4.sslip.io",
+    // Dashed anywhere in a label, between dashes or label edges.
+    "app-192-168-1-10.sslip.io", "magic-10-0-0-5.nip.io", "app-10-0-0-5-x.example.com",
+    // Wildcard-IP and loopback DNS services, any encoding.
+    "--1.sslip.io", "fe80--1.sslip.io", "c0a80001.nip.io", "a.xip.io", "app.traefik.me", "app.localtest.me",
+    "localtest.me", "lvh.me",
   ]) assert.equal(isPrivateHost(host), true, host)
   for (const host of [
     "openrouter.ai", "api.anthropic.com", "gw.example.com",
     // ASCII digits only, as in Python.
     "foo.\u0661",
     // Not four decimal octets in a row.
-    "1.2.3.example.com", "1.2.3.256.example.com", "1.2.3.4a.example.com", "1-2-3-4.sslip.io",
+    "1.2.3.example.com", "1.2.3.256.example.com", "1.2.3.4a.example.com",
+    // Ordinary dashed names are not embedded addresses.
+    "api-2.example.com", "gw-1.example.com", "a1-2-3-4.example.com", "1234-5-6-7.example.com", "nip.io.example.com",
+    // An empty host names nothing.
+    "", ".", "  ", " . ",
   ]) {
     assert.equal(isPrivateHost(host), false, host)
   }

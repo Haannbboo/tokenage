@@ -1,25 +1,40 @@
 """The ``report_base_url`` switch in ``client.yaml``.
 
-Standard library only: the agy and mcode hooks read it on every cold start.
+The agy and mcode hooks read it on every cold start, so PyYAML is imported only
+when the file mentions the switch.
 """
 
 from __future__ import annotations
 
-import re
-
 from client.paths import client_config_path
 
-# ponytail: a top-level line match, not a YAML parser; the key is a plain bool.
-_SWITCH = re.compile(r"""(?m)^(["']?)report_base_url\1[ \t]*:[ \t]*([^\s#]*)""")
 _FALSE = frozenset({"false", "no", "off", "0"})  # YAML 1.1 false, any case
 
 
 def report_base_url() -> bool:
-    """Whether a public base-URL host may be sent. True when the file or the key
-    is absent or unreadable; only a YAML false turns it off."""
+    """Whether a public base-URL host may be sent.
+
+    True when the file is absent or never names the switch; only a top-level
+    false turns it off (also quoted ``"false"`` and ``0``). A file that exists
+    but cannot be read or parsed fails closed: the host is not sent.
+    """
     try:
-        text = client_config_path().read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        text = client_config_path().read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
         return True
-    match = _SWITCH.search(text)
-    return not (match and match.group(2).strip("\"'").lower() in _FALSE)
+    except (OSError, UnicodeError):
+        return False
+    if "report_base_url" not in text:
+        return True
+    try:
+        import yaml
+
+        data = yaml.safe_load(text)
+    except Exception:  # No PyYAML, invalid YAML, deep nesting: fail closed.
+        return False
+    if not isinstance(data, dict):
+        return False
+    value = data.get("report_base_url")
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE
+    return not (isinstance(value, int | float) and value == 0)  # False is 0 too.

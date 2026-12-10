@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -22,7 +24,11 @@ ENDPOINT = "http://localhost:4001/otlp/v1/logs"
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path / ".tokenage"))
-    for key in ("GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL"):
+    for key in (
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_VERTEX_BASE_URL",
+        "OTEL_RESOURCE_ATTRIBUTES",
+    ):
         monkeypatch.delenv(key, raising=False)
     return tmp_path
 
@@ -56,12 +62,40 @@ def quiet(call, *args):
         ("report_base_url: 0\n", False),
         ('"report_base_url": false\n', False),  # A quoted key.
         ("proxy:\n  report_base_url: false\n", True),  # Not top-level.
+        ("{report_base_url: false}\n", False),  # A flow mapping.
+        ("{proxy: {report_base_url: false}}\n", True),  # Nested flow: not top-level.
+        ("x: {report_base_url: false}\n", True),  # Flow value: not top-level.
+        ("  report_base_url: false\n", False),  # Uniformly indented root.
+        ("  agents: [claude]\n  report_base_url: false\n", False),
+        ("{\n  # don't report\n  report_base_url: false\n}\n", False),  # Comment.
+        ('{"note": "a\\"b", "report_base_url": false}\n', False),  # Escaped quote.
+        ("report_base_url:\n  false\n", False),  # Value on the next line.
+        ("report_base_url: false\nproxy: {\n  report_base_url: true\n}\n", False),
+        ("--- # client config\n{report_base_url: false}\n", False),
+        ("\ufeffreport_base_url: false\n", False),  # BOM.
+        ("# report_base_url: false\nagents: [claude]\n", True),  # Only a comment.
+        ("report_base_url: [\n", False),  # Unparsable: fail closed.
+        ("- report_base_url\n", False),  # Not a mapping: fail closed.
     ],
 )
 def test_switch_defaults_on_and_only_a_yaml_false_turns_it_off(home, text, expected):
     if text is not None:
         switch(home, text)
     assert report_base_url() is expected
+
+
+def test_switch_fails_closed_without_pyyaml(home, monkeypatch):
+    switch(home, "report_base_url: true\n")
+    monkeypatch.setitem(sys.modules, "yaml", None)  # import yaml raises.
+    assert report_base_url() is False
+    switch(home, "agents: [claude]\n")
+    assert report_base_url() is True  # Never named: no import needed.
+
+
+def test_switch_fails_closed_on_an_unreadable_file(home):
+    switch(home, "agents: [claude]\n")
+    (home / ".tokenage" / "client.yaml").write_bytes(b"\xff\x00bad")  # Not UTF-8.
+    assert report_base_url() is False
 
 
 # ------------------------------------------------------------------ claude
@@ -372,12 +406,11 @@ def test_refresh_never_raises(home, wired, monkeypatch):
 
 
 def test_refresh_never_builds_a_plugin(home, wired, monkeypatch):
-    def no_npm(*args, **kwargs):
-        raise AssertionError("npm must not run from the service")
-
+    no_npm = Mock()
     monkeypatch.setattr("client.agents.plugin.run_npm", no_npm)
     switch(home, "report_base_url: false\n")
     check()
+    no_npm.assert_not_called()
 
 
 # --------------------------------------------------------------------- agy
@@ -508,6 +541,16 @@ def endpoints(data_dir: Path, config: str | None, region: str | None = None):
 def test_mcode_rows_take_their_providers_host(tmp_path, prefix, provider, expected):
     found = endpoints(tmp_path / "profile", CONFIG)
     assert mcode_hooks._row_endpoint(prefix, provider, found) == expected
+
+
+def test_mcode_private_minimax_suffix_is_local(tmp_path):
+    # A private name under a MiniMax suffix is local, never the managed host.
+    config = (
+        "provider:\n  minimax:\n    options:\n"
+        "      baseURL: https://10.0.0.7.minimax.io/v1\n"
+    )
+    found = endpoints(tmp_path / "profile", config)
+    assert mcode_hooks._row_endpoint("minimax", "minimax", found) == ("local", None)
 
 
 def test_mcode_overridden_managed_provider_is_custom(tmp_path):

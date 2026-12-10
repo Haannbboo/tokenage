@@ -185,6 +185,10 @@ def test_provider_per_agent(otlp_module, fresh_db, service, record, default):
             {"provider": "custom", "tokenage.base_url_host": "10.0.0.5.nip.io"},
             ("local", None, None, None),
         ),
+        (
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "::1"},
+            ("local", None, None, None),
+        ),
         # A named provider keeps its name.
         (
             {"tokenage.provider": "openai", "tokenage.base_url_host": "10.0.0.5"},
@@ -194,6 +198,15 @@ def test_provider_per_agent(otlp_module, fresh_db, service, record, default):
         (
             {"tokenage.provider": "Bad Name", "tokenage.base_url_host": "a b"},
             (default, None, None, None),
+        ),
+        # An empty or malformed host is dropped; `custom` stays `custom`.
+        (
+            {"tokenage.provider": "custom", "tokenage.base_url_host": ""},
+            ("custom", None, None, None),
+        ),
+        (
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "{env:VAR}"},
+            ("custom", None, None, None),
         ),
     ]
     for index, (attributes, expected) in enumerate(cases):
@@ -227,6 +240,49 @@ def test_claude_resource_attributes_fill_the_record(otlp_module, fresh_db):
     client = _authed_client(otlp_module, fresh_db)
     post(client, "claude-code", claude_record(), resource=_attrs(CLIENT_HOST))
     assert stored(fresh_db) == [GATEWAY]
+
+
+def test_many_duplicate_resource_attributes_do_not_multiply(otlp_module):
+    # Duplicated resource keys collapse to the first value before records are
+    # expanded, so they cannot multiply per record; record values still win.
+    dupes = (
+        [{"key": "tokenage.provider", "value": {"stringValue": "custom"}}] * 2_000
+        + [{"key": "tokenage.provider", "value": {"stringValue": "anthropic"}}] * 2_000
+        + [{"key": "tokenage.base_url_host", "value": {"stringValue": "openrouter.ai"}}]
+        * 2_000
+    )
+    body = {
+        "resourceLogs": [
+            {
+                "resource": {
+                    "attributes": _attrs({"service.name": "claude-code"}) + dupes
+                },
+                "scopeLogs": [
+                    {
+                        "logRecords": [
+                            claude_record(),
+                            claude_record(**{"tokenage.provider": "anthropic"}),
+                        ]
+                    }
+                ],
+            }
+        ]
+    }
+    records = list(otlp_module._iter_log_records(body))
+    assert len(records) == 2
+    for record, _, _ in records:
+        keys = [attr["key"] for attr in record["attributes"]]
+        assert keys.count("tokenage.provider") == 1
+        assert keys.count("tokenage.base_url_host") == 1
+    providers = [
+        next(
+            attr["value"]["stringValue"]
+            for attr in record["attributes"]
+            if attr["key"] == "tokenage.provider"
+        )
+        for record, _, _ in records
+    ]
+    assert providers == ["custom", "anthropic"]
 
 
 def test_record_attributes_win_over_resource(otlp_module, fresh_db):
@@ -291,6 +347,17 @@ def test_codex_invalid_headers_are_ignored(otlp_module, fresh_db):
         },
     )
     assert stored(fresh_db) == [("openai", None, None, None)]
+
+
+def test_codex_ip_literal_host_header_is_local(otlp_module, fresh_db):
+    client = _authed_client(otlp_module, fresh_db)
+    post(
+        client,
+        "codex_cli_rs",
+        codex_record(),
+        headers={"x-tokenage-provider": "custom", "x-tokenage-base-url-host": "::1"},
+    )
+    assert stored(fresh_db) == [("local", None, None, None)]
 
 
 @pytest.mark.parametrize(

@@ -19,7 +19,9 @@ from protocol.provider import (
     LOCAL,
     PROVIDER_ATTRIBUTE,
     PROVIDER_HEADER,
+    ip_literal,
     is_private_host,
+    reported_private_host,
     valid_host,
     valid_provider,
 )
@@ -1543,8 +1545,8 @@ def _queue_record(record: dict, service_name: str = "") -> dict | None:
         if attr["key"] in _PROVIDER_FIELDS:
             kinds, check = _PROVIDER_FIELDS[attr["key"]]
             [(kind, field)] = value.items() if len(value) == 1 else [("", None)]
-            if attr["key"] == HOST_ATTRIBUTE and valid_host(field):
-                private_host = private_host or is_private_host(field)
+            if attr["key"] == HOST_ATTRIBUTE and reported_private_host(field):
+                private_host = True
             if (
                 kind not in kinds
                 or not isinstance(field, _KIND_TYPES[kind])
@@ -1603,11 +1605,12 @@ def _with_missing_attributes(record: dict, extra: list) -> dict:
 
 
 def _codex_header_attributes(request: Request) -> list:
-    """Codex's provider headers as attributes; untrusted, so invalid ones drop."""
+    """Codex's provider headers as attributes; untrusted, so invalid ones drop.
+    An IP-literal host passes so ``_queue_record`` stores ``custom`` as ``local``."""
     attributes = []
     for header, key, valid in (
         (PROVIDER_HEADER, PROVIDER_ATTRIBUTE, valid_provider),
-        (HOST_HEADER, HOST_ATTRIBUTE, valid_host),
+        (HOST_HEADER, HOST_ATTRIBUTE, lambda v: valid_host(v) or ip_literal(v)),
     ):
         value = request.headers.get(header)
         if valid(value):
@@ -1623,11 +1626,15 @@ def _iter_log_records(body: dict) -> Iterator[tuple[dict, str, str]]:
         if service_name in RETIRED_SERVICE_NAMES:
             continue
         session_id = _resource_attr(resource, "session.id") or ""
-        resource_extra = [
-            attr
-            for attr in resource.get("attributes", [])
-            if attr.get("key") in _RESOURCE_PROVIDER_KEYS
-        ]
+        # At most one attribute per provider key (the first, as _attr reads):
+        # duplicates would otherwise be copied into every record below.
+        resource_extra = []
+        seen_extra: set = set()
+        for attr in resource.get("attributes", []):
+            key = attr.get("key")
+            if key in _RESOURCE_PROVIDER_KEYS and key not in seen_extra:
+                seen_extra.add(key)
+                resource_extra.append(attr)
         for scope_log in resource_log.get("scopeLogs", []):
             for record in scope_log.get("logRecords", []):
                 yield (

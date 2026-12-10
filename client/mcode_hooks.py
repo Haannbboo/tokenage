@@ -54,6 +54,7 @@ from client.provider import report_base_url
 from protocol.provider import (
     HOST_ATTRIBUTE,
     base_url_host,
+    is_private_host,
     resolve,
     valid_provider,
 )
@@ -413,7 +414,12 @@ def _row_endpoint(
         host = region_host if prefix == "minimax" else None
         return provider, host if report else None
     host = base_url_host(url)
-    if prefix == "minimax" and _minimax_host(host):
+    if (
+        prefix == "minimax"
+        and host is not None
+        and _minimax_host(host)
+        and not is_private_host(host)
+    ):
         return provider, host if report else None  # The managed endpoint.
     # Any other base URL is an override, the same rule as every other agent.
     return resolve(provider, url, report)

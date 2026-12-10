@@ -100,6 +100,11 @@ def _fields(provider, base_url=None, name=None):
             _fields("local"),
         ),
         (
+            "claude",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "::1"},
+            _fields("local"),
+        ),
+        (
             "opencode",
             {"provider": "openai", "tokenage.base_url_host": "localhost"},
             _fields("openai"),
@@ -111,6 +116,17 @@ def _fields(provider, base_url=None, name=None):
             _fields("custom"),
         ),
         ("mcode", {"tokenage.base_url_host": "x" * 254}, _fields("minimax")),
+        # Empty or malformed: dropped, provider unchanged.
+        (
+            "claude",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": ""},
+            _fields("custom"),
+        ),
+        (
+            "claude",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "{env:VAR}"},
+            _fields("custom"),
+        ),
     ],
 )
 def test_provider_metadata(provider_parser_module, agent, attributes, expected):

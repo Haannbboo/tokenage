@@ -377,8 +377,10 @@ def test_proxy_base_url_is_stored_host_only(api_module, fresh_db, sent, stored):
         ("http://10.0.0.5:11434/v1", "custom", "local"),
         ("https://10.0.0.0x5/v1", "custom", "local"),
         ("https://10.0.0.5.nip.io/v1", "custom", "local"),
+        ("http://[::1]:11434/v1", "custom", "local"),
         ("http://10.0.0.5:11434/v1", "openai", "openai"),
         ("https://api.example.com/v1", "custom", "custom"),
+        ("http://-bad/v1", "custom", "custom"),  # Malformed: not classified.
     ],
 )
 def test_proxy_custom_provider_with_private_host_is_local(

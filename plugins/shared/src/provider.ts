@@ -21,14 +21,25 @@ const PRIVATE_SUFFIXES = [
   ".corp",
   ".intranet",
   ".private",
+  // Wildcard-DNS services that resolve a name to the IP it embeds, in any
+  // form (dashed, hex, IPv6), or to loopback.
+  ".nip.io",
+  ".sslip.io",
+  ".xip.io",
+  ".traefik.me",
+  ".localtest.me",
+  ".lvh.me",
 ]
 // A last label a resolver reads as a number (WHATWG "ends in a number"):
 // 127.1, 0177.0.0.1, 0x7f.0.0.0x1. ASCII only, as in Python.
 const NUMERIC_LABEL = /^(?:0x[0-9a-f]*|[0-9]+)$/
-// Four dot-separated decimal octets anywhere in the name: an IP literal, or a
-// wildcard-DNS name that embeds one (10.0.0.5.nip.io).
+// Four decimal octets embedded in a name: dotted as whole labels
+// (10.0.0.5.example), or dashed anywhere in a label between dashes or label
+// edges (app-192-168-1-10.example). The flanks keep api-2.example.com public.
 const OCTET = "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
-const EMBEDDED_IPV4 = new RegExp(`(?<![^.])${OCTET}(?:\\.${OCTET}){3}(?![^.])`)
+const EMBEDDED_IPV4 = new RegExp(
+  `(?<![^.])${OCTET}(?:\\.${OCTET}){3}(?![^.])|(?<![^.-])${OCTET}(?:-${OCTET}){3}(?![^.-])`,
+)
 
 export function validProvider(value: unknown): value is string {
   return typeof value === "string" && PROVIDER.test(value)
@@ -67,18 +78,20 @@ export function baseUrlHost(url: unknown): string | undefined {
 
 // Any IP literal (a raw address is no provider name and can identify the
 // user's own machine or network), a name that embeds an IPv4 address
-// (10.0.0.5.nip.io), localhost, a single-label name, a numeric last label
-// (127.1, 0x7f.0.0.0x1: resolvers read them as addresses), or a local-only
-// DNS suffix.
+// (10.0.0.5.example, app-192-168-1-10.example), localhost, a single-label
+// name, a numeric last label (127.1, 0x7f.0.0.0x1: resolvers read them as
+// addresses), or a local-only or wildcard-IP DNS suffix. An empty host is not
+// private: it names nothing.
 export function isPrivateHost(host: string): boolean {
-  host = host.toLowerCase().replace(/\.+$/, "")
+  host = host.trim().toLowerCase().replace(/^\.+|\.+$/g, "")
+  if (!host) return false
   if (isIP(host.includes(":") ? host.split("%", 1)[0] : host)) return true
   return (
     host === "localhost" ||
     !host.includes(".") ||
     NUMERIC_LABEL.test(host.slice(host.lastIndexOf(".") + 1)) ||
     EMBEDDED_IPV4.test(host) ||
-    PRIVATE_SUFFIXES.some((s) => host.endsWith(s))
+    PRIVATE_SUFFIXES.some((s) => `.${host}`.endsWith(s))
   )
 }
 

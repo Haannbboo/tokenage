@@ -12,7 +12,7 @@ from protocol.provider import (
     HOST_ATTRIBUTE,
     LOCAL,
     PROVIDER_ATTRIBUTE,
-    is_private_host,
+    reported_private_host,
     valid_host,
     valid_provider,
 )
@@ -97,14 +97,14 @@ def provider_metadata(agent: str, attributes: Mapping[str, object]) -> dict:
         None,
     )
     host = attributes.get(HOST_ATTRIBUTE)
-    if not valid_host(host):
-        host = None
-    elif is_private_host(host):
+    if reported_private_host(host):
         # Defence in depth for direct callers: the client never sends one, and
         # ingest drops it before the queue and stores `custom` as `local` too.
         host = None
         if provider == CUSTOM:
             provider = LOCAL
+    elif not valid_host(host):
+        host = None
     if provider is not None and (fixed := _stale(agent, provider, attributes)):
         provider, host = fixed, None
     provider = provider or AGENT_DEFAULTS.get(agent, "unknown")

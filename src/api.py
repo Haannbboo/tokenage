@@ -22,7 +22,13 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from protocol import MAX_SUPPORTED_GENERATION, MIN_SUPPORTED_GENERATION
 from protocol.device_status import DeviceStatusReport
 from protocol.events import EventBatch
-from protocol.provider import CUSTOM, LOCAL, base_url_host, is_private_host, valid_host
+from protocol.provider import (
+    CUSTOM,
+    LOCAL,
+    base_url_host,
+    reported_private_host,
+    valid_host,
+)
 from protocol.usage_report import UsageReport
 from src.config.app import CONFIG, _config_lock
 from src.config.server_config import resolve_server_urls
@@ -934,12 +940,12 @@ async def ingest_usage(request: Request):
     # Host only, never a private one, whatever an older client sends; a
     # `custom` provider with a private host is `local`, as new clients send.
     host = base_url_host(report.base_url)
-    if not valid_host(host):
-        host = None
-    elif is_private_host(host):
+    if reported_private_host(host):
         host = None
         if fields["provider"] == CUSTOM:
             fields["provider"] = LOCAL
+    elif not valid_host(host):
+        host = None
     fields.update(
         base_url=f"https://{host}" if host else None,
         base_url_provider=report.provider,

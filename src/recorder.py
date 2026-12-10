@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -21,7 +21,12 @@ from .database.base_url import resolve_base_url_id
 from .database.errors import TRANSIENT_DB_ERRORS
 from .database.model_prices import load_model_price_overrides
 from .database.models import ToolCall, Usage
-from .database.usage import log_usage, merge_duplicate_usage
+from .database.usage import (
+    expire_cached_tool_call,
+    log_usage,
+    merge_duplicate_usage,
+    upsert_tool_calls,
+)
 from .pricing.costs import ResolvedPricing, calculate_costs, resolve_pricing
 from .pricing.snapshots import ensure_price_snapshot
 from .utils import (
@@ -29,6 +34,7 @@ from .utils import (
     normalize_model_name,
     normalize_provider_name,
     normalize_tool_name,
+    scoped_id,
 )
 
 log = logging.getLogger(__name__)
@@ -61,14 +67,20 @@ def record_usage(
     effort: str | None = None,
     tool_calls: Sequence[tuple[str, str]] = (),
     idempotency_key: str | None = None,
+    return_on_repeat: bool = False,
     session: Session,
 ) -> Usage | None:
     """Record a single LLM usage event. Returns the Usage object, or None if skipped.
 
     *tool_calls* are ``(tool_use_id, tool_name)`` pairs reported with the usage
     itself (the proxy path); they are stored with the row in one transaction.
-    Repeated OTLP events return None so callers skip tools and follow-up work.
     Callers that learn about tool calls later use ``record_tool_call``.
+
+    A repeated OTLP event returns None so callers skip tools and follow-up work,
+    unless *return_on_repeat* is set: then the existing row comes back, still
+    without inserting anything, so a caller can republish its correlation. Only
+    the claude ``api_request`` path sets it; a replay must never re-attach
+    buffered tools to an older row.
 
     *idempotency_key* makes the usage row's primary key deterministic for a
     producer that has a stable per-event identity (agy's ``message.id``), so a
@@ -94,6 +106,16 @@ def record_usage(
         if idempotency_key is not None
         else None
     )
+
+    # The proxy reports the provider's raw tool ids, which are unique only inside
+    # one user's traffic: scope them like the OTLP path so a request seen by both
+    # paths stores one tool row, and one user cannot pre-empt another's id.
+    # A report may repeat an id, and Postgres refuses an ON CONFLICT DO UPDATE
+    # that touches one row twice, so keep the first occurrence of each.
+    deduped_tools: dict[str, str] = {}
+    for tool_use_id, tool_name in tool_calls:
+        deduped_tools.setdefault(scoped_id(tool_use_id, user_id), tool_name)
+    tool_calls = tuple(deduped_tools.items())
 
     if usage_id is not None:
         # The key is the identity: a replay maps to the same row even when its
@@ -129,16 +151,17 @@ def record_usage(
         if match is not None:
             duplicate, repeated = match
             if repeated:
-                return None
-            for tool_use_id, tool_name in tool_calls:
-                record_tool_call(
-                    tool_use_id=tool_use_id,
-                    usage_id=duplicate.id,
-                    tool_name=tool_name,
-                    user_id=user_id,
-                    client_source=client_source,
-                    ts=duplicate.ts // 1000,  # ToolCall.ts is milliseconds
-                    session=session,
+                # The row is already recorded. Hand it back only to a caller that
+                # asked for it, so it can republish its correlation; nothing is
+                # inserted, and a redelivered event's own tool_calls stay unapplied.
+                return duplicate if return_on_repeat else None
+            if tool_calls:
+                # Same upsert as a fresh row: the proxy's ids may link an
+                # OTLP-written row that was left unlinked.
+                upsert_tool_calls(
+                    session,
+                    duplicate.id,
+                    _tool_call_rows(tool_calls, user_id, client_source, duplicate.ts),
                 )
             return duplicate
 
@@ -217,17 +240,26 @@ def _persist_usage(
     log_usage(
         usage,
         session=session,
-        tool_calls=[
-            {
-                "tool_use_id": tool_use_id,
-                "user_id": user_id,
-                "tool_name": normalize_tool_name(tool_name),
-                "client_source": client_source,
-                "ts": usage_ts // 1000,  # ToolCall.ts is milliseconds
-            }
-            for tool_use_id, tool_name in tool_calls
-        ],
+        tool_calls=_tool_call_rows(tool_calls, user_id, client_source, usage_ts),
     )
+
+
+def _tool_call_rows(
+    tool_calls: Sequence[tuple[str, str]],
+    user_id: str,
+    client_source: str | None,
+    usage_ts: int,
+) -> list[dict]:
+    return [
+        {
+            "tool_use_id": tool_use_id,
+            "user_id": user_id,
+            "tool_name": normalize_tool_name(tool_name),
+            "client_source": client_source,
+            "ts": usage_ts // 1000,  # ToolCall.ts is milliseconds
+        }
+        for tool_use_id, tool_name in tool_calls
+    ]
 
 
 def _record_price_snapshot(
@@ -288,11 +320,29 @@ def record_tool_call(
     duration_ms: int | None = None,
     ts: int,
     session: Session,
-) -> None:
-    """Record a tool call and update session tool_calls_json."""
-    from .database.sessions import upsert_session_from_tool_call
+) -> bool:
+    """Record a tool call and update session tool_calls_json.
 
+    Returns whether a new row was written (False: an existing row was enriched).
+
+    A call that is already recorded is enriched, never duplicated: the proxy and
+    the OTLP collector report the same call with different amounts of data, so a
+    NULL session_id or duration_ms is filled from what the other path knew. A
+    row owned by another user is left alone, and a value is never replaced by
+    NULL. ``usage_id`` is never filled here: an existing row without one was left
+    unlinked on purpose. Only an exact source may link it: the proxy's upsert
+    (``upsert_tool_calls``), which reads tool ids from the response itself, and
+    ``link_tool_call``, keyed by the request_id Claude Code puts on tool events.
+    """
     normalized_tool_name = normalize_tool_name(tool_name)
+    if _enrich_tool_call(
+        session,
+        tool_use_id=tool_use_id,
+        user_id=user_id,
+        session_id=session_id,
+        duration_ms=duration_ms,
+    ):
+        return False
     tc = ToolCall(
         tool_use_id=tool_use_id,
         user_id=user_id,
@@ -303,13 +353,127 @@ def record_tool_call(
         duration_ms=duration_ms,
         ts=ts,
     )
-    if session.get(ToolCall, tool_use_id) is not None:
-        return  # already recorded; avoid double-counting on redelivery
     try:
         with session.begin_nested():
             session.add(tc)
             session.flush()
     except IntegrityError:
-        # Concurrent redelivery raced us to the same PK; already recorded.
-        return
+        # A concurrent writer won the primary key: enrich the row it wrote, so
+        # neither path loses what only it knew.
+        _enrich_tool_call(
+            session,
+            tool_use_id=tool_use_id,
+            user_id=user_id,
+            session_id=session_id,
+            duration_ms=duration_ms,
+        )
+        return False
+    from .database.sessions import upsert_session_from_tool_call
+
     upsert_session_from_tool_call(tc, session=session)
+    return True
+
+
+def link_tool_call(
+    *,
+    tool_use_id: str,
+    usage_id: str,
+    session_id: str | None,
+    user_id: str,
+    session: Session,
+) -> None:
+    """Link this user's recorded, unlinked tool call to the request that produced it.
+
+    Only for an exact link (the event named its request). A missing row, another
+    user's row, or a row already linked is left alone: a usage_id is never replaced.
+    Each fill is one conditional UPDATE, so a value another writer committed in
+    the meantime is never overwritten. A NULL session_id is filled too, and the
+    session counted on that NULL -> value change, as ``_enrich_tool_call`` does.
+    """
+    mine = (ToolCall.tool_use_id == tool_use_id, ToolCall.user_id == user_id)
+    linked = session.execute(
+        update(ToolCall)
+        .where(*mine, ToolCall.usage_id.is_(None))
+        .values(usage_id=usage_id)
+        .returning(ToolCall.session_id)
+        .execution_options(synchronize_session=False)
+    ).first()
+    if linked is not None and linked.session_id is None and session_id is not None:
+        _fill_tool_call_session(
+            session, tool_use_id=tool_use_id, user_id=user_id, session_id=session_id
+        )
+    expire_cached_tool_call(session, tool_use_id)
+
+
+def _fill_tool_call_session(
+    session: Session, *, tool_use_id: str, user_id: str, session_id: str
+) -> None:
+    """Set this user's NULL session_id, counting the session only if this write set it.
+
+    One conditional UPDATE, so of two writers racing on the same row (a lease
+    overrun, another node) only the one that filled the NULL counts the tool.
+    """
+    filled = session.execute(
+        update(ToolCall)
+        .where(
+            ToolCall.tool_use_id == tool_use_id,
+            ToolCall.user_id == user_id,
+            ToolCall.session_id.is_(None),
+        )
+        .values(session_id=session_id)
+        .returning(ToolCall.tool_name)
+        .execution_options(synchronize_session=False)
+    ).first()
+    if filled is not None:
+        from .database.sessions import upsert_session_from_tool_call
+
+        upsert_session_from_tool_call(
+            ToolCall(
+                tool_use_id=tool_use_id,
+                user_id=user_id,
+                session_id=session_id,
+                tool_name=filled.tool_name,
+            ),
+            session=session,
+        )
+
+
+def _enrich_tool_call(
+    session: Session,
+    *,
+    tool_use_id: str,
+    user_id: str,
+    session_id: str | None,
+    duration_ms: int | None,
+) -> bool:
+    """Fill this user's NULL columns on an already-recorded tool call.
+
+    Returns whether the row already existed. Each fill is a conditional UPDATE
+    (``WHERE ... IS NULL``), never a write of a value read earlier, so a value
+    another writer set in the meantime is kept. The session is counted exactly
+    once, by the write that turned ``session_id`` from NULL into a value.
+    """
+    owner = session.scalar(
+        select(ToolCall.user_id).where(ToolCall.tool_use_id == tool_use_id)
+    )
+    if owner is None:
+        return False
+    if owner != user_id:
+        return True  # another user's id; never touch it
+    if session_id is not None:
+        _fill_tool_call_session(
+            session, tool_use_id=tool_use_id, user_id=user_id, session_id=session_id
+        )
+    if duration_ms is not None:
+        session.execute(
+            update(ToolCall)
+            .where(
+                ToolCall.tool_use_id == tool_use_id,
+                ToolCall.user_id == user_id,
+                ToolCall.duration_ms.is_(None),
+            )
+            .values(duration_ms=duration_ms)
+            .execution_options(synchronize_session=False)
+        )
+    expire_cached_tool_call(session, tool_use_id)
+    return True

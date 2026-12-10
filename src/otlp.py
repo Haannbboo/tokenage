@@ -25,8 +25,14 @@ from .ingest_queue import (
 )
 from .provider_parser import parse_provider_metadata
 from .ratelimit import resolve_ingest_request_async
-from .recorder import record_tool_call, record_usage, update_tool_call_duration
+from .recorder import (
+    link_tool_call,
+    record_tool_call,
+    record_usage,
+    update_tool_call_duration,
+)
 from .shared_state import SharedMapping
+from .utils import scoped_id
 
 log = logging.getLogger(__name__)
 CLAUDE_EVENT = "claude_code.api_request"
@@ -65,17 +71,53 @@ _agy_tool_buffer = SharedMapping(
 )  # keyed by user, device, session and message
 _mcode_tool_buffer = SharedMapping("otlp:mcode-tools")  # keyed like agy's
 
-# Most recent Claude usage row per prompt.id: prompt_key -> (usage_id, session_id, ts_ms).
+# Most recent Claude usage row per prompt.id: prompt_key -> (usage_id, session_id, ts_us).
+# The full event time (µs), so two requests ending in the same millisecond keep their order.
 # Claude's prompt.id spans a whole user turn, so this lets a trailing tool_result
 # attach to the request that produced it instead of the next one.
-_claude_last_usage = SharedMapping("otlp:claude-last-usage")
+#
+# It is written by the api_request, before the tool buffer is written by the
+# tool_decision, and the buffer's TTL is refreshed by every later decision of the
+# turn: with a shared TTL the usage mapping always expired first, and a tool that
+# waited for the user (a permission prompt, a slow build) lost its link while its
+# decision was still buffered. Outlive the buffer instead.
+CLAUDE_LAST_USAGE_TTL_SECONDS = 3600
+_claude_last_usage = SharedMapping(
+    "otlp:claude-last-usage", ttl=CLAUDE_LAST_USAGE_TTL_SECONDS
+)
 # Fallback window when a usage row has no known latency, used to tell a
 # just-decided tool (still awaiting its result) from a result-less stale one.
 CLAUDE_TOOL_FLUSH_GRACE_MS = 2000
 
-
-def _scoped_id(identifier: str, user_id: str) -> str:
-    return f"{user_id}:{identifier}"
+# Claude Code 2.1.310+ puts the producing request's ``request_id`` on its
+# tool_decision and tool_result events, so the prompt.id + timing correlation
+# above is only the fallback for older clients. With request_id the link is
+# exact in any arrival order: the api_request is logged only when its stream
+# ends, after tools that started (or even finished) while it was streaming.
+#
+# Scoped request_id -> (usage_id, session_id), published by the api_request. A
+# tool event that finds it is written linked at once; it outlives the slowest
+# tool (an Agent tool's result comes after its whole sub-agent run).
+_claude_usage_by_request = SharedMapping(
+    "otlp:claude-request-usage", ttl=CLAUDE_LAST_USAGE_TTL_SECONDS
+)
+# Scoped request_id -> scoped tool_use_ids written unlinked before the request's
+# api_request arrived. The api_request links exactly these rows. Each row is
+# already recorded, so a request that never logs an api_request (aborted,
+# refused) leaves its tools recorded and unlinked, and nothing needs a sweep.
+_claude_request_tools = SharedMapping(
+    "otlp:claude-request-tools", ttl=CLAUDE_LAST_USAGE_TTL_SECONDS
+)
+# Usage id -> the scoped request_id it was published for. The same-shape OTLP
+# dedup can hand a different request an existing row (identical tokens, latency
+# and status within its window): that row is not the other request's, so it is
+# neither published under it nor linked to its tools.
+_claude_request_by_usage = SharedMapping(
+    "otlp:claude-usage-request", ttl=CLAUDE_LAST_USAGE_TTL_SECONDS
+)
+# Bounds one request's remembered tools, and so the api_request's linking loop.
+# A tool past it (or with an over-long id) is still recorded, just left unlinked.
+CLAUDE_MAX_REQUEST_TOOLS = 256
 
 
 def _fallback_tool_use_id() -> str:
@@ -83,6 +125,102 @@ def _fallback_tool_use_id() -> str:
     # never collide on the empty-string PK. Doesn't cover providers that
     # emit real but non-globally-unique ids (e.g. some self-hosted gateways).
     return f"generated:{uuid.uuid4().hex}"
+
+
+def _claude_prompt_id(attrs: list) -> str | None:
+    """Claude's turn id, under either spelling the client may send."""
+    return _attr(attrs, "prompt.id") or _attr(attrs, "prompt_id")
+
+
+def _claude_prompt_key(attrs: list, user_id: str) -> str | None:
+    prompt_id = _claude_prompt_id(attrs)
+    return scoped_id(prompt_id, user_id) if prompt_id else None
+
+
+def _claude_request_key(attrs: list, user_id: str) -> str | None:
+    request_id = _attr(attrs, "request_id")
+    if isinstance(request_id, str) and 0 < len(request_id) <= AGY_MAX_ID_LEN:
+        return scoped_id(request_id, user_id)
+    return None
+
+
+def _record_claude_tool_by_request(
+    request_key: str,
+    *,
+    tool_name: str,
+    tool_use_id: str,
+    duration_ms: int | None,
+    ts: int,
+    session_id: str | None,
+    user_id: str,
+    session: Session,
+) -> None:
+    """Record a Claude tool event that names its request (``request_id``).
+
+    Linked at once when the request's api_request has been recorded; otherwise
+    written unlinked and remembered under the request for the api_request to
+    link. prompt.id is never used here: it can change in the middle of a request.
+    """
+    scoped_tool_id = scoped_id(tool_use_id, user_id)
+    usage = _claude_usage_by_request.get(request_key)
+    inserted = record_tool_call(
+        tool_use_id=scoped_tool_id,
+        usage_id=usage[0] if usage else None,
+        session_id=(usage[1] if usage else None) or session_id,
+        tool_name=tool_name,
+        duration_ms=duration_ms,
+        user_id=user_id,
+        client_source="claude-code",
+        ts=ts,
+        session=session,
+    )
+    if usage:
+        if not inserted:
+            # The row may predate the api_request (decision written unlinked,
+            # then its request recorded on a pass that lost its correlation state).
+            link_tool_call(
+                tool_use_id=scoped_tool_id,
+                usage_id=usage[0],
+                session_id=usage[1],
+                user_id=user_id,
+                session=session,
+            )
+        return
+    pending = _claude_request_tools.get(request_key, [])
+    if (
+        scoped_tool_id not in pending
+        and len(pending) < CLAUDE_MAX_REQUEST_TOOLS
+        and len(str(tool_use_id)) <= AGY_MAX_ID_LEN
+    ):
+        _claude_request_tools[request_key] = [*pending, scoped_tool_id]
+
+
+def _link_claude_request_tools(
+    request_key: str,
+    usage_id: str,
+    session_id: str | None,
+    user_id: str,
+    session: Session,
+) -> bool:
+    """Publish a recorded api_request and link the tools that arrived before it.
+
+    Returns False, and does nothing, when the row was already published for
+    another request: its tools stay unlinked rather than linked to that row.
+    """
+    owner = _claude_request_by_usage.get(usage_id)
+    if owner is not None and owner != request_key:
+        return False
+    _claude_request_by_usage[usage_id] = request_key
+    _claude_usage_by_request[request_key] = (usage_id, session_id)
+    for scoped_tool_id in _claude_request_tools.pop(request_key, []):
+        link_tool_call(
+            tool_use_id=scoped_tool_id,
+            usage_id=usage_id,
+            session_id=session_id,
+            user_id=user_id,
+            session=session,
+        )
+    return True
 
 
 def _attr(attributes: list, key: str):
@@ -266,7 +404,7 @@ def _flush_claude_tools(
             remaining.append(entry)
             continue
         record_tool_call(
-            tool_use_id=_scoped_id(entry["tool_use_id"], user_id),
+            tool_use_id=scoped_id(entry["tool_use_id"], user_id),
             usage_id=usage_id,
             session_id=session_id,
             tool_name=entry["tool_name"],
@@ -383,20 +521,20 @@ class PromptLengthTracker:
         user_id: str,
     ) -> str | None:
         """Build a stable correlation key from the strongest ID the client exposes."""
-        prompt_id = _attr(attrs, "prompt.id") or _attr(attrs, "prompt_id")
+        prompt_id = _claude_prompt_id(attrs)
         if prompt_id:
             key = f"{service_name}:prompt:{prompt_id}"
-            return _scoped_id(key, user_id)
+            return scoped_id(key, user_id)
 
         conversation_id = _attr(attrs, "conversation.id")
         if conversation_id:
             key = f"{service_name}:conversation:{conversation_id}"
-            return _scoped_id(key, user_id)
+            return scoped_id(key, user_id)
 
         attr_session_id = _attr(attrs, "session.id") or session_id
         if attr_session_id:
             key = f"{service_name}:session:{attr_session_id}"
-            return _scoped_id(key, user_id)
+            return scoped_id(key, user_id)
 
         return None
 
@@ -515,7 +653,7 @@ def _extract_opencode_fields(
     # Pop buffered tool calls for this message.id
     message_id = _attr(attrs, "message.id")
     tool_info: list[dict] = []
-    message_key = _scoped_id(message_id, user_id) if message_id else None
+    message_key = scoped_id(message_id, user_id) if message_id else None
     if message_key and message_key in _opencode_tool_buffer:
         tool_info = _opencode_tool_buffer.pop(message_key)
 
@@ -571,7 +709,7 @@ def _parse_opencode_record(
     if usage:
         for tool_info in tool_calls:
             record_tool_call(
-                tool_use_id=_scoped_id(tool_info["tool_use_id"], user_id),
+                tool_use_id=scoped_id(tool_info["tool_use_id"], user_id),
                 usage_id=usage.id,
                 session_id=usage.session_id,
                 tool_name=tool_info["tool_name"],
@@ -789,7 +927,7 @@ def _codex_state_for(attrs: list, user_id: str) -> tuple[str, dict] | None:
     state_key = _state_key(conv_id)
     if not state_key:
         return None
-    state_key = _scoped_id(state_key, user_id)
+    state_key = scoped_id(state_key, user_id)
     return state_key, codex_state.get(state_key, {})
 
 
@@ -877,7 +1015,7 @@ def _extract_codex_fields(
     # Turn the cached request start/duration into a per-request latency. Codex
     # never reports total duration on response.completed itself.
     state_key = _state_key(conv_id)
-    state_key = _scoped_id(state_key, user_id) if state_key else None
+    state_key = scoped_id(state_key, user_id) if state_key else None
     state = codex_state.pop(state_key, None) if state_key else None
     if state is not None:
         if "duration_ms" in state:
@@ -900,7 +1038,7 @@ def _extract_codex_fields(
     # Pop buffered tool calls for this conversation.id
     conv_id = _attr(attrs, "conversation.id")
     tool_info: list[dict] = []
-    conversation_key = _scoped_id(conv_id, user_id) if conv_id else None
+    conversation_key = scoped_id(conv_id, user_id) if conv_id else None
     if conversation_key and conversation_key in _codex_tool_buffer:
         tool_info = _codex_tool_buffer.pop(conversation_key)
 
@@ -961,14 +1099,41 @@ def _parse_log_record(
     )
     event_name = _attr(attrs, "event.name") or ""
 
-    # Buffer tool events for later association with usage rows. The decision
-    # event carries the tool name, the trailing result event the duration.
+    # Associate tool events with usage rows. The decision event carries the
+    # tool name, the trailing result event the duration. Claude events with a
+    # request_id are recorded at once, linked by it; the rest are buffered.
     ts_attr = _record_ts_ms(record)
-    if event_name == "tool_decision" and service_name == "claude-code":
-        prompt_id = _attr(attrs, "prompt.id")
+    claude_request_key = (
+        _claude_request_key(attrs, user_id) if service_name == "claude-code" else None
+    )
+    if (
+        event_name in ("tool_decision", "tool_result")
+        and claude_request_key
+        and (tool_use_id := _attr(attrs, "tool_use_id"))
+    ):
+        duration_ms = (
+            _optional_int_attr(attrs, "duration_ms")
+            if event_name == "tool_result"
+            else None
+        )
+        _record_claude_tool_by_request(
+            claude_request_key,
+            tool_name=_attr(attrs, "tool_name") or "",
+            tool_use_id=tool_use_id,
+            duration_ms=duration_ms,
+            # A result that arrives before its decision dates the call to the
+            # decision: its own time minus the tool's duration.
+            ts=ts_attr - duration_ms
+            if duration_ms is not None and ts_attr > 0
+            else ts_attr,
+            session_id=usage_session_id,
+            user_id=user_id,
+            session=session,
+        )
+    elif event_name == "tool_decision" and service_name == "claude-code":
         _buffer_tool_call(
             _claude_tool_buffer,
-            _scoped_id(prompt_id, user_id) if prompt_id else None,
+            _claude_prompt_key(attrs, user_id),
             tool_name=_attr(attrs, "tool_name") or "",
             tool_use_id=_attr(attrs, "tool_use_id") or _fallback_tool_use_id(),
             ts=ts_attr,
@@ -977,20 +1142,42 @@ def _parse_log_record(
         # Record the tool as soon as its duration is known, attached to the
         # request that produced it (the last usage row for this prompt). A
         # following request cannot complete before this result exists.
-        prompt_id = _attr(attrs, "prompt.id")
-        prompt_key = _scoped_id(prompt_id, user_id) if prompt_id else None
-        entry = _pop_buffered_tool(
-            _claude_tool_buffer, prompt_key, _attr(attrs, "tool_use_id") or ""
-        )
+        prompt_key = _claude_prompt_key(attrs, user_id)
+        tool_use_id = _attr(attrs, "tool_use_id") or ""
+        duration_ms = _optional_int_attr(attrs, "duration_ms")
+        last = _claude_last_usage.get(prompt_key) if prompt_key else None
+        entry = _pop_buffered_tool(_claude_tool_buffer, prompt_key, tool_use_id)
+        synthesized = False
+        if entry is None and tool_use_id:
+            # The decision expired while the tool waited, or never arrived: the
+            # result event alone carries everything the row needs. Its decision
+            # time is the result time minus the tool's own duration, when the
+            # event carries a time at all.
+            synthesized = True
+            entry = {
+                "tool_name": _attr(attrs, "tool_name") or "",
+                "tool_use_id": tool_use_id,
+                "ts": ts_attr - duration_ms
+                if duration_ms is not None and ts_attr > 0
+                else ts_attr,
+            }
         if entry is not None:
-            last = _claude_last_usage.get(prompt_key) if prompt_key else None
-            usage_id, session_id = (last[0], last[1]) if last else (None, None)
+            linked = (
+                last
+                if last is not None
+                and (
+                    not synthesized
+                    or last[2] <= (entry["ts"] + CLAUDE_TOOL_FLUSH_GRACE_MS) * 1000
+                )
+                else None
+            )
             record_tool_call(
-                tool_use_id=_scoped_id(entry["tool_use_id"], user_id),
-                usage_id=usage_id,
-                session_id=session_id or usage_session_id,
+                tool_use_id=scoped_id(entry["tool_use_id"], user_id),
+                usage_id=linked[0] if linked is not None else None,
+                session_id=(linked[1] if linked is not None else None)
+                or usage_session_id,
                 tool_name=entry["tool_name"],
-                duration_ms=_optional_int_attr(attrs, "duration_ms"),
+                duration_ms=duration_ms,
                 user_id=user_id,
                 client_source="claude-code",
                 ts=entry["ts"],
@@ -1003,7 +1190,7 @@ def _parse_log_record(
         if tool_name != "exec":
             _buffer_tool_call(
                 _codex_tool_buffer,
-                _scoped_id(conv_id, user_id) if conv_id else None,
+                scoped_id(conv_id, user_id) if conv_id else None,
                 tool_name=tool_name,
                 tool_use_id=_attr(attrs, "call_id") or _fallback_tool_use_id(),
                 ts=ts_attr,
@@ -1014,7 +1201,7 @@ def _parse_log_record(
         duration_ms = _optional_int_attr(attrs, "duration_ms")
         matched_buffer = _buffer_tool_duration(
             _codex_tool_buffer,
-            _scoped_id(conv_id, user_id) if conv_id else None,
+            scoped_id(conv_id, user_id) if conv_id else None,
             call_id,
             duration_ms,
         )
@@ -1023,7 +1210,7 @@ def _parse_log_record(
             # before Codex's separate tool_result event reaches the collector.
             # In that case, enrich the existing row instead of dropping timing.
             update_tool_call_duration(
-                tool_use_id=_scoped_id(call_id, user_id),
+                tool_use_id=scoped_id(call_id, user_id),
                 user_id=user_id,
                 client_source="codex",
                 duration_ms=duration_ms,
@@ -1038,7 +1225,7 @@ def _parse_log_record(
         if message_id and tool_name:
             _buffer_tool_call(
                 _opencode_tool_buffer,
-                _scoped_id(message_id, user_id),
+                scoped_id(message_id, user_id),
                 tool_name=tool_name,
                 tool_use_id=_attr(attrs, "call_id") or _fallback_tool_use_id(),
                 ts=ts_attr,
@@ -1097,33 +1284,50 @@ def _parse_log_record(
             record, attrs, usage_session_id or "", user_id=user_id
         )
         if fields is not None:
-            usage = record_usage(**fields, device_id=device_id, session=session)
+            usage = record_usage(
+                **fields,
+                device_id=device_id,
+                return_on_repeat=True,
+                session=session,
+            )
+            if (
+                usage
+                and claude_request_key
+                and not _link_claude_request_tools(
+                    claude_request_key, usage.id, usage.session_id, user_id, session
+                )
+            ):
+                usage = None  # another request's row: no follow-up work
             if usage:
-                prompt_id = _attr(attrs, "prompt.id")
-                prompt_key = _scoped_id(prompt_id, user_id) if prompt_id else None
-                usage_ts_ms = (
-                    fields["ts"] if fields["ts"] is not None else usage.ts
-                ) // 1000
+                # Older clients send no request_id on tool events: correlate
+                # those by prompt.id and timing.
+                prompt_key = _claude_prompt_key(attrs, user_id)
+                has_event_time = fields["ts"] is not None
+                usage_ts_us = fields["ts"] if has_event_time else usage.ts
+                usage_ts_ms = usage_ts_us // 1000
                 latency_ms = int(fields.get("latency_ms") or 0)
                 # Treat an unknown latency as the grace window so a tool whose
                 # decision lands just before the request completes is not
                 # mistaken for a result-less one.
                 window_ms = latency_ms if latency_ms > 0 else CLAUDE_TOOL_FLUSH_GRACE_MS
                 if prompt_key:
-                    # With no event time, retain unknown-time tools until their result.
-                    _flush_claude_tools(
-                        prompt_key,
-                        usage.id,
-                        usage.session_id,
-                        user_id,
-                        (usage_ts_ms if fields["ts"] is not None else 0) - window_ms,
-                        session=session,
-                    )
-                    _claude_last_usage[prompt_key] = (
-                        usage.id,
-                        usage.session_id,
-                        usage_ts_ms,
-                    )
+                    # A late redelivery of an older request must not move the
+                    # prompt's latest-request pointer back, nor claim its tools.
+                    previous = _claude_last_usage.get(prompt_key)
+                    if previous is None or previous[2] <= usage_ts_us:
+                        _flush_claude_tools(
+                            prompt_key,
+                            usage.id,
+                            usage.session_id,
+                            user_id,
+                            (usage_ts_ms if has_event_time else 0) - window_ms,
+                            session=session,
+                        )
+                        _claude_last_usage[prompt_key] = (
+                            usage.id,
+                            usage.session_id,
+                            usage_ts_us,
+                        )
     elif event_name == CODEX_EVENT and service_name in CODEX_SERVICE_NAMES:
         if _handle_codex_state_event(attrs, user_id=user_id):
             return
@@ -1134,7 +1338,7 @@ def _parse_log_record(
             if usage:
                 for tool_info in tool_calls:
                     record_tool_call(
-                        tool_use_id=_scoped_id(tool_info["tool_use_id"], user_id),
+                        tool_use_id=scoped_id(tool_info["tool_use_id"], user_id),
                         usage_id=usage.id,
                         session_id=usage.session_id,
                         tool_name=tool_info["tool_name"],
@@ -1258,6 +1462,7 @@ _QUEUE_ATTRIBUTES = frozenset(
         "prompt_length",
         "provider",
         "reasoning_token_count",
+        "request_id",
         "session.id",
         "status_code",
         "tool_name",

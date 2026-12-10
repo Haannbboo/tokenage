@@ -71,7 +71,8 @@ _agy_tool_buffer = SharedMapping(
 )  # keyed by user, device, session and message
 _mcode_tool_buffer = SharedMapping("otlp:mcode-tools")  # keyed like agy's
 
-# Most recent Claude usage row per prompt.id: prompt_key -> (usage_id, session_id, ts_ms).
+# Most recent Claude usage row per prompt.id: prompt_key -> (usage_id, session_id, ts_us).
+# The full event time (µs), so two requests ending in the same millisecond keep their order.
 # Claude's prompt.id spans a whole user turn, so this lets a trailing tool_result
 # attach to the request that produced it instead of the next one.
 #
@@ -106,6 +107,13 @@ _claude_usage_by_request = SharedMapping(
 # refused) leaves its tools recorded and unlinked, and nothing needs a sweep.
 _claude_request_tools = SharedMapping(
     "otlp:claude-request-tools", ttl=CLAUDE_LAST_USAGE_TTL_SECONDS
+)
+# Usage id -> the scoped request_id it was published for. The same-shape OTLP
+# dedup can hand a different request an existing row (identical tokens, latency
+# and status within its window): that row is not the other request's, so it is
+# neither published under it nor linked to its tools.
+_claude_request_by_usage = SharedMapping(
+    "otlp:claude-usage-request", ttl=CLAUDE_LAST_USAGE_TTL_SECONDS
 )
 # Bounds one request's remembered tools, and so the api_request's linking loop.
 # A tool past it (or with an over-long id) is still recorded, just left unlinked.
@@ -193,8 +201,16 @@ def _link_claude_request_tools(
     session_id: str | None,
     user_id: str,
     session: Session,
-) -> None:
-    """Publish a recorded api_request and link the tools that arrived before it."""
+) -> bool:
+    """Publish a recorded api_request and link the tools that arrived before it.
+
+    Returns False, and does nothing, when the row was already published for
+    another request: its tools stay unlinked rather than linked to that row.
+    """
+    owner = _claude_request_by_usage.get(usage_id)
+    if owner is not None and owner != request_key:
+        return False
+    _claude_request_by_usage[usage_id] = request_key
     _claude_usage_by_request[request_key] = (usage_id, session_id)
     for scoped_tool_id in _claude_request_tools.pop(request_key, []):
         link_tool_call(
@@ -204,6 +220,7 @@ def _link_claude_request_tools(
             user_id=user_id,
             session=session,
         )
+    return True
 
 
 def _attr(attributes: list, key: str):
@@ -1150,7 +1167,7 @@ def _parse_log_record(
                 if last is not None
                 and (
                     not synthesized
-                    or last[2] <= entry["ts"] + CLAUDE_TOOL_FLUSH_GRACE_MS
+                    or last[2] <= (entry["ts"] + CLAUDE_TOOL_FLUSH_GRACE_MS) * 1000
                 )
                 else None
             )
@@ -1273,20 +1290,21 @@ def _parse_log_record(
                 return_on_repeat=True,
                 session=session,
             )
+            if (
+                usage
+                and claude_request_key
+                and not _link_claude_request_tools(
+                    claude_request_key, usage.id, usage.session_id, user_id, session
+                )
+            ):
+                usage = None  # another request's row: no follow-up work
             if usage:
-                if claude_request_key:
-                    _link_claude_request_tools(
-                        claude_request_key,
-                        usage.id,
-                        usage.session_id,
-                        user_id,
-                        session,
-                    )
                 # Older clients send no request_id on tool events: correlate
                 # those by prompt.id and timing.
                 prompt_key = _claude_prompt_key(attrs, user_id)
                 has_event_time = fields["ts"] is not None
-                usage_ts_ms = (fields["ts"] if has_event_time else usage.ts) // 1000
+                usage_ts_us = fields["ts"] if has_event_time else usage.ts
+                usage_ts_ms = usage_ts_us // 1000
                 latency_ms = int(fields.get("latency_ms") or 0)
                 # Treat an unknown latency as the grace window so a tool whose
                 # decision lands just before the request completes is not
@@ -1296,7 +1314,7 @@ def _parse_log_record(
                     # A late redelivery of an older request must not move the
                     # prompt's latest-request pointer back, nor claim its tools.
                     previous = _claude_last_usage.get(prompt_key)
-                    if previous is None or previous[2] <= usage_ts_ms:
+                    if previous is None or previous[2] <= usage_ts_us:
                         _flush_claude_tools(
                             prompt_key,
                             usage.id,
@@ -1308,7 +1326,7 @@ def _parse_log_record(
                         _claude_last_usage[prompt_key] = (
                             usage.id,
                             usage.session_id,
-                            usage_ts_ms,
+                            usage_ts_us,
                         )
     elif event_name == CODEX_EVENT and service_name in CODEX_SERVICE_NAMES:
         if _handle_codex_state_event(attrs, user_id=user_id):

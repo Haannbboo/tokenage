@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -399,26 +399,43 @@ def link_tool_call(
         .execution_options(synchronize_session=False)
     ).first()
     if linked is not None and linked.session_id is None and session_id is not None:
-        filled = session.execute(
-            update(ToolCall)
-            .where(*mine, ToolCall.session_id.is_(None))
-            .values(session_id=session_id)
-            .returning(ToolCall.tool_name)
-            .execution_options(synchronize_session=False)
-        ).first()
-        if filled is not None:
-            from .database.sessions import upsert_session_from_tool_call
-
-            upsert_session_from_tool_call(
-                ToolCall(
-                    tool_use_id=tool_use_id,
-                    user_id=user_id,
-                    session_id=session_id,
-                    tool_name=filled.tool_name,
-                ),
-                session=session,
-            )
+        _fill_tool_call_session(
+            session, tool_use_id=tool_use_id, user_id=user_id, session_id=session_id
+        )
     expire_cached_tool_call(session, tool_use_id)
+
+
+def _fill_tool_call_session(
+    session: Session, *, tool_use_id: str, user_id: str, session_id: str
+) -> None:
+    """Set this user's NULL session_id, counting the session only if this write set it.
+
+    One conditional UPDATE, so of two writers racing on the same row (a lease
+    overrun, another node) only the one that filled the NULL counts the tool.
+    """
+    filled = session.execute(
+        update(ToolCall)
+        .where(
+            ToolCall.tool_use_id == tool_use_id,
+            ToolCall.user_id == user_id,
+            ToolCall.session_id.is_(None),
+        )
+        .values(session_id=session_id)
+        .returning(ToolCall.tool_name)
+        .execution_options(synchronize_session=False)
+    ).first()
+    if filled is not None:
+        from .database.sessions import upsert_session_from_tool_call
+
+        upsert_session_from_tool_call(
+            ToolCall(
+                tool_use_id=tool_use_id,
+                user_id=user_id,
+                session_id=session_id,
+                tool_name=filled.tool_name,
+            ),
+            session=session,
+        )
 
 
 def _enrich_tool_call(
@@ -431,27 +448,32 @@ def _enrich_tool_call(
 ) -> bool:
     """Fill this user's NULL columns on an already-recorded tool call.
 
-    Returns whether the row already existed. The session is counted exactly once,
-    on the ``session_id`` NULL -> value transition, so a redelivery that only
-    repeats the same values cannot count the tool twice.
+    Returns whether the row already existed. Each fill is a conditional UPDATE
+    (``WHERE ... IS NULL``), never a write of a value read earlier, so a value
+    another writer set in the meantime is kept. The session is counted exactly
+    once, by the write that turned ``session_id`` from NULL into a value.
     """
-    existing = session.get(ToolCall, tool_use_id)
-    if existing is None:
+    owner = session.scalar(
+        select(ToolCall.user_id).where(ToolCall.tool_use_id == tool_use_id)
+    )
+    if owner is None:
         return False
-    if existing.user_id != user_id:
+    if owner != user_id:
         return True  # another user's id; never touch it
-    session_linked = existing.session_id is None and session_id is not None
-    changed = False
-    if session_id is not None and existing.session_id is None:
-        existing.session_id = session_id
-        changed = True
-    if duration_ms is not None and existing.duration_ms is None:
-        existing.duration_ms = duration_ms
-        changed = True
-    if changed:
-        session.flush()
-    if session_linked:
-        from .database.sessions import upsert_session_from_tool_call
-
-        upsert_session_from_tool_call(existing, session=session)
+    if session_id is not None:
+        _fill_tool_call_session(
+            session, tool_use_id=tool_use_id, user_id=user_id, session_id=session_id
+        )
+    if duration_ms is not None:
+        session.execute(
+            update(ToolCall)
+            .where(
+                ToolCall.tool_use_id == tool_use_id,
+                ToolCall.user_id == user_id,
+                ToolCall.duration_ms.is_(None),
+            )
+            .values(duration_ms=duration_ms)
+            .execution_options(synchronize_session=False)
+        )
+    expire_cached_tool_call(session, tool_use_id)
     return True

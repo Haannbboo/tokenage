@@ -96,7 +96,7 @@ def test_claude_missing_timestamp_uses_recorded_server_time(otlp_module, monkeyp
     )
 
     assert captured["ts"] is None
-    assert otlp_module._claude_last_usage["user:p"][2] == 123000
+    assert otlp_module._claude_last_usage["user:p"][2] == 123000000
     assert otlp_module._claude_tool_buffer["user:p"][0]["tool_use_id"] == "tool"
 
 

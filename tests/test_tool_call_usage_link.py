@@ -400,6 +400,7 @@ def test_tool_result_after_both_mappings_expire_is_still_recorded(ingest, monkey
         [
             _api_request(),
             _record("tool_decision", tool_name="Bash", tool_use_id="toolu_gone"),
+            _record("tool_decision", tool_name="Bash", tool_use_id="toolu_hour"),
         ]
     )
 
@@ -417,6 +418,25 @@ def test_tool_result_after_both_mappings_expire_is_still_recorded(ingest, monkey
     )
 
     _assert_linked_and_counted(ingest, "toolu_gone")
+
+    # Past _claude_last_usage's hour too: nothing links it, it is still kept.
+    clock["now"] = T0_MS / 1000 + ingest.module.CLAUDE_LAST_USAGE_TTL_SECONDS + 1
+    ingest.post(
+        [
+            _record(
+                "tool_result",
+                T0_MS + 3_601_000,
+                tool_name="Bash",
+                tool_use_id="toolu_hour",
+                duration_ms=3_601_000,
+            )
+        ]
+    )
+    row = _tool_row(ingest, "toolu_hour")
+    assert row is not None, "result after both mappings expired was dropped"
+    assert row.usage_id is None
+    assert (row.session_id, row.duration_ms) == (SESSION, 3_601_000)
+    assert _session_tools(ingest) == {"bash": 2}
 
 
 # === helpers for the session count and the usage rows of one test ===
@@ -895,6 +915,69 @@ def test_link_fills_a_missing_session_and_counts_it_once(test_db):
         assert json.loads(record.tool_calls_json) == {"bash": 1}
 
 
+def test_enrichment_fills_only_while_null_and_counts_only_its_own_fill(test_db):
+    """record_tool_call enriches with conditional UPDATEs, not a cached read.
+
+    The row is loaded without a session or duration, then another worker (a
+    redelivery after a lease expired) fills both behind the ORM's back. The stale
+    copy must neither overwrite the duration nor count the session again.
+    """
+    from sqlalchemy import update
+
+    from src.database import get_engine
+    from src.database.models import SessionRecord, ToolCall
+    from src.recorder import record_tool_call, record_usage
+
+    ingest_write(
+        record_usage,
+        device_id="test-device",
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        endpoint="/v1/messages",
+        session_id="enrich-session",
+        prompt_tokens=10,
+        completion_tokens=5,
+        status=200,
+        db_path=test_db,
+        user_id="test-user",
+    )
+    ingest_write(
+        record_tool_call,
+        tool_use_id="toolu_enrich",
+        tool_name="Bash",
+        client_source="claude-code",
+        ts=T0_MS,
+        db_path=test_db,
+        user_id="test-user",
+    )
+
+    with Session(get_engine(test_db)) as session:
+        stale = session.get(ToolCall, "toolu_enrich")  # held: the map is weak
+        assert (stale.session_id, stale.duration_ms) == (None, None)
+        session.execute(
+            update(ToolCall)
+            .where(ToolCall.tool_use_id == "toolu_enrich")
+            .values(session_id="enrich-session", duration_ms=50)
+            .execution_options(synchronize_session=False)
+        )
+        inserted = record_tool_call(
+            tool_use_id="toolu_enrich",
+            session_id="enrich-session",
+            tool_name="Bash",
+            duration_ms=999,
+            user_id="test-user",
+            client_source="claude-code",
+            ts=T0_MS,
+            session=session,
+        )
+        session.commit()
+        assert inserted is False
+        row = session.get(ToolCall, "toolu_enrich")
+        assert (row.session_id, row.duration_ms) == ("enrich-session", 50)
+        record = session.get(SessionRecord, "enrich-session")
+        assert json.loads(record.tool_calls_json or "{}") == {}
+
+
 # === Round 2: a request may only claim what it could have produced ===
 
 
@@ -994,6 +1077,36 @@ def test_late_redelivery_of_an_older_request_keeps_the_correlation(ingest):
     assert _tool_row(ingest, "toolu_1").usage_id == _first
     assert _tool_row(ingest, "toolu_2").usage_id == second
     assert _session_tools(ingest) == {"bash": 1, "read": 1}
+
+
+def test_late_redelivery_in_the_same_millisecond_keeps_the_newer_request(ingest):
+    """Request order compares full event times, not times truncated to ms."""
+
+    def at_us(record: dict, ts_us: int) -> dict:
+        record["timeUnixNano"] = str(ts_us * 1000)
+        return record
+
+    first = at_us(_api_request(input_tokens=1301), T0_MS * 1000 + 100)
+    second = at_us(_api_request(input_tokens=1302), T0_MS * 1000 + 900)
+    ingest.post([first, second])
+    ingest.post([first])  # the retry of the older request lands late
+    ingest.post(
+        [
+            _record(
+                "tool_decision", T0_MS + 100, tool_name="Bash", tool_use_id="toolu_us"
+            ),
+            _record(
+                "tool_result",
+                T0_MS + 200,
+                tool_name="Bash",
+                tool_use_id="toolu_us",
+                duration_ms=100,
+            ),
+        ]
+    )
+
+    _first, newer = _usage_ids(ingest)
+    assert _tool_row(ingest, "toolu_us").usage_id == newer
 
 
 def test_duplicate_tool_ids_in_one_proxy_report_keep_the_usage_row(both_paths):
@@ -1693,3 +1806,37 @@ def test_request_id_caps_the_tools_remembered_per_request(ingest, monkeypatch):
     assert _tool_row(ingest, "toolu_c3").usage_id is None
     assert _tool_row(ingest, long_id).usage_id is None
     assert _session_tools(ingest) == {"bash": 4}
+
+
+@pytest.mark.parametrize("batched", [True, False])
+def test_request_id_same_shape_usage_never_links_another_requests_tools(
+    ingest, batched
+):
+    """Two requests with identical usage fields share one row (same-shape dedup).
+
+    The row belongs to the request that recorded it first. The other request's
+    tools stay unlinked rather than linked to a row that is not theirs, also
+    when either api_request is redelivered.
+    """
+    first = _req_api("req_shape_a", T0_MS + 1000, input_tokens=777)
+    second = _req_api("req_shape_b", T0_MS + 1500, input_tokens=777)
+    _post(
+        ingest,
+        [
+            _req_tool("tool_decision", "req_shape_a", "toolu_shape_a", T0_MS),
+            first,
+            _req_result("req_shape_a", "toolu_shape_a", T0_MS + 1100),
+            _req_tool("tool_decision", "req_shape_b", "toolu_shape_b", T0_MS + 1200),
+            second,
+            _req_result("req_shape_b", "toolu_shape_b", T0_MS + 1600),
+        ],
+        batched,
+    )
+    ingest.post([second])
+    ingest.post([first])
+    ingest.post([second])
+
+    (usage_id,) = _usage_ids(ingest)
+    assert _tool_row(ingest, "toolu_shape_a").usage_id == usage_id
+    assert _tool_row(ingest, "toolu_shape_b").usage_id is None
+    assert _session_tools(ingest) == {"bash": 2}

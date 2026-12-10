@@ -3,6 +3,9 @@ import { test } from "node:test"
 import { createPluginV2 } from "../../opencode/dist/shared/src/v2.js"
 import { release } from "../../opencode/dist/shared/src/dedupe.js"
 
+// Missing agent config: never read the real one.
+process.env.HOME = "/nonexistent-tokenage-test-home"
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 for (const incompleteFirst of [true, false]) {

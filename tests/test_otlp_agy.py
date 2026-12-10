@@ -63,7 +63,7 @@ def test_agy_usage_and_cache_pricing(otlp_module, fresh_db, monkeypatch):
         agy_record(
             model="claude-opus-5-5-medium",
             seconds=1,
-            provider="evil-provider",
+            provider="Not A Provider",  # Invalid: falls back to google.
             input_tokens="700",
             cache_read_tokens="500",
             output_tokens="80",

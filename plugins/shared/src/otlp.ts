@@ -1,8 +1,12 @@
+import { HOST_ATTRIBUTE } from "./provider.js"
+
 export type OtlpPayloadParams = {
   sessionId: string
   messageId: string
   model: string
   provider: string
+  // Never private: see provider.ts.
+  baseUrlHost?: string
   promptLength: number | null
   inputTokens: number | null
   outputTokens: number | null
@@ -35,6 +39,9 @@ export function buildOtlpPayload(
     { key: "model", value: { stringValue: params.model } },
     { key: "provider", value: { stringValue: params.provider } },
   ]
+  if (params.baseUrlHost) {
+    attrs.push({ key: HOST_ATTRIBUTE, value: { stringValue: params.baseUrlHost } })
+  }
 
   if (params.inputTokens != null) {
     attrs.push({ key: "input_token_count", value: { intValue: params.inputTokens } })

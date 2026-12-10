@@ -270,6 +270,8 @@ db:
 
 `tokenage server start` 会把 `src/config/config.example.yaml` 里缺失的默认值合并进用户配置，但不会覆盖已有值。
 
+客户端会随每条请求上报 provider；如果 agent 指向自定义 API endpoint，还会上报该 endpoint 的 host（如 `openrouter.ai`），不含路径、key 或凭证；IP 地址以及本地或内网域名只显示为 `local`。不想上报 host 时，在 `~/.tokenage/client.yaml` 设置 `report_base_url: false`，自定义 endpoint 会显示为 `custom`。该设置对所有 agent 新开的会话生效；已在运行的 Claude Code、Codex、OpenCode 或 Kilo 会话会保持原设置，直到重启为止。
+
 ## 把客户端指向 Proxy
 
 Proxy 运行在客户端服务（`tokenage client start`）里，不在服务端。它只绑定 `127.0.0.1`，配置写在 `~/.tokenage/client.yaml`（权限保持 `0600`，key 为明文）。没有 `proxy:` 段就没有 proxy。

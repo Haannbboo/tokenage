@@ -13,7 +13,9 @@ from typing import Any
 import httpx
 
 from client.auth import load_credentials
+from client.provider import report_base_url
 from client.proxy.usage import extract_usage
+from protocol.provider import CUSTOM, resolve
 from protocol.usage_report import ToolCallReport, UsageReport
 
 REPORT_TIMEOUT_SECONDS = 10.0
@@ -39,7 +41,15 @@ def build_report(
     status: int,
     effort: Any = None,
 ) -> UsageReport:
-    """Raises pydantic.ValidationError if upstream sent unusable values."""
+    """Raises pydantic.ValidationError if upstream sent unusable values.
+
+    The base URL goes out as ``https://<host>`` only, under the same rules as
+    the agents: a private host reports ``local``, and with ``report_base_url``
+    off the provider is ``custom`` with no URL.
+    """
+    resolved, host = resolve(provider, base_url, report_base_url())
+    if not (resolved == CUSTOM and host):
+        provider = resolved
     return UsageReport(
         ts=int(time.time() * 1_000_000),
         provider=provider,
@@ -51,7 +61,7 @@ def build_report(
         ttft_ms=ttft_ms,
         status=status,
         effort=effort,
-        base_url=base_url,
+        base_url=f"https://{host}" if host else None,
         tool_calls=[
             ToolCallReport(
                 tool_use_id=tc["tool_use_id"][:256],

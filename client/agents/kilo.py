@@ -21,3 +21,7 @@ def configure(project_root: str | Path, logs_endpoint: str, token: str | None = 
 
 def disable(project_root: str | Path, expected_endpoint: str | None) -> int:
     return plugin.disable(NAME, LABEL, config_path(), expected_endpoint)
+
+
+def refresh_provider(project_root: str | Path, expected_endpoint: str | None) -> bool:
+    return plugin.refresh_provider(NAME, LABEL, config_path(), expected_endpoint)

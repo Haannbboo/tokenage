@@ -15,6 +15,7 @@ from typing import Any
 
 from client.agents import DONE, FAILED, SKIPPED, write_private
 from client.agents import info as _info
+from client.provider import report_base_url
 
 # A cold `npm install` can take minutes. This bounds a hang, not slow work.
 BUILD_TIMEOUT = 300
@@ -74,6 +75,44 @@ def _is_tracker_entry(entry: object, name: str) -> bool:
     )
     normalized = str(entry_path).replace("\\", "/").rstrip("/")
     return normalized.endswith(tracker_suffixes(name))
+
+
+def _set_report_option(options: dict[str, Any]) -> bool:
+    """``reportBaseUrl: false`` only while the switch is off; absent means on.
+    True when ``options`` changed."""
+    if report_base_url():
+        if "reportBaseUrl" not in options:
+            return False
+        del options["reportBaseUrl"]
+        return True
+    if options.get("reportBaseUrl") is False:
+        return False
+    options["reportBaseUrl"] = False
+    return True
+
+
+def refresh_provider(
+    name: str, label: str, config_path: Path, expected_endpoint: str | None
+) -> bool:
+    """Rewrite the ``reportBaseUrl`` option of our entries for
+    ``expected_endpoint`` when the switch changed. Never builds; True when the
+    file was written."""
+    if not expected_endpoint or not config_path.exists():
+        return False
+    config = load_json(config_path, label)
+    changed = False
+    for entry in config.get("plugin") or ():
+        if (
+            _is_tracker_entry(entry, name)
+            and isinstance(entry, list)
+            and len(entry) >= 2
+            and isinstance(entry[1], dict)
+            and entry[1].get("endpoint") == expected_endpoint
+        ):
+            changed = _set_report_option(entry[1]) or changed
+    if changed:
+        save_json(config_path, config)
+    return changed
 
 
 def disable(name: str, label: str, config_path: Path, expected_endpoint: str | None):
@@ -216,6 +255,7 @@ def _configure(
     plugin_options: dict[str, Any] = {"endpoint": endpoint}
     if token:
         plugin_options["token"] = token
+    _set_report_option(plugin_options)
 
     # The agent loads every configured plugin. Keep one tracker build so stale
     # worktree entries cannot emit duplicate or unauthenticated telemetry.

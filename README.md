@@ -94,6 +94,8 @@ Dashboard: https://app.tokenage.dev/
 
 <sub>🔒 Holds as long as the agents' own content logging stays off, which is their default and what `tokenage login` expects. If you've turned any of it on yourself (in Claude Code, for example, `OTEL_LOG_USER_PROMPTS`, `OTEL_LOG_TOOL_DETAILS`, `OTEL_LOG_RAW_API_BODIES` or response logging; in Codex, `log_user_prompt`), the agent also sends that content: prompts, responses, tool arguments or request bodies. tokenage keeps only usage fields and drops the rest on arrival, but turn those settings off to keep that content on your machine.</sub>
 
+<sub>🌐 Each request also carries its provider and, when you point an agent at a custom API endpoint, that endpoint's host (for example `openrouter.ai`), so the dashboard can tell gateways apart. Never its path, keys or credentials, and never an IP address or a local or private name: those show as `local`. To send no host at all, set `report_base_url: false` in `~/.tokenage/client.yaml`; a custom endpoint then shows as `custom`. The change reaches every agent's new sessions; a Claude Code, Codex, OpenCode or Kilo session that is already running keeps its setting until it is restarted.</sub>
+
 ## How it works
 
 <picture>

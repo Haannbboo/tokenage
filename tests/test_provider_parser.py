@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
 
 
@@ -11,225 +8,181 @@ def provider_parser_module(load_module) -> pytest.ModuleType:
     return load_module("src.provider_parser")
 
 
-def _write_claude_settings(home: Path, base_url: str | None) -> None:
-    settings = home / ".claude" / "settings.json"
-    settings.parent.mkdir(parents=True, exist_ok=True)
-    if base_url is None:
-        settings.write_text("{}", encoding="utf-8")
-        return
-    settings.write_text(
-        json.dumps({"env": {"ANTHROPIC_BASE_URL": base_url}}), encoding="utf-8"
-    )
+@pytest.mark.parametrize(
+    "host, expected",
+    [
+        ("api.minimaxi.com", "minimax"),
+        ("api.minimax.io", "minimax"),
+        ("token-plan-sgp.xiaomimimo.com", "xiaomi"),
+        ("api.anthropic.com", "anthropic"),
+        ("openrouter.ai", "openrouter"),
+        ("api.openai.com", "openai"),
+        ("api.github.com", "github"),
+        ("my-resource.openai.azure.com", "azure"),
+        ("generativelanguage.googleapis.com", "google"),
+        ("bedrock-runtime.us-east-1.amazonaws.com", "aws"),
+        # Unknown hosts are shown as the host itself.
+        ("free.codesonline.dev", "free.codesonline.dev"),
+        ("gw.example.com", "gw.example.com"),
+    ],
+)
+def test_host_name(provider_parser_module, host, expected):
+    assert provider_parser_module.host_name(host) == expected
 
 
-def _write_codex_config(home: Path, base_url: str | None) -> None:
-    config = home / ".codex" / "config.toml"
-    config.parent.mkdir(parents=True, exist_ok=True)
-    if base_url is None:
-        config.write_text("", encoding="utf-8")
-        return
-    config.write_text(f'base_url = "{base_url}"', encoding="utf-8")
-
-
-def _write_opencode_config(home: Path, base_url: str | None) -> None:
-    config = home / ".config" / "opencode" / "opencode.json"
-    config.parent.mkdir(parents=True, exist_ok=True)
-    if base_url is None:
-        config.write_text("{}", encoding="utf-8")
-        return
-    config.write_text(
-        json.dumps({"provider": {"anthropic": {"options": {"baseURL": base_url}}}}),
-        encoding="utf-8",
-    )
+def _fields(provider, base_url=None, name=None):
+    return {
+        "provider": provider,
+        "base_url": base_url,
+        "base_url_provider": name,
+        "base_url_source": "client" if base_url else None,
+    }
 
 
 @pytest.mark.parametrize(
-    "url, expected",
+    "agent, attributes, expected",
     [
-        ("https://api.minimaxi.com/v1", "MiniMax"),
-        ("https://token-plan-sgp.xiaomimimo.com/anthropic", "Xiaomi"),
-        ("https://api.anthropic.com", "Anthropic"),
-        ("https://api.openai.com/v1", "OpenAI"),
-        ("https://api.github.com", "GitHub"),
-        ("https://my-resource.openai.azure.com", "Azure"),
-        ("https://generativelanguage.googleapis.com", "Google"),
-        ("https://bedrock-runtime.us-east-1.amazonaws.com", "AWS"),
-        ("http://localhost:8080", "local"),
-        ("http://127.0.0.1:11434", "local"),
-        ("https://unknown.com", "unknown"),
+        # Nothing sent: the agent default, no base URL.
+        ("claude", {}, _fields("anthropic")),
+        ("codex", {}, _fields("openai")),
+        ("opencode", {}, _fields("unknown")),
+        ("kilo", {}, _fields("unknown")),
+        ("agy", {}, _fields("google")),
+        ("mcode", {}, _fields("minimax")),
+        ("other", {}, _fields("unknown")),
+        # tokenage.provider wins over the bare provider; an invalid one falls
+        # back to the bare one, then to the default.
+        (
+            "opencode",
+            {"tokenage.provider": "deepseek", "provider": "openai"},
+            _fields("deepseek"),
+        ),
+        (
+            "opencode",
+            {"tokenage.provider": "Not Valid", "provider": "openai"},
+            _fields("openai"),
+        ),
+        ("agy", {"provider": "x" * 65}, _fields("google")),
+        ("agy", {"provider": 7}, _fields("google")),
+        # custom + host: named from the host.
+        (
+            "claude",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "openrouter.ai"},
+            _fields("openrouter", "https://openrouter.ai", "openrouter"),
+        ),
+        (
+            "codex",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "gw.example.com"},
+            _fields("gw.example.com", "https://gw.example.com", "gw.example.com"),
+        ),
+        # A named provider keeps its name; the host still names the base URL.
+        (
+            "opencode",
+            {"provider": "openai", "tokenage.base_url_host": "api.openai.com"},
+            _fields("openai", "https://api.openai.com", "openai"),
+        ),
+        # Switch off: provider only.
+        ("claude", {"tokenage.provider": "custom"}, _fields("custom")),
+        # Private host dropped; custom becomes local.
+        (
+            "claude",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "127.0.0.1"},
+            _fields("local"),
+        ),
+        (
+            "codex",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "1.1.1.1"},
+            _fields("local"),
+        ),
+        (
+            "agy",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "gw.corp.lan"},
+            _fields("local"),
+        ),
+        (
+            "claude",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "::1"},
+            _fields("local"),
+        ),
+        (
+            "opencode",
+            {"provider": "openai", "tokenage.base_url_host": "localhost"},
+            _fields("openai"),
+        ),
+        # Invalid host ignored.
+        (
+            "claude",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "a/b.com"},
+            _fields("custom"),
+        ),
+        ("mcode", {"tokenage.base_url_host": "x" * 254}, _fields("minimax")),
+        # Empty or malformed: dropped, provider unchanged.
+        (
+            "claude",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": ""},
+            _fields("custom"),
+        ),
+        (
+            "claude",
+            {"tokenage.provider": "custom", "tokenage.base_url_host": "{env:VAR}"},
+            _fields("custom"),
+        ),
     ],
 )
-def test_match_url_to_provider(provider_parser_module, url, expected):
-    assert provider_parser_module._match_url_to_provider(url) == expected
+def test_provider_metadata(provider_parser_module, agent, attributes, expected):
+    assert provider_parser_module.provider_metadata(agent, attributes) == expected
+
+
+GATEWAY = {"tokenage.provider": "custom", "tokenage.base_url_host": "openrouter.ai"}
 
 
 @pytest.mark.parametrize(
-    "url, expected",
+    "attributes, provider",
     [
-        ("https://free.codesonline.dev", "codesonline"),
-        ("https://vectorengine.com", "vectorengine"),
-        ("https://api.example.com/v1", "example"),
-        ("http://localhost:8080", "localhost"),
-        ("not-a-url", None),
+        # Stale carrier: what Claude itself says, no host.
+        (
+            {"tokenage.provider": "anthropic", "anthropic.custom_base_url": True},
+            "custom",
+        ),
+        ({**GATEWAY, "anthropic.custom_base_url": False}, None),
+        ({**GATEWAY, "anthropic.custom_base_url": "false"}, None),
+        ({"tokenage.provider": "local", "anthropic.custom_base_url": False}, None),
+        # Agreeing, or only one side present: kept.
+        ({**GATEWAY, "anthropic.custom_base_url": True}, "openrouter"),
+        (
+            {"tokenage.provider": "anthropic", "anthropic.custom_base_url": False},
+            "anthropic",
+        ),
+        (GATEWAY, "openrouter"),
+        ({**GATEWAY, "anthropic.custom_base_url": "maybe"}, "openrouter"),
     ],
 )
-def test_derive_provider_from_base_url(provider_parser_module, url, expected):
-    assert provider_parser_module._derive_provider_from_base_url(url) == expected
+def test_claude_cross_check(provider_parser_module, attributes, provider):
+    fields = provider_parser_module.provider_metadata("claude", attributes)
+    if provider is None:
+        assert fields == _fields("anthropic")
+    else:
+        assert fields["provider"] == provider
 
 
-class TestParseProvider:
-    def test_claude_provider(self, provider_parser_module, isolated_home: Path):
-        _write_claude_settings(isolated_home, "https://api.anthropic.com")
-        assert provider_parser_module.parse_provider("claude") == "anthropic"
-
-    def test_codex_provider(self, provider_parser_module, isolated_home: Path):
-        _write_codex_config(isolated_home, "https://api.openai.com/v1")
-        assert provider_parser_module.parse_provider("codex") == "openai"
-
-    def test_opencode_provider(self, provider_parser_module, isolated_home: Path):
-        _write_opencode_config(isolated_home, "https://api.anthropic.com")
-        assert provider_parser_module.parse_provider("opencode") == "anthropic"
-
-    def test_claude_fallback(self, provider_parser_module, isolated_home: Path):
-        _write_claude_settings(isolated_home, None)
-        assert provider_parser_module.parse_provider("claude") == "anthropic"
-
-    def test_codex_fallback(self, provider_parser_module, isolated_home: Path):
-        _write_codex_config(isolated_home, None)
-        assert provider_parser_module.parse_provider("codex") == "openai"
-
-    def test_opencode_fallback(self, provider_parser_module, isolated_home: Path):
-        _write_opencode_config(isolated_home, None)
-        assert provider_parser_module.parse_provider("opencode") == "unknown"
-
-    def test_opencode_no_config(self, provider_parser_module, isolated_home: Path):
-        assert provider_parser_module.parse_provider("opencode") == "unknown"
-
-    def test_opencode_no_cross_provider_fallback(
-        self, provider_parser_module, isolated_home: Path
-    ):
-        config = isolated_home / ".config" / "opencode" / "opencode.json"
-        config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text(
-            json.dumps(
-                {
-                    "provider": {
-                        "openai": {"options": {}},
-                        "anthropic": {
-                            "options": {"baseURL": "https://api.anthropic.com"}
-                        },
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        result = provider_parser_module.parse_opencode_base_url("openai")
-        assert result is None
-
-    def test_unknown_agent_fallback(self, provider_parser_module, isolated_home: Path):
-        assert provider_parser_module.parse_provider("unknown-agent") == "unknown"
-
-    def test_codex_unknown_url_fallback(
-        self, provider_parser_module, isolated_home: Path
-    ):
-        _write_codex_config(isolated_home, "https://unknown.example.com")
-        assert provider_parser_module.parse_provider("codex") == "example"
-
-    def test_codex_codesonline_provider(
-        self, provider_parser_module, isolated_home: Path
-    ):
-        _write_codex_config(isolated_home, "https://free.codesonline.dev")
-        assert provider_parser_module.parse_provider("codex") == "codesonline"
-
-    def test_claude_unknown_url_uses_domain_stem(
-        self, provider_parser_module, isolated_home: Path
-    ):
-        _write_claude_settings(
-            isolated_home, "https://token-plan-sgp.xiaomimimo.com/anthropic"
-        )
-        assert provider_parser_module.parse_provider("claude") == "xiaomi"
+@pytest.mark.parametrize(
+    "attributes, provider",
+    [
+        # Stale header: Codex says another provider, so custom, no host.
+        ({"tokenage.provider": "openai", "provider_name": "OpenRouter"}, "custom"),
+        ({"tokenage.provider": "openai", "provider_name": "OpenAI"}, "openai"),
+        ({**GATEWAY, "provider_name": "OpenAI"}, "openrouter"),
+        ({**GATEWAY, "provider_name": "OpenRouter"}, "openrouter"),
+    ],
+)
+def test_codex_cross_check(provider_parser_module, attributes, provider):
+    fields = provider_parser_module.provider_metadata("codex", attributes)
+    assert fields["provider"] == provider
 
 
-class TestCodexHomeOverride:
-    def test_codex_home_overrides_global(
-        self,
-        provider_parser_module,
-        isolated_home: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        _write_codex_config(isolated_home, "https://api.openai.com/v1")
-        codex_home = isolated_home / "project-codex"
-        codex_home.mkdir()
-        (codex_home / "config.toml").write_text(
-            'base_url = "https://proxy.company.com/v1"', encoding="utf-8"
-        )
-        monkeypatch.setenv("CODEX_HOME", str(codex_home))
-        assert provider_parser_module.parse_provider("codex") == "company"
-
-    def test_codex_home_without_global(
-        self,
-        provider_parser_module,
-        isolated_home: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        _write_codex_config(isolated_home, None)
-        codex_home = isolated_home / "project-codex"
-        codex_home.mkdir()
-        (codex_home / "config.toml").write_text(
-            'base_url = "https://proxy.company.com/v1"', encoding="utf-8"
-        )
-        monkeypatch.setenv("CODEX_HOME", str(codex_home))
-        assert provider_parser_module.parse_provider("codex") == "company"
-
-    def test_codex_home_not_set_uses_global(
-        self, provider_parser_module, isolated_home: Path
-    ):
-        _write_codex_config(isolated_home, "https://api.anthropic.com")
-        assert provider_parser_module.parse_provider("codex") == "anthropic"
-
-    def test_codex_home_metadata_source(
-        self,
-        provider_parser_module,
-        isolated_home: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        _write_codex_config(isolated_home, "https://api.openai.com/v1")
-        codex_home = isolated_home / "project-codex"
-        codex_home.mkdir()
-        (codex_home / "config.toml").write_text(
-            'base_url = "https://proxy.company.com/v1"', encoding="utf-8"
-        )
-        monkeypatch.setenv("CODEX_HOME", str(codex_home))
-        metadata = provider_parser_module.parse_provider_metadata("codex")
-        assert metadata.base_url == "https://proxy.company.com/v1"
-        assert metadata.source == "codex_config"
-
-    def test_codex_home_nested_model_providers(
-        self,
-        provider_parser_module,
-        isolated_home: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        _write_codex_config(isolated_home, None)
-        codex_home = isolated_home / "project-codex"
-        codex_home.mkdir()
-        (codex_home / "config.toml").write_text(
-            'model = "gpt-4.1"\n\n[model_providers.bench_target]\n'
-            'name = "Benchmark Target"\nwire_api = "responses"\n'
-            'base_url = "https://router.example.com/v1"\n',
-            encoding="utf-8",
-        )
-        monkeypatch.setenv("CODEX_HOME", str(codex_home))
-        assert provider_parser_module.parse_provider("codex") == "example"
-
-
-def test_parse_provider_metadata_returns_base_url_and_source(
-    provider_parser_module, isolated_home: Path
-):
-    _write_codex_config(isolated_home, "https://unknown.example.com")
-
-    metadata = provider_parser_module.parse_provider_metadata("codex")
-
-    assert metadata.provider == "example"
-    assert metadata.base_url == "https://unknown.example.com"
-    assert metadata.source == "codex_config"
+def test_cross_check_signals_are_per_agent(provider_parser_module):
+    # Another agent's signal never marks a record stale.
+    fields = provider_parser_module.provider_metadata(
+        "opencode", {**GATEWAY, "anthropic.custom_base_url": False}
+    )
+    assert fields["provider"] == "openrouter"

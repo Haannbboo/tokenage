@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,8 @@ from typing import Any
 from client.agents import DONE, FAILED, SKIPPED, write_private
 from client.agents import info as _info
 from client.hooks import update_session_hooks
+from client.provider import report_base_url
+from protocol.provider import HOST_ATTRIBUTE, PROVIDER_ATTRIBUTE, resolve
 
 LABEL = "Claude Code"
 
@@ -35,6 +38,62 @@ _OWNED_ENV_KEYS = (
     "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
     "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
 )
+# Merged into the user's own OTEL_RESOURCE_ATTRIBUTES: only these are ours.
+_OWNED_RESOURCE_KEYS = (PROVIDER_ATTRIBUTE, HOST_ATTRIBUTE)
+
+
+def _merge_resource_attributes(current: object, ours: dict[str, str]) -> str | None:
+    """``current`` with our keys set to ``ours`` (others removed), in place;
+    every other pair keeps its text and order. None when nothing is left."""
+    pending = dict(ours)
+    parts = []
+    for part in current.split(",") if isinstance(current, str) else ():
+        key = part.partition("=")[0].strip()
+        if key in _OWNED_RESOURCE_KEYS:
+            if key in pending:
+                parts.append(f"{key}={pending.pop(key)}")
+        elif part.strip():
+            parts.append(part)
+    parts += [f"{key}={value}" for key, value in pending.items()]
+    return ",".join(parts) or None
+
+
+def _set_resource_attributes(env: dict[str, Any], ours: dict[str, str]) -> bool:
+    """Write the merged value into ``env``; True when it changed."""
+    current = env.get("OTEL_RESOURCE_ATTRIBUTES")
+    merged = _merge_resource_attributes(current, ours)
+    if merged == current:
+        return False
+    if merged is None:
+        env.pop("OTEL_RESOURCE_ATTRIBUTES", None)
+    else:
+        env["OTEL_RESOURCE_ATTRIBUTES"] = merged
+    return True
+
+
+def _provider_attributes(env: dict[str, Any]) -> dict[str, str]:
+    url = env.get("ANTHROPIC_BASE_URL")
+    provider, host = resolve(
+        "anthropic", url if isinstance(url, str) else None, report_base_url()
+    )
+    return {PROVIDER_ATTRIBUTE: provider, **({HOST_ATTRIBUTE: host} if host else {})}
+
+
+def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:
+    """Rewrite the provider attributes when they went stale, and only while the
+    settings point at ``expected_endpoint``. True when the file was written."""
+    settings_path = Path(target).expanduser()
+    settings = load_settings(settings_path)
+    env = settings.get("env")
+    if (
+        not expected_endpoint
+        or not isinstance(env, dict)
+        or env.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") != expected_endpoint
+        or not _set_resource_attributes(env, _provider_attributes(env))
+    ):
+        return False
+    write_private(settings_path, json.dumps(settings, indent=2) + "\n")
+    return True
 
 
 def _disable(settings_path: Path, expected_endpoint: str | None) -> int:
@@ -81,6 +140,8 @@ def _disable(settings_path: Path, expected_endpoint: str | None) -> int:
             else:
                 del env["OTEL_EXPORTER_OTLP_HEADERS"]
             changed = True
+    if owned and _set_resource_attributes(env, {}):
+        changed = True
     if env:
         settings["env"] = env
     else:
@@ -120,6 +181,13 @@ def configure(target: str | Path, logs_endpoint: str, token: str | None = None) 
                 changed = True
         if not token and "OTEL_EXPORTER_OTLP_HEADERS" in env:
             del env["OTEL_EXPORTER_OTLP_HEADERS"]
+            changed = True
+        if "OTEL_RESOURCE_ATTRIBUTES" not in env and os.environ.get(
+            "OTEL_RESOURCE_ATTRIBUTES"
+        ):
+            # Settings env replaces the shell's value: keep the shell's pairs.
+            env["OTEL_RESOURCE_ATTRIBUTES"] = os.environ["OTEL_RESOURCE_ATTRIBUTES"]
+        if _set_resource_attributes(env, _provider_attributes(env)):
             changed = True
 
         if changed:

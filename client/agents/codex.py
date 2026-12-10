@@ -19,14 +19,50 @@ from client.agents import (
     write_private as _write_private,
 )
 from client.hooks import update_session_hooks
+from client.provider import report_base_url
+from protocol.provider import CUSTOM, HOST_HEADER, LOCAL, PROVIDER_HEADER, resolve
 
 LABEL = "Codex"
 
 
+def resolve_provider(parsed: dict, report: bool) -> tuple[str, str | None]:
+    """(provider, host) of the active ``model_provider``; never another
+    provider's ``base_url``."""
+    active = parsed.get("model_provider")
+    profiles = parsed.get("profiles")
+    name = parsed.get("profile")
+    profile = (
+        profiles.get(name)
+        if isinstance(profiles, dict) and isinstance(name, str)
+        else None
+    )
+    if isinstance(profile, dict) and "model_provider" in profile:
+        active = profile["model_provider"]  # The selected profile wins.
+    if not isinstance(active, str) or active == "openai":
+        url = parsed.get("openai_base_url")
+        return resolve("openai", url if isinstance(url, str) else None, report)
+    providers = parsed.get("model_providers")
+    entry = providers.get(active) if isinstance(providers, dict) else None
+    if not isinstance(entry, dict):
+        return LOCAL, None  # A Codex built-in such as oss, ollama or lmstudio.
+    url = entry.get("base_url")
+    if not isinstance(url, str) or not url:
+        return CUSTOM, None
+    return resolve("openai", url, report)
+
+
+def _provider_headers(parsed: dict, report: bool) -> dict[str, str]:
+    provider, host = resolve_provider(parsed, report)
+    return {PROVIDER_HEADER: provider, **({HOST_HEADER: host} if host else {})}
+
+
 def update_existing_otel_config(
-    content: str, endpoint: str, token: str | None = None
+    content: str, endpoint: str, token: str | None = None, *, report: bool = True
 ) -> str:
-    """Configure only the logs HTTP exporter, preserving other OTEL settings."""
+    """Configure only the logs HTTP exporter, preserving other OTEL settings.
+
+    ``report`` is the ``report_base_url`` switch for the provider headers.
+    """
     parsed = tomllib.loads(content)
     otel = parsed.get("otel", {})
     if not isinstance(otel, dict):
@@ -45,6 +81,8 @@ def update_existing_otel_config(
         headers["x-tokenage-token"] = token
     else:
         headers.pop("x-tokenage-token", None)
+    headers.pop(HOST_HEADER, None)
+    headers.update(_provider_headers(parsed, report))
     if headers:
         http["headers"] = headers
     else:
@@ -309,7 +347,9 @@ def configure(target: str | Path, logs_endpoint: str, token: str | None = None) 
             config_path.read_text(encoding="utf-8") if config_path.exists() else ""
         )
         try:
-            new_content = update_existing_otel_config(content, logs_endpoint, token)
+            new_content = update_existing_otel_config(
+                content, logs_endpoint, token, report=report_base_url()
+            )
         except (ValueError, TypeError, AttributeError):
             print(
                 "unsupported Codex HTTP exporter layout; left unchanged",
@@ -335,6 +375,40 @@ def configure(target: str | Path, logs_endpoint: str, token: str | None = None) 
             "Codex: open /hooks and review/trust the tokenage SessionStart hook once."
         )
     return DONE
+
+
+def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:
+    """Rewrite the provider headers when they went stale, and only while the
+    HTTP exporter points at ``expected_endpoint``. True when the file was written."""
+    config_path = Path(target).expanduser()
+    content = config_path.read_text(encoding="utf-8")
+    parsed = tomllib.loads(content)
+    otel = parsed.get("otel")
+    exporter = otel.get("exporter") if isinstance(otel, dict) else None
+    http = exporter.get("otlp-http") if isinstance(exporter, dict) else None
+    if not expected_endpoint or not isinstance(http, dict):
+        return False
+    if http.get("endpoint") != expected_endpoint:
+        return False
+    headers = http.get("headers")
+    headers = headers if isinstance(headers, dict) else {}
+    report = report_base_url()
+    desired = _provider_headers(parsed, report)
+    if all(
+        headers.get(key) == desired.get(key) for key in (PROVIDER_HEADER, HOST_HEADER)
+    ):
+        return False
+    token = headers.get("x-tokenage-token")
+    new_content = update_existing_otel_config(
+        content,
+        expected_endpoint,
+        token if isinstance(token, str) else None,
+        report=report,
+    )
+    if new_content == content:
+        return False
+    _write_private(config_path, new_content)
+    return True
 
 
 def disable(target: str | Path, expected_endpoint: str | None) -> int:

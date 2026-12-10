@@ -846,40 +846,45 @@ def test_extract_opencode_fields_derives_total_with_reasoning_when_missing(
     assert fields["prompt_length"] == 0
 
 
-def test_extract_opencode_fields_resolves_base_url_for_event_provider(
-    otlp_module, isolated_home: Path
+def test_provider_ignores_the_servers_own_agent_configs(
+    otlp_module, isolated_home: Path, monkeypatch
 ):
-    config_path = isolated_home / ".config" / "opencode" / "opencode.json"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(
-        json.dumps(
-            {
-                "provider": {
-                    "anthropic": {"options": {"baseURL": "https://api.anthropic.com"}},
-                    "openai": {"options": {"baseURL": "https://api.openai.com/v1"}},
-                }
-            }
+    # The server's HOME describes the operator's machine, never the user's.
+    monkeypatch.setattr(Path, "home", lambda: isolated_home)
+    monkeypatch.setenv("CODEX_HOME", str(isolated_home / ".codex"))
+    for path, content in {
+        ".config/opencode/opencode.json": json.dumps(
+            {"provider": {"openai": {"options": {"baseURL": "https://gw.example.com"}}}}
         ),
-        encoding="utf-8",
-    )
-    attrs = _attrs(
-        {
-            "provider": "openai",
-            "model": "gpt-5.4",
-            "input_token_count": 10,
-            "output_token_count": 5,
-        }
-    )
+        ".claude/settings.json": json.dumps(
+            {"env": {"ANTHROPIC_BASE_URL": "https://gw.example.com"}}
+        ),
+        ".codex/config.toml": 'openai_base_url = "https://gw.example.com"\n',
+    }.items():
+        (isolated_home / path).parent.mkdir(parents=True, exist_ok=True)
+        (isolated_home / path).write_text(content, encoding="utf-8")
     record = {"timeUnixNano": "1800000000000000000"}
+    completed = _attrs({"event.kind": "response.completed", "input_token_count": 1})
 
-    fields = otlp_module._extract_opencode_fields(
-        record, attrs, "oc-sess-1", user_id="test-user"
-    )
-
-    assert fields["provider"] == "openai"
-    assert fields["base_url"] == "https://api.openai.com/v1"
-    assert fields["base_url_provider"] == "openai"
-    assert fields["base_url_source"] == "opencode_config"
+    for fields, provider in (
+        (
+            otlp_module._extract_opencode_fields(
+                record, _attrs({"provider": "openai"}), "s", user_id="u"
+            ),
+            "openai",
+        ),
+        (otlp_module._extract_claude_fields(record, [], "s", user_id="u"), "anthropic"),
+        (
+            otlp_module._extract_codex_fields(
+                record, completed, "codex_cli_rs", user_id="u"
+            ),
+            "openai",
+        ),
+    ):
+        assert fields["provider"] == provider
+        assert fields["base_url"] is None
+        assert fields["base_url_provider"] is None
+        assert fields["base_url_source"] is None
 
 
 def test_prompt_length_tracker_records_and_consumes_matching_prompt_event(otlp_module):

@@ -70,8 +70,9 @@ def _stale(agent: str, sent: str, attributes: Mapping[str, object]) -> str | Non
         if custom is False and sent in (CUSTOM, LOCAL):
             return "anthropic"
     elif agent == "codex":
-        # Only this direction: a non-openai header with provider_name openai
-        # is an `openai_base_url` override, not a stale header.
+        # A non-openai header is a declared provider name, kept as-is;
+        # `openai` is sent only for the undeclared default, so it here
+        # with another provider_name is a stale header.
         name = attributes.get(CODEX_PROVIDER_NAME)
         if sent == "openai" and isinstance(name, str) and name.lower() != "openai":
             return CUSTOM

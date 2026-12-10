@@ -182,6 +182,19 @@ def test_claude_disable_of_another_collector_keeps_the_attributes(home):
             {"openai_base_url": "https://us.api.openai.com/v1"},
             ("custom", "us.api.openai.com"),
         ),
+        # No declared provider: the host rule on `openai_base_url`.
+        (
+            {"openai_base_url": "https://openrouter.ai/api/v1"},
+            ("custom", "openrouter.ai"),
+        ),
+        (
+            {"openai_base_url": "http://localhost:11434/v1"},
+            ("local", None),
+        ),
+        (
+            {"model_provider": "  ", "openai_base_url": "https://openrouter.ai/api/v1"},
+            ("custom", "openrouter.ai"),
+        ),
         (
             {
                 "model_provider": "openrouter",
@@ -189,22 +202,102 @@ def test_claude_disable_of_another_collector_keeps_the_attributes(home):
                     "openrouter": {"base_url": "https://openrouter.ai/api/v1"}
                 },
             },
-            ("custom", "openrouter.ai"),
+            ("openrouter", "openrouter.ai"),
         ),
         (
             {"model_provider": "gw", "model_providers": {"gw": {"name": "GW"}}},
-            ("custom", None),
+            ("gw", None),
         ),
+        # A named provider keeps its name on a private host; no host is sent.
         (
             {
                 "model_provider": "lan",
                 "model_providers": {"lan": {"base_url": "http://192.168.1.5:8000/v1"}},
             },
+            ("lan", None),
+        ),
+        (
+            {
+                "model_provider": "tokenage",
+                "model_providers": {
+                    "tokenage": {"base_url": "http://10.0.0.7:11434/v1"}
+                },
+            },
+            ("tokenage", None),
+        ),
+        (
+            {
+                "model_provider": "tsgw",
+                "model_providers": {
+                    "tsgw": {"base_url": "https://node.tail1234.ts.net/v1"}
+                },
+            },
+            ("tsgw", None),
+        ),
+        ({"model_provider": "oss"}, ("oss", None)),
+        ({"model_provider": "ollama"}, ("ollama", None)),
+        ({"model_provider": "lmstudio"}, ("lmstudio", None)),
+        (
+            {
+                "model_provider": "OpenRouter",
+                "model_providers": {
+                    "OpenRouter": {"base_url": "https://openrouter.ai/api/v1"}
+                },
+            },
+            ("openrouter", "openrouter.ai"),
+        ),
+        # "OpenAI" is not the raw built-in id: a declared name, lowercased,
+        # with the host from its own entry (not `resolve`'s custom).
+        (
+            {
+                "model_provider": "OpenAI",
+                "model_providers": {
+                    "OpenAI": {"base_url": "https://openrouter.ai/api/v1"}
+                },
+            },
+            ("openai", "openrouter.ai"),
+        ),
+        # A declared name that is an IP literal or ends in a private suffix
+        # is local; a versioned or ordinary name is kept as-is.
+        ({"model_provider": "10.0.0.7"}, ("local", None)),
+        (
+            {
+                "model_provider": "10.0.0.7",
+                "model_providers": {
+                    "10.0.0.7": {"base_url": "https://openrouter.ai/api/v1"}
+                },
+            },
             ("local", None),
         ),
-        ({"model_provider": "oss"}, ("local", None)),
-        ({"model_provider": "ollama"}, ("local", None)),
-        ({"model_provider": "lmstudio"}, ("local", None)),
+        ({"model_provider": "192.168.1.5"}, ("local", None)),
+        ({"model_provider": "::1"}, ("local", None)),
+        ({"model_provider": "gpu.tail1234.ts.net"}, ("local", None)),
+        ({"model_provider": "box.lan"}, ("local", None)),
+        ({"model_provider": "qwen2.5"}, ("qwen2.5", None)),
+        ({"model_provider": "llama3.2"}, ("llama3.2", None)),
+        ({"model_provider": "gpt-4.1"}, ("gpt-4.1", None)),
+        ({"model_provider": "deepseek-v3.2"}, ("deepseek-v3.2", None)),
+        ({"model_provider": "local-llama"}, ("local-llama", None)),
+        ({"model_provider": "localhost"}, ("localhost", None)),
+        (
+            {
+                "model_provider": "qwen2.5",
+                "model_providers": {
+                    "qwen2.5": {"base_url": "https://openrouter.ai/api/v1"}
+                },
+            },
+            ("qwen2.5", "openrouter.ai"),
+        ),
+        (
+            {
+                "model_provider": "localhost",
+                "model_providers": {
+                    "localhost": {"base_url": "https://openrouter.ai/api/v1"}
+                },
+            },
+            ("localhost", "openrouter.ai"),
+        ),
+        ({"model_provider": "Bad Name!"}, ("custom", None)),
         # Only the active provider counts, never the first base_url in the file.
         (
             {"model_providers": {"gw": {"base_url": "https://gw.example.com"}}},
@@ -217,7 +310,7 @@ def test_claude_disable_of_another_collector_keeps_the_attributes(home):
                 "model_provider": "openai",
                 "profiles": {"lan": {"model_provider": "oss"}, "x": {}},
             },
-            ("local", None),
+            ("oss", None),
         ),
         (
             {"profile": "x", "profiles": {"x": {"model": "o3"}}},
@@ -229,10 +322,21 @@ def test_codex_resolves_the_active_model_provider(config, expected):
     assert codex.resolve_provider(config, True) == expected
 
 
-def test_codex_switch_off_keeps_the_override_rule_without_a_host():
+def test_codex_switch_off_drops_only_the_host():
     config = {"openai_base_url": "https://gw.example.com/v1"}
     assert codex.resolve_provider(config, False) == ("custom", None)
+    assert codex.resolve_provider(config, True) == ("custom", "gw.example.com")
+    or_config = {"openai_base_url": "https://openrouter.ai/api/v1"}
+    assert codex.resolve_provider(or_config, False) == ("custom", None)
+    assert codex.resolve_provider(or_config, True) == ("custom", "openrouter.ai")
     assert codex.resolve_provider({}, False) == ("openai", None)
+    assert codex.resolve_provider({}, True) == ("openai", None)
+    named = {
+        "model_provider": "gw",
+        "model_providers": {"gw": {"base_url": "https://gw.example.com"}},
+    }
+    assert codex.resolve_provider(named, False) == ("gw", None)
+    assert codex.resolve_provider(named, True) == ("gw", "gw.example.com")
 
 
 def codex_config(home: Path, text: str) -> Path:
@@ -255,7 +359,7 @@ def test_codex_writes_headers_next_to_the_token_and_disable_removes_them(home):
     assert quiet(codex.configure, path, ENDPOINT, "tok") == 0
     assert codex_headers(path) == {
         "x-tokenage-token": "tok",
-        "x-tokenage-provider": "custom",
+        "x-tokenage-provider": "or",
         "x-tokenage-base-url-host": "openrouter.ai",
     }
 
@@ -263,7 +367,7 @@ def test_codex_writes_headers_next_to_the_token_and_disable_removes_them(home):
     assert quiet(codex.configure, path, ENDPOINT, "tok") == 0
     assert codex_headers(path) == {
         "x-tokenage-token": "tok",
-        "x-tokenage-provider": "custom",
+        "x-tokenage-provider": "or",
     }
 
     assert quiet(codex.disable, path, ENDPOINT) == 0

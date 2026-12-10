@@ -130,6 +130,7 @@ def resolve(
     No override: the agent's default provider, no host. A private host:
     ``local``, never the host. Otherwise ``custom``, with the host only while
     ``report_base_url`` is on; the server names the provider from the host.
+    Codex and the OpenCode/Kilo plugin report a declared name instead; Codex uses this only for its undeclared default.
     """
     if not base_url:
         return default_provider, None

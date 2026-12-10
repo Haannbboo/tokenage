@@ -3,7 +3,8 @@ import { after, test } from "node:test"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { baseUrlHost, isPrivateHost, resolveProvider, validHost } from "../../opencode/dist/shared/src/provider.js"
+import { execFileSync } from "node:child_process"
+import { baseUrlHost, isPrivateHost, providerFor, resolveProvider, validHost } from "../../opencode/dist/shared/src/provider.js"
 import { createPlugin } from "../../opencode/dist/shared/src/plugin.js"
 import { createPluginV2 } from "../../opencode/dist/shared/src/v2.js"
 import { release } from "../../opencode/dist/shared/src/dedupe.js"
@@ -76,9 +77,11 @@ const config = {
   provider: {
     anthropic: { models: {} },
     openrouter: { options: { baseURL: "https://openrouter.ai/api/v1" } },
+    "qwen2.5": { options: { baseURL: "https://openrouter.ai/api/v1" } },
     "corp-gw": { npm: "@ai-sdk/openai-compatible", name: "Corp", options: { baseUrl: "https://gw.example.com/v1" } },
     named: { name: "Named only" },
     lan: { options: { baseURL: "http://192.168.1.5:11434/v1" } },
+    tsnet: { options: { baseURL: "https://node.tail1234.ts.net/v1" } },
     publicIp: { options: { baseURL: "https://8.8.8.8/v1" } },
     publicV6: { options: { baseURL: "https://[::ffff:8.8.8.8]/v1" } },
     hexIp: { options: { baseURL: "http://0x7f.0.0.0x1:11434/v1" } },
@@ -89,29 +92,47 @@ const config = {
   },
 }
 
-test("reporting on: id kept, public host sent, private host is local", () => {
+test("reporting on: id kept, public host sent, private host never sent", () => {
   assert.deepEqual(resolveProvider("anthropic", true, config), { provider: "anthropic" })
   assert.deepEqual(resolveProvider("OpenRouter", true, config), { provider: "openrouter" })
   assert.deepEqual(resolveProvider("openrouter", true, config), { provider: "openrouter", host: "openrouter.ai" })
   assert.deepEqual(resolveProvider("corp-gw", true, config), { provider: "corp-gw", host: "gw.example.com" })
   assert.deepEqual(resolveProvider("v2native", true, config), { provider: "v2native", host: "llm.example.org" })
-  assert.deepEqual(resolveProvider("lan", true, config), { provider: "local" })
-  assert.deepEqual(resolveProvider("publicIp", true, config), { provider: "local" })
-  assert.deepEqual(resolveProvider("publicV6", true, config), { provider: "local" })
-  assert.deepEqual(resolveProvider("hexIp", true, config), { provider: "local" })
-  assert.deepEqual(resolveProvider("nipIo", true, config), { provider: "local" })
-  // A base URL with no usable host is still an override, as in Python.
-  assert.deepEqual(resolveProvider("odd", true, config), { provider: "custom" })
-  assert.deepEqual(resolveProvider("templated", true, config), { provider: "custom" })
+  assert.deepEqual(resolveProvider("lan", true, config), { provider: "lan" })
+  assert.deepEqual(resolveProvider("tsnet", true, config), { provider: "tsnet" })
+  assert.deepEqual(resolveProvider("publicIp", true, config), { provider: "publicip" })
+  assert.deepEqual(resolveProvider("publicV6", true, config), { provider: "publicv6" })
+  assert.deepEqual(resolveProvider("hexIp", true, config), { provider: "hexip" })
+  assert.deepEqual(resolveProvider("nipIo", true, config), { provider: "nipio" })
+  // No usable host: the name still stands, just no host.
+  assert.deepEqual(resolveProvider("odd", true, config), { provider: "odd" })
+  assert.deepEqual(resolveProvider("templated", true, config), { provider: "templated" })
+  // A declared name that is an IP literal or ends in a private suffix is
+  // local; a versioned or ordinary name is kept as-is.
+  assert.deepEqual(resolveProvider("10.0.0.7", true, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("192.168.1.5", true, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("::1", true, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("gpu.tail1234.ts.net", true, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("box.lan", true, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("qwen2.5", true, config), { provider: "qwen2.5", host: "openrouter.ai" })
+  assert.deepEqual(resolveProvider("llama3.2", true, config), { provider: "llama3.2" })
+  assert.deepEqual(resolveProvider("gpt-4.1", true, config), { provider: "gpt-4.1" })
+  assert.deepEqual(resolveProvider("deepseek-v3.2", true, config), { provider: "deepseek-v3.2" })
+  assert.deepEqual(resolveProvider("localhost", true, config), { provider: "localhost" })
+  assert.deepEqual(resolveProvider("tokenage", true, config), { provider: "tokenage" })
+  assert.deepEqual(resolveProvider("local-llama", true, config), { provider: "local-llama" })
 })
 
-test("reporting off: no host, built-in id kept, user-defined or overridden is custom", () => {
+test("reporting off: no host, id kept whether built-in, user-defined or overridden", () => {
   assert.deepEqual(resolveProvider("anthropic", false, config), { provider: "anthropic" })
   assert.deepEqual(resolveProvider("deepseek", false, config), { provider: "deepseek" })
   for (const id of ["openrouter", "corp-gw", "named", "v2native", "odd"]) {
-    assert.deepEqual(resolveProvider(id, false, config), { provider: "custom" }, id)
+    assert.deepEqual(resolveProvider(id, false, config), { provider: id }, id)
   }
-  assert.deepEqual(resolveProvider("lan", false, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("lan", false, config), { provider: "lan" })
+  assert.deepEqual(resolveProvider("tsnet", false, config), { provider: "tsnet" })
+  assert.deepEqual(resolveProvider("192.168.1.5", false, config), { provider: "local" })
+  assert.deepEqual(resolveProvider("openrouter", false, config), { provider: "openrouter" })
 })
 
 test("invalid or missing id, missing config", () => {
@@ -187,11 +208,27 @@ for (const agent of ["opencode", "kilo"]) {
     test(`${agent} ${name} sends provider and host from the agent config`, async () => {
       await withHome(agent, config)
       assert.deepEqual(await message(agent, {}, "openrouter"), ["openrouter", "openrouter.ai"])
-      assert.deepEqual(await message(agent, {}, "lan"), ["local", undefined])
-      assert.deepEqual(await message(agent, { reportBaseUrl: false }, "openrouter"), ["custom", undefined])
+      assert.deepEqual(await message(agent, {}, "lan"), ["lan", undefined])
+      assert.deepEqual(await message(agent, {}, "tsnet"), ["tsnet", undefined])
+      assert.deepEqual(await message(agent, { reportBaseUrl: false }, "openrouter"), ["openrouter", undefined])
       assert.deepEqual(await message(agent, { reportBaseUrl: false }, "anthropic"), ["anthropic", undefined])
       await withHome(agent, undefined)
       assert.deepEqual(await message(agent, {}, "openrouter"), ["openrouter", undefined])
     })
   }
 }
+
+test("reportBaseUrl false does not read the agent config", async () => {
+  const home = await mkdtemp(join(root, "home-"))
+  process.env.HOME = home
+  await mkdir(join(home, ".config", "opencode"), { recursive: true })
+  const fifo = join(home, ".config", "opencode", "opencode.json")
+  execFileSync("mkfifo", [fifo])
+  const pending = providerFor("opencode", "openrouter", false)
+  const result = await Promise.race([pending, sleep(300).then(() => "blocked")])
+  if (result === "blocked") {
+    await writeFile(fifo, "") // Unblock a reader, then fail below.
+    await pending
+  }
+  assert.deepEqual(result, { provider: "openrouter" })
+})

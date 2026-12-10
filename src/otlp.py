@@ -1378,7 +1378,7 @@ def _parse_log_record(
         conv_id = _attr(attrs, "conversation.id")
         provider_name = _attr(attrs, CODEX_PROVIDER_NAME)
         if conv_id and isinstance(provider_name, str):
-            _codex_provider_names[_scoped_id(conv_id, user_id)] = provider_name
+            _codex_provider_names[scoped_id(conv_id, user_id)] = provider_name
     elif (
         event_name == "codex.websocket_request" and service_name in CODEX_SERVICE_NAMES
     ):

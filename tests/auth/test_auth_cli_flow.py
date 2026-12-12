@@ -133,11 +133,18 @@ def test_code_page_has_copy_button_and_status():
     assert _code_from_page(page) == "ABCD-EFGH-JKLM"
     assert 'id="copy-button"' in page
     assert 'id="copy-status"' in page
+    assert 'role="status"' in page
     assert 'aria-live="polite"' in page
 
 
+def _assert_not_frameable(response):
+    """Every CLI login page must refuse to be framed (clickjacking guard)."""
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+
+
 def test_cli_pages_are_not_frameable(api_module, fresh_db):
-    """Clickjacking guard: the confirm and code pages refuse to be framed."""
+    """Clickjacking guard: the confirm, code and error pages refuse framing."""
     client = TestClient(api_module.app)
     params = _start_params()
     for page in (
@@ -145,8 +152,42 @@ def test_cli_pages_are_not_frameable(api_module, fresh_db):
         client.post("/auth/cli/start", data=params),
     ):
         assert page.status_code == 200
-        assert page.headers["x-frame-options"] == "DENY"
-        assert page.headers["content-security-policy"] == "frame-ancestors 'none'"
+        _assert_not_frameable(page)
+    _assert_not_frameable(_routes_module()._cli_error_page("boom"))
+
+
+@pytest.mark.parametrize("outcome", ["code", "error"])
+def test_google_callback_cli_pages_are_not_frameable(
+    api_module, monkeypatch, fresh_db, outcome
+):
+    """The hosted path renders both pages through the Google callback."""
+    _enable_auth(monkeypatch)
+    _mock_google_flow(api_module, monkeypatch)
+    client = TestClient(api_module.app)
+    _, challenge = _pkce_pair()
+    start = client.get(
+        "/auth/cli/start",
+        params={"code_challenge": challenge, "device_name": "myhost"},
+        follow_redirects=False,
+    )
+    assert start.status_code == 302
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+
+    if outcome == "code":
+        callback = client.get(
+            f"/auth/google/callback?code=the-code&state={state}", follow_redirects=False
+        )
+        assert callback.status_code == 200
+        assert _code_from_page(callback.text)
+    else:
+        callback = client.get(
+            f"/auth/google/callback?error=access_denied&state={state}",
+            follow_redirects=False,
+        )
+        assert callback.status_code == 400
+        assert "CLI login failed" in callback.text
+    assert callback.headers["cache-control"] == "no-store"
+    _assert_not_frameable(callback)
 
 
 def _token_rows(fresh_db):

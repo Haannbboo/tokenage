@@ -698,10 +698,11 @@ def _mint_cli_code(
 
 
 # The CLI login pages are server-rendered, so they cannot use the dashboard's
-# bundle. These tokens mirror frontend/src/index.css (:root and
-# [data-theme="dark"]) and the login-gate card in frontend/src/App.css, and the
-# logo is the mark from frontend/public/favicon.svg inlined, so the pages stay
-# self-contained even when the dashboard was never built.
+# bundle. These tokens mirror frontend/src/index.css (:root and the dark
+# palette), and the logo is the mark from frontend/public/favicon.svg inlined,
+# so the pages stay self-contained even when the dashboard was never built.
+# They follow the OS setting through prefers-color-scheme: the dashboard's
+# explicit theme toggle cannot reach a page the dashboard does not serve.
 _CLI_PAGE_CSS = """
 :root {
   color-scheme: light;
@@ -771,10 +772,11 @@ body {
   border: 1px solid var(--border-color);
   border-radius: var(--r-md);
   text-align: center;
+  overflow-wrap: anywhere;
 }
 .logo { display: block; width: 32px; height: 32px; margin: 0 auto; }
 h2 { font-size: 16px; font-weight: 600; color: var(--text-primary); }
-p { color: var(--text-muted); line-height: 1.5; }
+p { color: var(--text-secondary); line-height: 1.5; }
 b { color: var(--text-primary); font-weight: 600; }
 p code {
   padding: 1px 4px;
@@ -839,7 +841,6 @@ button {
   gap: 12px;
   margin-top: 6px;
 }
-.actions input[type="hidden"] { display: none; }
 .actions a { color: var(--text-muted); font-size: 12px; text-decoration: none; }
 .actions a:hover { color: var(--text-primary); }
 """
@@ -928,38 +929,65 @@ function setFeedback(label, status, autoClear) {{
   }}
 }}
 
-// The single fallback: leave the code selected and ask for a manual copy.
-function manualCopy() {{
+// Select the code without announcing anything: the legacy copy needs a
+// selection, and so does a manual Ctrl+C / Cmd+C. Returns the selection.
+function selectCode() {{
+  var selection = window.getSelection();
+  if (!selection) {{
+    return null;
+  }}
   var range = document.createRange();
   range.selectNodeContents(document.getElementById('cli-code'));
-  var selection = window.getSelection();
   selection.removeAllRanges();
   selection.addRange(range);
-  setFeedback('Copy', 'Code selected. Copy it manually.', false);
+  return selection;
 }}
 
-function copyCode() {{
-  var text = document.getElementById('cli-code').textContent;
-  if (navigator.clipboard && navigator.clipboard.writeText) {{
-    // A rejection settles after the click, where execCommand('copy') is
-    // refused for lack of a user gesture: go straight to the manual path.
-    navigator.clipboard.writeText(text).then(function () {{
-      setFeedback('Copied', 'Code copied to the clipboard.', true);
-    }}, manualCopy);
-    return;
-  }}
-  // No Clipboard API (plain HTTP): this click's user gesture still authorises
-  // the legacy copy, and the selection manualCopy() made stays if it fails.
-  manualCopy();
+// The legacy copy. It reports nothing itself: a success drops the selection,
+// a failure leaves the code selected for the manual hint.
+function legacyCopy() {{
+  var selection = selectCode();
   var copied = false;
   try {{
     copied = document.execCommand('copy');
   }} catch (err) {{
     copied = false;
   }}
-  if (copied) {{
-    setFeedback('Copied', 'Code copied to the clipboard.', true);
+  if (copied && selection) {{
+    selection.removeAllRanges();
   }}
+  return copied;
+}}
+
+// The last resort: keep the code selected and ask for a manual copy.
+function manualCopy() {{
+  selectCode();
+  setFeedback('Copy', 'Code selected. Press Ctrl+C / Cmd+C, or copy it manually.', false);
+}}
+
+// Announce the outcome of a legacy copy, or of the manual fallback.
+function copyWithFallback() {{
+  if (legacyCopy()) {{
+    setFeedback('Copied', 'Code copied to the clipboard.', true);
+  }} else {{
+    manualCopy();
+  }}
+}}
+
+function copyCode() {{
+  var text = document.getElementById('cli-code').textContent;
+  if (navigator.clipboard && navigator.clipboard.writeText) {{
+    // A rejection settles a moment after the click, but browsers keep the
+    // click's user activation for a few seconds, so the legacy copy usually
+    // still works; only when it fails does the manual hint appear.
+    navigator.clipboard.writeText(text).then(function () {{
+      setFeedback('Copied', 'Code copied to the clipboard.', true);
+    }}, copyWithFallback);
+    return;
+  }}
+  // No Clipboard API (plain HTTP): this click's user gesture authorises the
+  // legacy copy directly.
+  copyWithFallback();
 }}
 </script>""",
     )

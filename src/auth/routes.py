@@ -42,6 +42,13 @@ logger = logging.getLogger(__name__)
 SESSION_COOKIE_NAME = "tokenage_session"
 OAUTH_STATE_COOKIE_NAME = "tokenage_oauth_state"
 _NO_STORE = {"Cache-Control": "no-store"}
+# The CLI login pages must never be framed: a framed Approve or Copy click
+# would let another site drive the login (clickjacking).
+_CLI_PAGE_HEADERS = {
+    **_NO_STORE,
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+}
 
 router = APIRouter()
 
@@ -416,25 +423,50 @@ async def auth_google_callback(request: Request):
         request.cookies.get(OAUTH_STATE_COOKIE_NAME), state
     )
     if data is None:
+        if state.startswith("cli."):
+            return _cli_error_page(
+                "This login link expired or was replaced by a newer login.",
+                clear_state=False,
+            )
         return _frontend_redirect(auth_error="invalid_state")
     origin = data.get("origin")
+    is_cli = isinstance(data.get("cli"), dict)
+
+    def fail(auth_error: str, reason: str) -> Response:
+        # A CLI login in a browser that already holds a web session would
+        # land on the dashboard, where the SPA drops ?auth_error= silently.
+        if is_cli:
+            return _cli_error_page(reason)
+        return _frontend_redirect(origin, auth_error=auth_error)
+
     if request.query_params.get("error") or not request.query_params.get("code"):
-        return _frontend_redirect(origin, auth_error="oauth_failed")
+        reason = (
+            "Google sign-in was cancelled or denied."
+            if request.query_params.get("error") == "access_denied"
+            else "Google sign-in failed."
+        )
+        return fail("oauth_failed", reason)
     code = request.query_params["code"]
     try:
         token = await auth_google.exchange_code(data["redirect_uri"], code)
         claims = await auth_google.verify_id_token(token, data["nonce"])
     except auth_google.OAuthFlowError:
         logger.exception("Google OAuth callback failed")
-        return _frontend_redirect(origin, auth_error="oauth_failed")
+        return fail("oauth_failed", "Google sign-in failed.")
     if claims.get("email_verified") is not True:
-        return _frontend_redirect(origin, auth_error="email_unverified")
+        return fail(
+            "email_unverified", "Google did not return a verified email address."
+        )
     email = str(claims.get("email", "")).strip().lower()
     if not email:
-        return _frontend_redirect(origin, auth_error="email_unverified")
+        return fail(
+            "email_unverified", "Google did not return a verified email address."
+        )
     if not google_email_allowed(email):
         # No user/token row is created for a rejected email.
-        return _frontend_redirect(origin, auth_error="not_allowlisted")
+        return fail(
+            "not_allowlisted", "That Google account is not allowed to use this server."
+        )
     picture = claims.get("picture")
     if not isinstance(picture, str) or len(picture) > 2048:
         picture = None
@@ -456,14 +488,27 @@ async def auth_google_callback(request: Request):
         user = get_or_create_user(email)
         # Same per-user budget as POST /auth/cli/start: one account must not
         # fill the pending-code namespace through the Google flow.
-        await asyncio.to_thread(check_cli_approve_rate_limit, user.id)
+        try:
+            await asyncio.to_thread(check_cli_approve_rate_limit, user.id)
+        except HTTPException as exc:
+            if exc.status_code != 429:
+                raise
+            page = _cli_error_page(
+                "Too many login attempts. Wait a minute first.",
+                status_code=429,
+            )
+            if exc.headers and "Retry-After" in exc.headers:
+                page.headers["Retry-After"] = exc.headers["Retry-After"]
+            return page
         update_user_name(user.id, str(claims.get("name") or "").strip() or None)
         update_user_picture(user.id, picture)
         device = _sanitize_device_name(str(cli_flow.get("device_name") or ""))
         code = await asyncio.to_thread(
             _mint_cli_code, user, device, str(cli_flow.get("code_challenge") or "")
         )
-        code_response = HTMLResponse(_code_page(code, device), headers=_NO_STORE)
+        code_response = HTMLResponse(
+            _code_page(code, device, email), headers=_CLI_PAGE_HEADERS
+        )
         # Not a _frontend_redirect, so clear the state cookie here: this
         # browser cannot replay the callback.
         code_response.delete_cookie(OAUTH_STATE_COOKIE_NAME)
@@ -572,8 +617,10 @@ def auth_devices_revoke(
 # and the user pastes it into the terminal — one flow for local, SSH, and
 # cross-device (phone-browser) logins. The code is PKCE S256-bound to the
 # CLI's code_challenge and redeemed at /auth/cli/exchange with the
-# verifier. A browser that already has a web session approves on a confirm
-# page instead of redoing Google.
+# verifier. Under non-Google providers a browser that already resolves to a
+# user approves on a confirm page; under Google the flow always goes to
+# Google with prompt=select_account so a different account can be picked,
+# and the CLI callback mints no web session (the existing one is untouched).
 
 _CODE_CHALLENGE_RE = re.compile(r"[A-Za-z0-9\-_]{43,128}")
 _DEFAULT_DEVICE_NAME = "cli-device"
@@ -650,48 +697,300 @@ def _mint_cli_code(
     return code
 
 
+# The CLI login pages are server-rendered, so they cannot use the dashboard's
+# bundle. These tokens mirror frontend/src/index.css (:root and the dark
+# palette), and the logo is the mark from frontend/public/favicon.svg inlined,
+# so the pages stay self-contained even when the dashboard was never built.
+# They follow the OS setting through prefers-color-scheme: the dashboard's
+# explicit theme toggle cannot reach a page the dashboard does not serve.
+_CLI_PAGE_CSS = """
+:root {
+  color-scheme: light;
+  --main-bg: #fafafa;
+  --card-bg: #ffffff;
+  --border-color: #e5e5e5;
+  --border-strong: #d4d4d4;
+  --surface-sunken: #f5f5f5;
+  --text-primary: #171717;
+  --text-secondary: #525252;
+  --text-muted: #8a8a8a;
+  --badge-error-bg: #fdf2f2;
+  --badge-error-text: #a23b3b;
+  --badge-warn-bg: #fbf5e9;
+  --badge-warn-text: #8a6620;
+  --btn-primary-bg: #171717;
+  --btn-primary-fg: #ffffff;
+  --color-green: oklch(0.55 0.150 152);
+  --r-sm: 4px;
+  --r-md: 6px;
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'PingFang SC',
+    'Microsoft YaHei', sans-serif;
+  --font-mono: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --main-bg: #111111;
+    --card-bg: #161616;
+    --border-color: #262626;
+    --border-strong: #333333;
+    --surface-sunken: #1c1c1c;
+    --text-primary: #ededed;
+    --text-secondary: #a3a3a3;
+    --text-muted: #737373;
+    --badge-error-bg: rgba(239, 128, 128, 0.12);
+    --badge-error-text: #e59a9a;
+    --badge-warn-bg: rgba(200, 168, 108, 0.12);
+    --badge-warn-text: #c8a86c;
+    --btn-primary-bg: #ededed;
+    --btn-primary-fg: #111111;
+    --color-green: oklch(0.78 0.165 152);
+  }
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--main-bg);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+.card {
+  width: 100%;
+  max-width: 400px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 32px;
+  background: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: var(--r-md);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.logo { display: block; width: 32px; height: 32px; margin: 0 auto; }
+h2 { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+p { color: var(--text-secondary); line-height: 1.5; }
+b { color: var(--text-primary); font-weight: 600; }
+p code {
+  padding: 1px 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+  background: var(--surface-sunken);
+  border-radius: var(--r-sm);
+}
+#cli-code {
+  display: inline-block;
+  padding: 10px 14px;
+  font-family: var(--font-mono);
+  font-size: 1.75rem;
+  letter-spacing: 0.12em;
+  color: var(--text-primary);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-color);
+  border-radius: var(--r-md);
+}
+button {
+  font: inherit;
+  cursor: pointer;
+  border: none;
+  background: none;
+  color: inherit;
+}
+.btn-primary {
+  padding: 6px 14px;
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  border: 1px solid var(--btn-primary-bg);
+  border-radius: var(--r-md);
+  font-size: 12px;
+  font-weight: 500;
+}
+.btn-primary:hover { opacity: 0.88; }
+:focus-visible { outline: 2px solid var(--color-green); outline-offset: 2px; }
+#copy-status { color: var(--text-secondary); font-size: 12px; }
+.warn {
+  padding: 10px 14px;
+  background: var(--badge-warn-bg);
+  color: var(--badge-warn-text);
+  border-radius: var(--r-md);
+  font-size: 12px;
+  text-align: left;
+}
+.error {
+  padding: 10px 14px;
+  background: var(--badge-error-bg);
+  color: var(--badge-error-text);
+  border-radius: var(--r-md);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+}
+.warn b { color: inherit; }
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 6px;
+}
+.actions a { color: var(--text-muted); font-size: 12px; text-decoration: none; }
+.actions a:hover { color: var(--text-primary); }
+"""
+
+_CLI_PAGE_LOGO = """<svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+<defs><linearGradient id="g" x1="10" x2="54" y1="8" y2="56" gradientUnits="userSpaceOnUse">
+<stop stop-color="#1456f0"/><stop offset=".55" stop-color="#3daeff"/><stop offset="1" stop-color="#ea5ec1"/>
+</linearGradient></defs>
+<rect width="64" height="64" fill="#181e25" rx="18"/>
+<path fill="url(#g)" d="M16 17h32v8H36v22h-8V25H16v-8Z"/>
+<circle cx="46" cy="18" r="5" fill="#fff" fill-opacity=".86"/>
+</svg>"""
+
+
+def _cli_page(title: str, body: str) -> str:
+    """Wrap a CLI login page body in the shared dashboard-style shell."""
+    return (
+        "<!doctype html>\n"
+        '<html lang="en"><head><meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{html.escape(title)}</title>\n"
+        f"<style>{_CLI_PAGE_CSS}</style></head>\n"
+        f'<body><main class="card">{_CLI_PAGE_LOGO}\n{body}\n</main></body></html>'
+    )
+
+
 def _confirm_page(user: User, device_name: str, code_challenge: str) -> str:
-    return f"""<!doctype html>
-<html><head><title>tokenage CLI login</title></head>
-<body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto;">
-<h2>CLI login request</h2>
+    return _cli_page(
+        "tokenage CLI login",
+        f"""<h2>CLI login request</h2>
 <p>A CLI on device <b>{html.escape(device_name)}</b> is requesting access to
 tokenage as <b>{html.escape(user.email)}</b>.</p>
-<p><b>Only approve logins you started in a terminal you are looking at.</b></p>
-<form method="post" action="/auth/cli/start">
+<p class="warn"><b>Only approve logins you started in a terminal you are looking at.</b></p>
+<form method="post" action="/auth/cli/start" class="actions">
 <input type="hidden" name="code_challenge" value="{html.escape(code_challenge, quote=True)}">
 <input type="hidden" name="device_name" value="{html.escape(device_name, quote=True)}">
-<button type="submit">Approve</button>
-<a href="/" style="margin-left: 1rem;">Cancel</a>
-</form>
-</body></html>"""
+<button type="submit" class="btn-primary">Approve</button>
+<a href="/">Cancel</a>
+</form>""",
+    )
 
 
-def _code_page(code: str, device_name: str) -> str:
-    return f"""<!doctype html>
-<html><head><title>tokenage CLI login</title></head>
-<body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto;">
-<h2>CLI login code</h2>
+def _cli_error_page(
+    reason: str, *, status_code: int = 400, clear_state: bool = True
+) -> HTMLResponse:
+    response = HTMLResponse(
+        _cli_page(
+            "tokenage CLI login",
+            f"""<h2>CLI login failed</h2>
+<p class="error">{html.escape(reason)}</p>
+<p>Run <code>tokenage login</code> again to try again.</p>""",
+        ),
+        status_code=status_code,
+        headers=_CLI_PAGE_HEADERS,
+    )
+    if clear_state:
+        response.delete_cookie(OAUTH_STATE_COOKIE_NAME)
+    return response
+
+
+def _code_page(code: str, device_name: str, email: str) -> str:
+    return _cli_page(
+        "tokenage CLI login",
+        f"""<h2>CLI login code</h2>
 <p>Paste this code into your terminal
+for <b>{html.escape(email)}</b>
 (device <b>{html.escape(device_name)}</b>):</p>
-<code id="cli-code" style="font-size: 2rem; letter-spacing: 0.15em;">{html.escape(code)}</code>
-<p><button type="button" onclick="copyCode()">Copy</button></p>
-<p>If you did not start this login in a terminal, close this page.</p>
+<p><code id="cli-code">{html.escape(code)}</code></p>
+<p><button type="button" id="copy-button" class="btn-primary" onclick="copyCode()">Copy</button>
+<span id="copy-status" role="status" aria-live="polite"></span></p>
+<p class="warn"><b>Only paste this code into a terminal you are looking at.</b> Never give it to anyone else; if you did not start this login, close this page.</p>
 <script>
-function copyCode() {{
-  var el = document.getElementById('cli-code');
-  var text = el.textContent;
-  if (navigator.clipboard) {{
-    navigator.clipboard.writeText(text);
-  }} else {{
-    var range = document.createRange();
-    range.selectNode(el);
-    getSelection().removeAllRanges();
-    getSelection().addRange(range);
+var resetTimer = null;
+
+// The only feedback writer: it always cancels the pending reset first, so an
+// older timer can never wipe a newer message.
+function setFeedback(label, status, autoClear) {{
+  clearTimeout(resetTimer);
+  resetTimer = null;
+  document.getElementById('copy-button').textContent = label;
+  document.getElementById('copy-status').textContent = status;
+  if (autoClear) {{
+    resetTimer = setTimeout(function () {{
+      setFeedback('Copy', '', false);
+    }}, 2000);
   }}
 }}
-</script>
-</body></html>"""
+
+// Select the code without announcing anything: the legacy copy needs a
+// selection, and so does a manual Ctrl+C / Cmd+C. Returns the selection.
+function selectCode() {{
+  var selection = window.getSelection();
+  if (!selection) {{
+    return null;
+  }}
+  var range = document.createRange();
+  range.selectNodeContents(document.getElementById('cli-code'));
+  selection.removeAllRanges();
+  selection.addRange(range);
+  return selection;
+}}
+
+// The legacy copy. It reports nothing itself: a success drops the selection,
+// a failure leaves the code selected for the manual hint.
+function legacyCopy() {{
+  var selection = selectCode();
+  var copied = false;
+  try {{
+    copied = document.execCommand('copy');
+  }} catch (err) {{
+    copied = false;
+  }}
+  if (copied && selection) {{
+    selection.removeAllRanges();
+  }}
+  return copied;
+}}
+
+// The last resort: keep the code selected and ask for a manual copy.
+function manualCopy() {{
+  selectCode();
+  setFeedback('Copy', 'Code selected. Press Ctrl+C / Cmd+C, or copy it manually.', false);
+}}
+
+// Announce the outcome of a legacy copy, or of the manual fallback.
+function copyWithFallback() {{
+  if (legacyCopy()) {{
+    setFeedback('Copied', 'Code copied to the clipboard.', true);
+  }} else {{
+    manualCopy();
+  }}
+}}
+
+function copyCode() {{
+  var text = document.getElementById('cli-code').textContent;
+  if (navigator.clipboard && navigator.clipboard.writeText) {{
+    // A rejection settles a moment after the click, but browsers keep the
+    // click's user activation for a few seconds, so the legacy copy usually
+    // still works; only when it fails does the manual hint appear.
+    navigator.clipboard.writeText(text).then(function () {{
+      setFeedback('Copied', 'Code copied to the clipboard.', true);
+    }}, copyWithFallback);
+    return;
+  }}
+  // No Clipboard API (plain HTTP): this click's user gesture authorises the
+  // legacy copy directly.
+  copyWithFallback();
+}}
+</script>""",
+    )
 
 
 @router.get("/auth/cli/start")
@@ -700,15 +999,16 @@ async def auth_cli_start(
     code_challenge: str | None = None,
     device_name: str | None = None,
 ):
-    """Start the CLI login: confirm page for a resolved user (session token or
-    local loopback owner); Google for anyone else under the google provider."""
+    """Start the CLI login: confirm page for a resolved user under non-Google
+    providers; under Google always the Google flow (account chooser), even
+    when this browser already holds a web session for another account."""
     challenge, device = _validate_cli_start_params(code_challenge, device_name)
-    resolved = _resolve_request_user(request)
-    if resolved is not None:
-        return HTMLResponse(
-            _confirm_page(resolved[0], device, challenge), headers=_NO_STORE
-        )
     if auth_provider() != "google":
+        resolved = _resolve_request_user(request)
+        if resolved is not None:
+            return HTMLResponse(
+                _confirm_page(resolved[0], device, challenge), headers=_CLI_PAGE_HEADERS
+            )
         raise HTTPException(
             status_code=401,
             detail="login required: run `tokenage server login-link` on the server",
@@ -716,11 +1016,13 @@ async def auth_cli_start(
     await asyncio.to_thread(check_signin_rate_limit, request)
     if auth_google.google_credentials() is None:
         raise HTTPException(status_code=503, detail="google oauth not configured")
-    state = secrets.token_urlsafe(24)
+    state = "cli." + secrets.token_urlsafe(24)
     nonce = secrets.token_urlsafe(24)
     redirect_uri = _google_redirect_uri()
     try:
-        url = await auth_google.build_authorize_url(redirect_uri, state, nonce)
+        url = await auth_google.build_authorize_url(
+            redirect_uri, state, nonce, prompt="select_account"
+        )
     except auth_google.OAuthFlowError:
         logger.exception("Failed to build Google authorize URL")
         raise HTTPException(status_code=503, detail="google oauth not configured")
@@ -761,7 +1063,9 @@ def auth_cli_start_approve(
         raise HTTPException(status_code=401, detail="login required")
     check_cli_approve_rate_limit(resolved[0].id)
     code = _mint_cli_code(resolved[0], device, challenge, resolved[1])
-    return HTMLResponse(_code_page(code, device), headers=_NO_STORE)
+    return HTMLResponse(
+        _code_page(code, device, resolved[0].email), headers=_CLI_PAGE_HEADERS
+    )
 
 
 @router.post("/auth/cli/exchange")

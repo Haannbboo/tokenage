@@ -79,11 +79,12 @@ def _mock_google_flow(
 
 
 def _mock_authorize_url(api_module, monkeypatch):
-    async def fake_build(redirect_uri, state, nonce):
-        return (
+    async def fake_build(redirect_uri, state, nonce, prompt=None):
+        url = (
             f"https://accounts.google.com/o/oauth2/v2/auth?"
             f"redirect_uri={redirect_uri}&state={state}&nonce={nonce}"
         )
+        return f"{url}&prompt={prompt}" if prompt else url
 
     monkeypatch.setattr(_routes_module().auth_google, "build_authorize_url", fake_build)
 
@@ -97,6 +98,9 @@ def _start_login(api_module, monkeypatch, client):
     location = response.headers["location"]
     assert location.startswith("https://accounts.google.com/o/oauth2/v2/auth")
     query = parse_qs(urlparse(location).query)
+    # Web login sends no prompt (only the CLI Google flow asks for
+    # prompt=select_account).
+    assert "prompt" not in query
     return query["state"][0]
 
 
@@ -1280,10 +1284,13 @@ def test_signin_limit_keys_ipv6_by_64_and_mapped_ipv4_as_ipv4():
     assert key("::ffff:203.0.113.1") != key("::ffff:203.0.113.2")
 
 
-def test_signed_in_cli_approval_spends_no_signin_budget(
+def test_signed_in_cli_post_approval_spends_no_signin_budget(
     api_module, monkeypatch, fresh_db
 ):
+    # POST approval still spends none; GET under google now starts the
+    # Google flow (spending the one signin credit) even with a web session.
     _enable_auth(monkeypatch)
+    _mock_authorize_url(api_module, monkeypatch)
     _limit_signin(monkeypatch, 1)
     from src.auth.tokens import mint_token
 
@@ -1291,10 +1298,16 @@ def test_signed_in_cli_approval_spends_no_signin_budget(
     client = TestClient(api_module.app, client=("203.0.113.1", 1))
     client.cookies.set(SESSION_COOKIE, token)
     client.headers["origin"] = str(client.base_url).rstrip("/")
+    start = client.get(
+        "/auth/cli/start",
+        params={"code_challenge": "a" * 43},
+        follow_redirects=False,
+    )
+    assert start.status_code == 302
+    assert parse_qs(urlparse(start.headers["location"]).query)["prompt"] == [
+        "select_account"
+    ]
     for _ in range(3):
-        assert (
-            client.get("/auth/cli/start", params={"code_challenge": "a" * 43})
-        ).status_code == 200
         assert (
             client.post("/auth/cli/start", data={"code_challenge": "a" * 43})
         ).status_code == 200

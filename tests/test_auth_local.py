@@ -243,12 +243,25 @@ def test_cli_login_flow_works_without_google_on_loopback(api_module, fresh_db):
         .rstrip(b"=")
         .decode()
     )
-    params = {"code_challenge": challenge, "device_name": "laptop"}
+    params = {"code_challenge": challenge, "device_name": "<evil>host"}
     client = TestClient(api_module.app)
 
     confirm = client.get("/auth/cli/start", params=params)
     assert confirm.status_code == 200 and OWNER in confirm.text
+    assert "Only approve logins you started" in confirm.text
+    assert "text/html" in confirm.headers["content-type"]
+    assert confirm.headers["cache-control"] == "no-store"
+    # Attacker-influenced device name is escaped in the reflected page.
+    assert "&lt;evil&gt;host" in confirm.text
+    assert "<evil>host" not in confirm.text
+    # The approve form posts back with the flow parameters as hidden inputs.
+    assert (
+        'method="post"' in confirm.text and 'action="/auth/cli/start"' in confirm.text
+    )
+    assert f'name="code_challenge" value="{challenge}"' in confirm.text
+    assert 'name="device_name" value="&lt;evil&gt;host"' in confirm.text
     approved = client.post("/auth/cli/start", data=params)
+    assert OWNER in approved.text
     code = re.search(r'id="cli-code"[^>]*>([^<]+)<', approved.text).group(1)
 
     exchanged = client.post(
@@ -262,6 +275,7 @@ def test_cli_login_flow_works_without_google_on_loopback(api_module, fresh_db):
     assert exchanged.status_code == 200
     body = exchanged.json()
     assert body["user"]["email"] == OWNER
+    assert body["device_name"] == "<evil>host"
     assert body["cli_token"].startswith("tokenage_cli_")
     assert body["ingest_token"].startswith("tokenage_ingest_")
 

@@ -81,6 +81,17 @@ def _fields(provider, base_url=None, name=None):
             {"provider": "openai", "tokenage.base_url_host": "api.openai.com"},
             _fields("openai", "https://api.openai.com", "openai"),
         ),
+        # Declared names are stored as-is, built-ins included.
+        ("codex", {"tokenage.provider": "ollama"}, _fields("ollama")),
+        ("opencode", {"provider": "local-llama"}, _fields("local-llama")),
+        (
+            "codex",
+            {
+                "tokenage.provider": "tokenage",
+                "tokenage.base_url_host": "gw.example.com",
+            },
+            _fields("tokenage", "https://gw.example.com", "gw.example.com"),
+        ),
         # Switch off: provider only.
         ("claude", {"tokenage.provider": "custom"}, _fields("custom")),
         # Private host dropped; custom becomes local.
@@ -173,6 +184,9 @@ def test_claude_cross_check(provider_parser_module, attributes, provider):
         ({"tokenage.provider": "openai", "provider_name": "OpenAI"}, "openai"),
         ({**GATEWAY, "provider_name": "OpenAI"}, "openrouter"),
         ({**GATEWAY, "provider_name": "OpenRouter"}, "openrouter"),
+        # A declared name is never discarded by the cross-check.
+        ({"tokenage.provider": "ollama", "provider_name": "OpenAI"}, "ollama"),
+        ({"tokenage.provider": "tokenage", "provider_name": "OpenAI"}, "tokenage"),
     ],
 )
 def test_codex_cross_check(provider_parser_module, attributes, provider):

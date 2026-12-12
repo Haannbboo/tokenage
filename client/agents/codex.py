@@ -20,14 +20,32 @@ from client.agents import (
 )
 from client.hooks import update_session_hooks
 from client.provider import report_base_url
-from protocol.provider import CUSTOM, HOST_HEADER, LOCAL, PROVIDER_HEADER, resolve
+from protocol.provider import (
+    _PRIVATE_SUFFIXES,
+    CUSTOM,
+    HOST_HEADER,
+    LOCAL,
+    PROVIDER_HEADER,
+    base_url_host,
+    ip_literal,
+    is_private_host,
+    resolve,
+    valid_host,
+    valid_provider,
+)
 
 LABEL = "Codex"
 
 
 def resolve_provider(parsed: dict, report: bool) -> tuple[str, str | None]:
     """(provider, host) of the active ``model_provider``; never another
-    provider's ``base_url``."""
+    provider's ``base_url``. With no declared provider (absent, not a
+    string, blank, or exactly ``openai``) the host rule applies to
+    ``openai_base_url``. Otherwise the provider is the declared name
+    (built-ins such as oss/ollama included), whatever the base URL; a
+    name that is itself an IP literal or ends in a private suffix is
+    ``local``; the host goes out only while ``report`` is on and it is
+    valid and not private."""
     active = parsed.get("model_provider")
     profiles = parsed.get("profiles")
     name = parsed.get("profile")
@@ -38,17 +56,20 @@ def resolve_provider(parsed: dict, report: bool) -> tuple[str, str | None]:
     )
     if isinstance(profile, dict) and "model_provider" in profile:
         active = profile["model_provider"]  # The selected profile wins.
-    if not isinstance(active, str) or active == "openai":
+    if not isinstance(active, str) or not active.strip() or active == "openai":
         url = parsed.get("openai_base_url")
         return resolve("openai", url if isinstance(url, str) else None, report)
+    declared = active.strip().lower()
     providers = parsed.get("model_providers")
     entry = providers.get(active) if isinstance(providers, dict) else None
-    if not isinstance(entry, dict):
-        return LOCAL, None  # A Codex built-in such as oss, ollama or lmstudio.
-    url = entry.get("base_url")
-    if not isinstance(url, str) or not url:
-        return CUSTOM, None
-    return resolve("openai", url, report)
+    url = entry.get("base_url") if isinstance(entry, dict) else None
+    if ip_literal(declared) or declared.endswith(_PRIVATE_SUFFIXES):
+        return LOCAL, None
+    provider = declared if valid_provider(declared) else CUSTOM
+    host = base_url_host(url)
+    if report and host is not None and valid_host(host) and not is_private_host(host):
+        return provider, host
+    return provider, None
 
 
 def _provider_headers(parsed: dict, report: bool) -> dict[str, str]:
@@ -61,7 +82,8 @@ def update_existing_otel_config(
 ) -> str:
     """Configure only the logs HTTP exporter, preserving other OTEL settings.
 
-    ``report`` is the ``report_base_url`` switch for the provider headers.
+    ``report`` is the ``report_base_url`` switch: it only decides whether a
+    public base-URL host header is sent, never the provider name.
     """
     parsed = tomllib.loads(content)
     otel = parsed.get("otel", {})

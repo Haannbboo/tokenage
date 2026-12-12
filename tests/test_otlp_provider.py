@@ -222,6 +222,33 @@ def test_provider_per_agent(otlp_module, fresh_db, service, record, default):
         assert Counter(stored(fresh_db)) - before == Counter([expected]), attributes
 
 
+def test_declared_provider_names_are_stored_as_is(otlp_module, fresh_db):
+    client = _authed_client(otlp_module, fresh_db)
+    # Codex built-in header, even with a contradicting provider_name.
+    post(
+        client,
+        "codex_cli_rs",
+        codex_start("OpenAI", conversation="named-1"),
+        codex_record(conversation="named-1"),
+        headers={"x-tokenage-provider": "ollama"},
+    )
+    # OpenCode declared name with a public host: name kept, host stored.
+    post(
+        client,
+        "opencode",
+        opencode_record(
+            provider="local-llama",
+            **{"tokenage.base_url_host": "gw.example.com", "session.id": "named-2"},
+        ),
+    )
+    assert sorted(stored(fresh_db)) == sorted(
+        [
+            ("local-llama", "https://gw.example.com", "gw.example.com", "client"),
+            ("ollama", None, None, None),
+        ]
+    )
+
+
 def test_bare_provider_attribute_and_known_provider_with_host(otlp_module, fresh_db):
     client = _authed_client(otlp_module, fresh_db)
     post(
@@ -363,11 +390,13 @@ def test_codex_ip_literal_host_header_is_local(otlp_module, fresh_db):
 @pytest.mark.parametrize(
     ("header", "provider_name", "expected"),
     [
-        # The client sends `openai` only without an override, so with no host.
-        # Codex says another provider: the header is stale, so custom.
+        # `openai` is sent only for the undeclared default; a non-openai
+        # header is a declared name kept as-is. Codex says another
+        # provider here, so the openai header is stale: custom.
         ("openai", "OpenRouter", ("custom", None, None, None)),
         ("openai", "OpenAI", ("openai", None, None, None)),
-        # A custom header with provider_name openai is an openai_base_url override.
+        # A custom header with provider_name openai is the undeclared
+        # default with an `openai_base_url` override.
         (
             "custom",
             "OpenAI",

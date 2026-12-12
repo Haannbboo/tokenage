@@ -270,7 +270,7 @@ db:
 
 `tokenage server start` 会把 `src/config/config.example.yaml` 里缺失的默认值合并进用户配置，但不会覆盖已有值。
 
-客户端会随每条请求上报 provider；如果 agent 指向自定义 API endpoint，还会上报该 endpoint 的 host（如 `openrouter.ai`），不含路径、key 或凭证；IP 地址以及本地或内网域名只显示为 `local`。不想上报 host 时，在 `~/.tokenage/client.yaml` 设置 `report_base_url: false`，自定义 endpoint 会显示为 `custom`。该设置对所有 agent 新开的会话生效；已在运行的 Claude Code、Codex、OpenCode 或 Kilo 会话会保持原设置，直到重启为止。
+客户端会随每条请求上报 provider；如果 agent 指向公共的自定义 API endpoint 且 host 上报开关开启，还会上报该 endpoint 的 host（如 `openrouter.ai`），不含路径、key 或凭证；IP 地址以及本地或内网域名永不作为 host 上报，已声明的 provider 名称为 IP 地址或私有后缀域名时也不上报，均显示为 `local`。`report_base_url` 只控制 host 是否上报：在 `~/.tokenage/client.yaml` 设置 `report_base_url: false` 可完全不上报 host，但不会影响你在 OpenCode 或 Codex 中声明的 provider 名称。该设置对所有 agent 新开的会话生效；已在运行的 Claude Code、Codex、OpenCode 或 Kilo 会话会保持原设置，直到重启为止。
 
 ## 把客户端指向 Proxy
 

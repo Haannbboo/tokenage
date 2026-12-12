@@ -110,9 +110,11 @@ function readConfig(clientSource: string): Promise<any> {
 }
 
 // (provider, host) for an assistant message. `config` is the parsed agent
-// config (or undefined). A config entry with its own base URL, package or
-// name is user-defined or overridden: with reporting off it is `custom`.
-// OpenCode 2 also accepts its native `settings.baseURL` and `package`.
+// config (or undefined). The provider is the id the user named, whatever the
+// base URL or `reportBaseUrl` (an IP-literal or private-suffix name itself
+// is `local`); the host is separate and goes out only while reporting is on
+// and it is valid and not private. OpenCode 2 also accepts its native
+// `settings.baseURL`.
 export function resolveProvider(
   providerID: unknown,
   reportBaseUrl: boolean,
@@ -128,15 +130,9 @@ export function resolveProvider(
     (value) => typeof value === "string" && value.trim(),
   )
   const host = baseUrlHost(url)
-  if (host && isPrivateHost(host)) return { provider: "local" }
-  if (!validProvider(id)) return { provider: "custom" }
-  if (reportBaseUrl) {
-    if (url === undefined) return { provider: id }
-    // A base URL with no usable host is still an override, as in Python.
-    return validHost(host) ? { provider: id, host } : { provider: "custom" }
-  }
-  const overridden = url !== undefined || entry?.npm != null || entry?.package != null || entry?.name != null
-  return { provider: overridden ? "custom" : id }
+  if (isIP(id) || PRIVATE_SUFFIXES.some((s) => id.endsWith(s))) return { provider: "local" }
+  const provider = validProvider(id) ? id : "custom"
+  return reportBaseUrl && host && validHost(host) && !isPrivateHost(host) ? { provider, host } : { provider }
 }
 
 export async function providerFor(
@@ -144,5 +140,5 @@ export async function providerFor(
   providerID: unknown,
   reportBaseUrl: boolean,
 ): Promise<{ provider: string; host?: string }> {
-  return resolveProvider(providerID, reportBaseUrl, await readConfig(clientSource))
+  return resolveProvider(providerID, reportBaseUrl, reportBaseUrl ? await readConfig(clientSource) : undefined)
 }

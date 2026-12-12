@@ -273,16 +273,13 @@ def test_a_failed_turn_is_recovered_by_the_next_hook(
     """mcode skips Stop on errors and SIGINT, but has committed the rows."""
     db = data_dir / mcode_hooks.LEDGER
     hook("session-start", monkeypatch, capsys)
-    asked = add_row(db)
+    add_row(db)
     tool = {"tool_name": "read", "tool_use_id": "toolu_1"}
     hook("pre-tool-use", monkeypatch, capsys, **tool)
     hook("post-tool-use", monkeypatch, capsys, duration_ms=7, **tool)
     add_row(db, output_tokens=2)  # The partial, cancelled request.
-    # No Stop. Another session's hook may still be running its own turn, so it
-    # holds this session's newest row; the session's own next hook sends it.
+    # No Stop. The next session, any session, sends them.
     hook("session-start", monkeypatch, capsys, session_id="mvs_next")
-    assert [row_of(r) for r in completions(tmp_path)] == [asked]
-    hook("session-start", monkeypatch, capsys)
     records = spooled(tmp_path)
     assert [r["event.name"] for r in records] == [
         "mcode.tool_decision",
@@ -964,7 +961,7 @@ def test_post_tool_use_reports_the_rows_a_running_turn_has_finished(
     tool = {"tool_name": "read", "tool_use_id": "toolu_1"}
     hook("pre-tool-use", monkeypatch, capsys, **tool)
     hook("post-tool-use", monkeypatch, capsys, duration_ms=42, **tool)
-    # The newest row of its session can still receive a call: nothing is sent.
+    # The newest row of its turn can still receive a call: nothing is sent.
     assert spool_files(tmp_path) == []
 
     second = add_row(db)
@@ -1007,49 +1004,66 @@ def test_parallel_tool_calls_are_not_lost_to_a_mid_turn_drain(
     assert [r["duration_ms"] for r in decisions(tmp_path)] == ["10", "20"]
 
 
-def test_a_row_with_a_call_still_running_is_held_until_the_call_finishes(
+def test_a_late_hook_of_an_earlier_turn_still_attaches(
     tmp_path, data_dir, monkeypatch, capsys, clock
 ):
-    """A call whose PostToolUse has not arrived keeps its row unsent even when
-    a later request of the same turn is already the newest row."""
+    """mcode skips Stop on a cancelled turn, and the last hook of that turn
+    can arrive after the next turn has started. Its row is still the newest of
+    its own turn, so it stays held and the late call attaches to it."""
     db = data_dir / mcode_hooks.LEDGER
     hook("session-start", monkeypatch, capsys)
-    asked = add_row(db)
-    slow = {"tool_name": "read", "tool_use_id": "toolu_1"}
-    hook("pre-tool-use", monkeypatch, capsys, **slow)
-    newest = add_row(db)
-    hook("post-tool-use", monkeypatch, capsys, tool_name="bash", tool_use_id="t2")
+    cancelled = add_row(db, turn="turn_1")  # The user pressed Esc: no Stop.
+    second = add_row(db, turn="turn_2")
+    hook(
+        "post-tool-use",
+        monkeypatch,
+        capsys,
+        prompt_id="turn_2",
+        tool_name="read",
+        tool_use_id="t1",
+    )
     assert spool_files(tmp_path) == []
 
     tick(clock)
-    hook("post-tool-use", monkeypatch, capsys, duration_ms=42, **slow)
+    hook(  # The cancelled turn's hook, delivered late.
+        "post-tool-use",
+        monkeypatch,
+        capsys,
+        prompt_id="turn_1",
+        tool_name="bash",
+        tool_use_id="t2",
+    )
+    assert spool_files(tmp_path) == []
+
+    hook("stop", monkeypatch, capsys)
+    assert [row_of(r) for r in completions(tmp_path)] == [cancelled, second]
+    assert [(r["tool_name"], row_of(r)) for r in decisions(tmp_path)] == [
+        ("bash", cancelled),
+        ("read", second),
+    ]
+
+
+def test_a_durationless_or_denied_call_never_blocks_stop(
+    tmp_path, data_dir, monkeypatch, capsys, clock
+):
+    """A call mcode never finishes — denied, with no PostToolUse at all — and a
+    PostToolUse that reports no duration hold nothing back."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    asked = add_row(db)
+    hook("pre-tool-use", monkeypatch, capsys, tool_name="bash", tool_use_id="denied")
+    newest = add_row(db)
+    # No duration_ms: the call is over all the same.
+    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t2")
+    # The denied call never held its row: the mid-turn drain already sent it.
     assert [row_of(r) for r in completions(tmp_path)] == [asked]
-    (read,) = [r for r in decisions(tmp_path) if r["tool_name"] == "read"]
-    assert row_of(read) == asked and read["duration_ms"] == "42"
 
     hook("stop", monkeypatch, capsys)
     assert [row_of(r) for r in completions(tmp_path)] == [asked, newest]
-
-
-def test_a_post_tool_use_without_a_duration_still_releases_its_row(
-    tmp_path, data_dir, monkeypatch, capsys, clock
-):
-    """The call is over whether or not mcode reports a duration: PostToolUse
-    marks its entry done, so a durationless one cannot stall the turn."""
-    db = data_dir / mcode_hooks.LEDGER
-    hook("session-start", monkeypatch, capsys)
-    asked = add_row(db)
-    tool = {"tool_name": "read", "tool_use_id": "toolu_1"}
-    hook("pre-tool-use", monkeypatch, capsys, **tool)
-    add_row(db)
-    hook("post-tool-use", monkeypatch, capsys, tool_name="bash", tool_use_id="t2")
-    assert spool_files(tmp_path) == []
-
-    tick(clock)
-    hook("post-tool-use", monkeypatch, capsys, **tool)  # No duration_ms at all.
-    assert [row_of(r) for r in completions(tmp_path)] == [asked]
-    (read,) = [r for r in decisions(tmp_path) if r["tool_name"] == "read"]
-    assert row_of(read) == asked and "duration_ms" not in read
+    assert [(r["tool_name"], r.get("duration_ms")) for r in decisions(tmp_path)] == [
+        ("bash", None),
+        ("read", None),
+    ]
 
 
 def test_a_post_tool_use_without_a_tool_name_finishes_its_call(
@@ -1068,29 +1082,6 @@ def test_a_post_tool_use_without_a_tool_name_finishes_its_call(
     assert (read["tool_name"], read["duration_ms"]) == ("read", "7")
 
 
-def test_a_cancelled_turn_does_not_stall_the_next_turn_of_the_session(
-    tmp_path, data_dir, monkeypatch, capsys
-):
-    """mcode skips Stop on a cancelled turn. Its row stops being the newest of
-    its session when the next turn starts, so it no longer holds the drain."""
-    db = data_dir / mcode_hooks.LEDGER
-    hook("session-start", monkeypatch, capsys)
-    cancelled = add_row(db, turn="turn_1")  # The user pressed Esc: no Stop.
-    second = add_row(db, turn="turn_2")
-    hook(
-        "post-tool-use",
-        monkeypatch,
-        capsys,
-        prompt_id="turn_2",
-        tool_name="read",
-        tool_use_id="t1",
-    )
-    assert [row_of(r) for r in completions(tmp_path)] == [cancelled]
-
-    hook("stop", monkeypatch, capsys)
-    assert [row_of(r) for r in completions(tmp_path)] == [cancelled, second]
-
-
 def test_a_row_without_a_turn_is_never_held(tmp_path, data_dir, monkeypatch, capsys):
     """_tool can never bind a call to a row with no turn, so holding one would
     only stall the rows after it."""
@@ -1099,39 +1090,6 @@ def test_a_row_without_a_turn_is_never_held(tmp_path, data_dir, monkeypatch, cap
     unturned = add_row(db, turn=None)
     hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
     assert [row_of(r) for r in completions(tmp_path)] == [unturned]
-
-
-def test_a_stale_session_stops_holding_the_rows_after_it(
-    tmp_path, data_dir, monkeypatch, capsys
-):
-    """The age ceiling: a session that crashed or was abandoned long ago must
-    not hold the rows after it for ever."""
-    db = data_dir / mcode_hooks.LEDGER
-    hook("session-start", monkeypatch, capsys)
-    stale = add_row(db, session_id="mvs_dead")
-    fresh = add_row(db, ts=1_796_585_618_822 + mcode_hooks.HOLD_MAX_AGE_MS + 1)
-    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
-    assert [row_of(r) for r in completions(tmp_path)] == [stale]
-
-    hook("stop", monkeypatch, capsys)
-    assert [row_of(r) for r in completions(tmp_path)] == [stale, fresh]
-
-
-def test_a_call_whose_post_tool_use_never_arrives_stops_holding_its_row(
-    tmp_path, data_dir, monkeypatch, capsys, clock
-):
-    """A denied tool gets no PostToolUse; the same ceiling releases its row."""
-    db = data_dir / mcode_hooks.LEDGER
-    hook("session-start", monkeypatch, capsys)
-    asked = add_row(db)
-    hook("pre-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="toolu_1")
-    add_row(db)
-    hook("post-tool-use", monkeypatch, capsys, tool_name="bash", tool_use_id="t2")
-    assert spool_files(tmp_path) == []
-
-    tick(clock, mcode_hooks.HOLD_MAX_AGE_MS + mcode_hooks.DRAIN_INTERVAL_MS)
-    hook("post-tool-use", monkeypatch, capsys, tool_name="bash", tool_use_id="t3")
-    assert [row_of(r) for r in completions(tmp_path)] == [asked]
 
 
 def test_another_sessions_newest_row_is_not_spooled_by_this_sessions_hook(
@@ -1157,36 +1115,28 @@ def test_another_sessions_newest_row_is_not_spooled_by_this_sessions_hook(
     )
     assert spool_files(tmp_path) == []
 
-    # Each session's Stop drains its own rows and holds the other's newest row.
-    hook("stop", monkeypatch, capsys, session_id="mvs_other")
-    assert [row_of(r) for r in completions(tmp_path)] == [other]
-    hook("stop", monkeypatch, capsys)
+    hook("stop", monkeypatch, capsys)  # Stop holds nothing back.
     assert [row_of(r) for r in completions(tmp_path)] == [other, mine]
     assert [r["tool_name"] for r in decisions(tmp_path)] == ["bash", "read"]
 
 
-def test_another_sessions_hook_does_not_detach_its_running_calls(
+def test_stops_in_any_session_order_leave_nothing_behind(
     tmp_path, data_dir, monkeypatch, capsys
 ):
-    """SessionStart and Stop drain their own session fully, and hold the rows
-    of another session, which may still attach a tool call to them."""
+    """Stop and SessionStart drain every session: two sessions that stop in the
+    opposite order of their rows must not strand either one's usage."""
     db = data_dir / mcode_hooks.LEDGER
     hook("session-start", monkeypatch, capsys)
-    mine = add_row(db)
-    theirs = add_row(db, session_id="mvs_other")
-    hook("session-start", monkeypatch, capsys, session_id="mvs_next")
-    assert spool_files(tmp_path) == []
+    first = add_row(db, session_id="mvs_a")
+    second = add_row(db, session_id="mvs_b")
+    hook("stop", monkeypatch, capsys, session_id="mvs_b")
+    hook("stop", monkeypatch, capsys, session_id="mvs_a")
+    assert [row_of(r) for r in completions(tmp_path)] == [first, second]
+    assert state()["cursor"] == second
 
-    hook("stop", monkeypatch, capsys)  # My own session: nothing held.
-    assert [row_of(r) for r in completions(tmp_path)] == [mine]
-
-    tool = {"tool_name": "bash", "tool_use_id": "t1", "session_id": "mvs_other"}
-    hook("pre-tool-use", monkeypatch, capsys, **tool)
-    hook("post-tool-use", monkeypatch, capsys, duration_ms=5, **tool)
-    hook("stop", monkeypatch, capsys, session_id="mvs_other")
-    assert [row_of(r) for r in completions(tmp_path)] == [mine, theirs]
-    (bash,) = decisions(tmp_path)
-    assert row_of(bash) == theirs and bash["duration_ms"] == "5"
+    third = add_row(db, session_id="mvs_a")
+    hook("session-start", monkeypatch, capsys, session_id="mvs_c")
+    assert [row_of(r) for r in completions(tmp_path)] == [first, second, third]
 
 
 def test_post_tool_use_drains_at_most_once_every_interval(
@@ -1207,6 +1157,46 @@ def test_post_tool_use_drains_at_most_once_every_interval(
     assert [row_of(r) for r in completions(tmp_path)] == [first]
     assert state()["drained_ms"] == clock["ms"]
     assert len(spool_files(tmp_path)) == 1
+
+
+def test_the_throttle_clock_is_read_under_the_store_lock(
+    tmp_path, data_dir, monkeypatch, capsys, clock
+):
+    """Two hooks that start together must not both drain: the second compares
+    against the time it got the lock, not the time it started."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    add_row(db)
+    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
+    stamped = state()["drained_ms"]
+    assert stamped == clock["ms"]
+
+    real = mcode_hooks._lock
+
+    def locking(path):
+        fd = real(path)
+        tick(clock)  # The hook waited for the lock while the interval passed.
+        return fd
+
+    monkeypatch.setattr(mcode_hooks, "_lock", locking)
+    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t2")
+    monkeypatch.setattr(mcode_hooks, "_lock", real)
+    assert state()["drained_ms"] == stamped + mcode_hooks.DRAIN_INTERVAL_MS
+
+
+def test_the_throttle_stamp_never_moves_backwards(
+    tmp_path, data_dir, monkeypatch, capsys, clock
+):
+    """A clock that steps back must not reopen the window."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    add_row(db)
+    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
+    stamped = state()["drained_ms"]
+
+    clock["ms"] -= 2 * mcode_hooks.DRAIN_INTERVAL_MS
+    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t2")
+    assert state()["drained_ms"] == stamped
 
 
 def test_a_drain_that_can_spool_nothing_reads_no_endpoints(
@@ -1231,23 +1221,71 @@ def test_a_drain_that_can_spool_nothing_reads_no_endpoints(
 
 
 def test_the_hold_query_reads_only_the_rows_past_the_cursor(tmp_path, data_dir):
-    """The held set is computed once per hook, from a primary-key range scan:
-    a whole-ledger scan would grow with the ledger's lifetime."""
+    """The hold is computed once per hook, from a primary-key range scan: a
+    whole-ledger scan would grow with the ledger's lifetime."""
     db = data_dir / mcode_hooks.LEDGER
     add_row(db, repeat=20_000)
     with sqlite3.connect(db) as conn:  # No ANALYZE, as on mcode's own ledger.
         plan = [
             row[3]
             for row in conn.execute(
-                "EXPLAIN QUERY PLAN " + mcode_hooks._HELD_QUERY, (19_900,)
+                "EXPLAIN QUERY PLAN " + mcode_hooks._NEWEST_QUERY, (19_900, 20_000)
             )
         ]
-        held = mcode_hooks._held(
-            mcode_hooks._fresh(None, 19_900), conn, 19_900, 0, None
-        )
+        held = mcode_hooks._first_held(conn, 19_900, 20_000)
     assert any("USING INTEGER PRIMARY KEY" in step for step in plan)
     assert not any(step.startswith("SCAN") for step in plan)
-    assert held == {20_000}
+    assert held == 20_000
+
+
+def test_a_backlog_over_the_cap_is_left_to_stop(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    """One hook must not scan or spool an unbounded suffix: past the ceiling
+    PostToolUse skips its drain and Stop sends the rows."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    add_row(db, repeat=mcode_hooks.MID_TURN_BACKLOG_MAX + 1)
+    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
+    assert spool_files(tmp_path) == []
+
+    hook("stop", monkeypatch, capsys)
+    hook("stop", monkeypatch, capsys)
+    assert sorted(row_of(r) for r in completions(tmp_path)) == list(
+        range(1, mcode_hooks.MID_TURN_BACKLOG_MAX + 2)
+    )
+
+
+def test_a_row_committed_between_the_two_reads_is_left_to_stop(
+    tmp_path, monkeypatch, capsys, clock
+):
+    """On a rollback-journal ledger the reader keeps no snapshot: a row mcode
+    commits after the hold query must not slip into the pages of the same
+    drain, or the hook would spool a row it never decided to hold."""
+    directory = tmp_path / "profile"
+    db = directory / "v2" / "sqlite" / "runtime-state.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA journal_mode=delete")
+        conn.executescript(DDL)
+    use(directory, monkeypatch)
+    hook("session-start", monkeypatch, capsys)  # Cursor at 0.
+    unturned = add_row(db, turn=None)  # Never held, so the drain has work.
+    real = mcode_hooks._first_held
+
+    def inserting(conn, cursor, upper):
+        held = real(conn, cursor, upper)
+        add_row(db)  # mcode commits a row between the two reads.
+        return held
+
+    monkeypatch.setattr(mcode_hooks, "_first_held", inserting)
+    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
+    monkeypatch.setattr(mcode_hooks, "_first_held", real)
+
+    # The committed row is the newest of its turn: only Stop may send it.
+    assert [row_of(r) for r in completions(tmp_path)] == [unturned]
+    hook("stop", monkeypatch, capsys)
+    assert [row_of(r) for r in completions(tmp_path)] == [unturned, unturned + 1]
 
 
 def test_no_row_is_sent_twice_by_post_tool_use_then_stop(
@@ -1316,15 +1354,16 @@ def test_a_post_tool_use_timeout_keeps_the_batches_it_spooled(
     assert state()["cursor"] == 100
     # The call it finished is saved before the drain, so the timeout lost it not.
     (tool,) = state()["tools"]
-    assert tool["row_id"] == 250 and tool["duration_ms"] == 1 and tool["done"] is True
+    assert tool["row_id"] == 250 and tool["duration_ms"] == 1
 
     tick(clock)
     hook("post-tool-use", monkeypatch, capsys, tool_name="bash", tool_use_id="t2")
-    assert sorted(row_of(r) for r in completions(tmp_path)) == list(range(1, 251))
-    (read,) = [r for r in decisions(tmp_path) if r["tool_name"] == "read"]
-    assert row_of(read) == 250 and read["duration_ms"] == "1"
+    # Row 250 is still the newest of its turn: its call goes out with Stop.
+    assert sorted(row_of(r) for r in completions(tmp_path)) == list(range(1, 250))
     hook("stop", monkeypatch, capsys)
     assert sorted(row_of(r) for r in completions(tmp_path)) == list(range(1, 252))
+    (read,) = [r for r in decisions(tmp_path) if r["tool_name"] == "read"]
+    assert row_of(read) == 250 and read["duration_ms"] == "1"
     assert state()["tools"] == []
 
 
@@ -1356,8 +1395,8 @@ def test_a_post_tool_use_timeout_before_the_first_batch_keeps_the_call(
     assert state()["cursor"] == 0
     staged = {entry["tool_name"]: entry for entry in state()["tools"]}
     assert staged["read"]["row_id"] == asked
-    assert staged["read"]["duration_ms"] == 42 and staged["read"]["done"] is True
-    assert staged["bash"]["row_id"] == newest and staged["bash"]["done"] is True
+    assert staged["read"]["duration_ms"] == 42
+    assert staged["bash"]["row_id"] == newest
 
     hook("stop", monkeypatch, capsys)
     assert [(r["tool_name"], r.get("duration_ms")) for r in decisions(tmp_path)] == [

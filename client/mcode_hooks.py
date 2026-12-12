@@ -6,10 +6,9 @@ store-wide cursor, opened read-only, and spool them as OTLP JSON for the client
 service to deliver. Rows are committed before the hooks fire, and draining on
 SessionStart as well as Stop recovers the rows of failed or cancelled turns,
 for which mcode skips Stop. PostToolUse drains too, at most once every
-``DRAIN_INTERVAL_MS``, so a long turn reports usage as it goes; it holds back
-the rows that may still receive tool calls (``_held``) and leaves them to a
-later hook. Stop and SessionStart drain their own session fully and hold only
-the rows of other sessions.
+``DRAIN_INTERVAL_MS`` and only up to the rows that can no longer receive a
+tool call (``_first_held``), so a long turn reports usage as it goes; Stop and
+SessionStart drain everything.
 
 Standard library only, because every hook is a cold start inside the agent's
 turn. Only usage metadata is read: ids, time, model and token counts, plus tool
@@ -78,7 +77,7 @@ COLUMNS = ("id", "session_id", "turn_id", "model", "ts", *TOKEN_COLUMNS)
 DRAIN_ROWS = 100  # per query
 DRAIN_QUERIES = 10  # per hook; the rest waits for the next hook
 DRAIN_INTERVAL_MS = 10_000  # PostToolUse drains at most this often.
-HOLD_MAX_AGE_MS = 30 * 60 * 1000  # A held row or call older than this is released.
+MID_TURN_BACKLOG_MAX = 1_000  # Past this, PostToolUse leaves the rows to Stop.
 MAX_TOOLS_PER_ROW = 100  # Matches the collector's per-message tool cap.
 PENDING_TOOLS_MAX = 500
 DB_TIMEOUT_SECONDS = 0.5
@@ -580,67 +579,58 @@ def _row_records(
     return records
 
 
-_HELD_QUERY = (
-    f"SELECT MAX(id), {', '.join(COLUMNS)} FROM {TABLE} "
-    "WHERE id > ? AND turn_id IS NOT NULL GROUP BY +session_id"
+_NEWEST_QUERY = (
+    f"SELECT MAX(id) FROM {TABLE} WHERE id > ? AND id <= ? AND turn_id IS NOT NULL "
+    "GROUP BY +session_id, +turn_id"
 )
 
 
-def _held(
+def _first_held(conn: sqlite3.Connection, cursor: int, upper: int) -> int | None:
+    """The oldest row past the cursor that may still receive a tool call.
+
+    ``_tool`` binds a call to the newest row of its session and turn, so that
+    row can still gain tools: a parallel call whose hook has not fired yet
+    would find its row already spooled and lose it. A row that is no longer the
+    newest of its turn cannot gain one, because the model already had the tool
+    results of the rows before it. A row with no turn (``turn_id IS NULL``) can
+    never be bound, so it is never held. Only rows in ``(cursor, upper]`` are
+    considered; a spooled row never becomes the newest again, because ids only
+    grow.
+
+    ``GROUP BY +session_id, +turn_id`` keeps SQLite from satisfying the
+    grouping from the ``(session_id, ts, id)`` index, so the plan is a
+    primary-key range scan over that range instead of a scan of the whole
+    ledger.
+    """
+    ids = [row[0] for row in conn.execute(_NEWEST_QUERY, (cursor, upper))]
+    return min(ids) if ids else None
+
+
+def _mid_turn_drain(
     state: dict,
     conn: sqlite3.Connection,
-    cursor: int,
+    store: str,
+    bound: str,
     now_ms: int,
-    own: str | None,
-) -> set[int]:
-    """The ids past the cursor that may still receive a tool call.
+    save,
+) -> None:
+    """PostToolUse's best-effort drain: report the rows a running turn has
+    finished and leave the rest to Stop, which drains everything.
 
-    ``_tool`` binds a call to the newest row of its session and turn, so the
-    newest row of a session whose turn is known can still gain tools: a
-    parallel call whose hook has not fired yet would find its row already
-    spooled and lose it. A row with a call whose PostToolUse has not arrived is
-    held for the same reason. A row with no turn (``turn_id IS NULL``) can
-    never be bound, so it is never held, and neither is ``own`` — the session
-    of the Stop or SessionStart hook, which drains itself fully. Only rows past
-    the cursor are considered; a spooled row never becomes the newest again,
-    because ids only grow.
-
-    ``GROUP BY +session_id`` keeps SQLite from satisfying the grouping from the
-    ``(session_id, ts, id)`` index, so the plan is a primary-key range scan
-    over the rows past the cursor instead of a scan of the whole ledger; the
-    bare columns come from the row of ``MAX(id)``, SQLite's documented rule
-    for a lone ``max()``.
-
-    ponytail: a row or a staged call older than ``HOLD_MAX_AGE_MS`` (30
-    minutes) is not held, so a crashed or abandoned session cannot hold the
-    rows after it forever.
+    ``upper`` is read once and bounds both the hold query and the pages, so the
+    two can never disagree about a row committed in between on a
+    rollback-journal ledger, where the reader keeps no snapshot.
     """
-    rows = [row for row in conn.execute(_HELD_QUERY, (cursor,)) if _sendable(row[1:])]
-    newest = max((row[5] for row in rows), default=0)
-    held = set()
-    for row in rows:
-        row_id, session, ts = row[0], row[2], row[5]
-        if session == own or ts < newest - HOLD_MAX_AGE_MS:
-            continue
-        held.add(row_id)
-    for tool in state["tools"]:
-        row_id = tool["row_id"]
-        # An entry written before the done flag counts as done once it has a
-        # duration, so upgrading mid-turn cannot wedge the drain.
-        finished = tool.get("done") or (
-            "done" not in tool and tool.get("duration_ms") is not None
-        )
-        if row_id <= cursor or finished or row_id in held:
-            continue
-        if now_ms - tool["ts_ms"] > HOLD_MAX_AGE_MS:
-            continue  # The same ceiling, on the hook's own clock.
-        row = conn.execute(
-            f"SELECT {', '.join(COLUMNS)} FROM {TABLE} WHERE id = ?", (row_id,)
-        ).fetchone()
-        if row is None or not _sendable(row) or row[1] == own:
-            continue
-        held.add(row_id)
-    return held
+    upper = _max_id(conn)
+    # ponytail: a backlog past the cursor larger than ``MID_TURN_BACKLOG_MAX``
+    # (1,000 rows) skips this drain and leaves the rows to Stop, so a hook
+    # never scans or spools an unbounded suffix.
+    if upper - state["cursor"] > MID_TURN_BACKLOG_MAX:
+        return
+    held = _first_held(conn, state["cursor"], upper)
+    last = upper if held is None else held - 1
+    if last > state["cursor"]:
+        _drain(state, conn, store, bound, now_ms, save, last)
 
 
 def _drain(
@@ -650,46 +640,38 @@ def _drain(
     bound: str,
     now_ms: int,
     save,
-    own: str | None = None,
+    last: int | None = None,
 ) -> None:
     """Spool rows past the cursor. The cursor passes only rows that are durably
     spooled (or never sent); the rest are read again by a later hook. Every
     spooled batch is checkpointed, so a time budget that runs out further on
     never spools the same batch again.
 
-    The drain stops before the first held row (``_held``): the cursor is one
-    integer, so a held row and everything after it wait for a later hook. A
-    PostToolUse hook passes no ``own`` and holds every session's rows; Stop and
-    SessionStart pass their own session, whose rows they drain fully. The held
-    set is computed once per hook: the drain never passes a held row, so it
-    cannot change while the pages are spooled.
+    ``last`` stops the drain at that id: PostToolUse passes the row before the
+    first one that may still receive a tool call, so that row and everything
+    after it wait for a later hook or for Stop.
     """
     now_ns = now_ms * 1_000_000
     envelope = len(_payload([]))
-    held = _held(state, conn, state["cursor"], now_ms, own)
+    query = f"SELECT {', '.join(COLUMNS)} FROM {TABLE} WHERE id > ?"
+    if last is not None:
+        query += " AND id <= ?"
+    query += " ORDER BY id LIMIT ?"
     endpoints = None
 
-    def checkpoint(last: int) -> None:
-        state["cursor"] = last
+    def checkpoint(reached: int) -> None:
+        state["cursor"] = reached
         state["tools"] = [t for t in state["tools"] if t["row_id"] > state["cursor"]]
         save(state)
 
     for _ in range(DRAIN_QUERIES):
-        page = conn.execute(
-            f"SELECT {', '.join(COLUMNS)} FROM {TABLE} WHERE id > ? ORDER BY id LIMIT ?",
-            (state["cursor"], DRAIN_ROWS),
-        ).fetchall()
-        rows = page
-        truncated = False
-        for index, row in enumerate(page):
-            if row[0] in held:
-                rows = page[:index]
-                truncated = True
-                break
-        if not rows:
-            # Nothing before the first held row: no endpoints read, nothing spooled.
-            break
-        if endpoints is None:
+        args = [state["cursor"]]
+        if last is not None:
+            args.append(last)
+        rows = conn.execute(query, (*args, DRAIN_ROWS)).fetchall()
+        if rows and endpoints is None:
+            # Nothing to spool, no endpoints read: a drain that holds its first
+            # row back must not pay for the config reads under the store lock.
             endpoints = _endpoints(data_dir())
         # Keep each row in one file, its completion after its decisions.
         batches: list[tuple[list[dict], int]] = []  # (records, last row id)
@@ -713,16 +695,17 @@ def _drain(
             batch.extend(records)
             size += sum(sizes)
             previous = row[0]
-        batches.append((batch, rows[-1][0]))
-        for records, last in batches:
+        if rows:
+            batches.append((batch, rows[-1][0]))
+        for records, reached in batches:
             if records and not _spool(
                 otlp_dir(), _payload(records), OTLP_MAX_FILES, bound=bound
             ):
                 break
-            checkpoint(last)
-        # Stop after a failed spool (the cursor stopped short of the last row),
-        # a held row, or a partial page.
-        if truncated or state["cursor"] != previous or len(rows) < DRAIN_ROWS:
+            checkpoint(reached)
+        # Stop after a failed spool (the cursor stopped short of the last row)
+        # or a partial page.
+        if state["cursor"] != previous or len(rows) < DRAIN_ROWS:
             break
     # The cursor _with_store set before the drain may have passed staged tools.
     state["tools"] = [t for t in state["tools"] if t["row_id"] > state["cursor"]]
@@ -757,7 +740,6 @@ def _handle(event: str) -> None:
     payload = json.loads(raw)
     if not isinstance(payload, dict):
         return
-    now_ms = time.time_ns() // 1_000_000
     bound = binding()  # Once: every decision below is about this one login.
     # mcode measures the tool itself; PostToolUse alone still dates the call.
     duration = payload.get("duration_ms") if event == "post-tool-use" else None
@@ -765,40 +747,31 @@ def _handle(event: str) -> None:
         duration = None
 
     def update(state: dict, conn: sqlite3.Connection, store: str, save) -> None:
+        # The clock is read here, under the store lock: two hooks that started
+        # together must not each stamp the time it read before the other ran.
+        now_ms = time.time_ns() // 1_000_000
         if event in ("session-start", "stop"):
             assert bound is not None  # A signed-out state never gets here.
-            session = payload.get("session_id")
-            _drain(
-                state,
-                conn,
-                store,
-                bound,
-                now_ms,
-                save,
-                session if isinstance(session, str) else None,
-            )
+            _drain(state, conn, store, bound, now_ms, save)
             return
         entry = _tool(state, conn, payload, now_ms - (duration or 0))
-        if entry is not None:
-            if event == "post-tool-use":
-                # The call finished, whatever duration_ms holds: a PostToolUse
-                # without one still releases its row.
-                entry["done"] = True
-            if duration is not None:
-                entry["duration_ms"] = duration
+        if entry is not None and duration is not None:
+            entry["duration_ms"] = duration
         if event != "post-tool-use":
             return
         assert bound is not None
         drained = state.get("drained_ms")
-        if _is_int(drained) and 0 <= now_ms - drained < DRAIN_INTERVAL_MS:
+        if _is_int(drained) and now_ms < drained + DRAIN_INTERVAL_MS:
             return  # Throttled; Stop and SessionStart still drain everything.
-        state["drained_ms"] = now_ms
+        # The stamp only moves forward: a clock that steps back must not
+        # reopen the window.
+        state["drained_ms"] = max(drained, now_ms) if _is_int(drained) else now_ms
         # Save before draining: a hook whose budget runs out mid-drain keeps
         # the call it just finished, and the throttle stamp.
         save(state)
         # The turn is still running: report the rows it has finished, and
         # leave the ones that may still get tool calls to a later hook.
-        _drain(state, conn, store, bound, now_ms, save)
+        _mid_turn_drain(state, conn, store, bound, now_ms, save)
 
     _with_store(bound, update)
     if event == "session-start":

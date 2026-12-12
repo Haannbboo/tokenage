@@ -726,26 +726,99 @@ def _cli_error_page(
 
 def _code_page(code: str, device_name: str, email: str) -> str:
     return f"""<!doctype html>
-<html><head><title>tokenage CLI login</title></head>
-<body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto;">
+<html><head><title>tokenage CLI login</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body {{ font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto; padding: 0 1rem; }}
+#cli-code {{
+  display: inline-block;
+  font-size: 2rem;
+  letter-spacing: 0.15em;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid #bbb;
+  border-radius: 6px;
+  background: #f5f5f5;
+}}
+#copy-button {{
+  font: inherit;
+  padding: 0.4rem 1rem;
+  border: 1px solid #666;
+  border-radius: 6px;
+  background: #fff;
+  cursor: pointer;
+}}
+#copy-button:hover {{ background: #eee; }}
+#copy-status {{ margin-left: 0.75rem; color: #444; }}
+</style></head>
+<body>
 <h2>CLI login code</h2>
 <p>Paste this code into your terminal
 for <b>{html.escape(email)}</b>
 (device <b>{html.escape(device_name)}</b>):</p>
-<code id="cli-code" style="font-size: 2rem; letter-spacing: 0.15em;">{html.escape(code)}</code>
-<p><button type="button" onclick="copyCode()">Copy</button></p>
+<p><code id="cli-code">{html.escape(code)}</code></p>
+<p><button type="button" id="copy-button" onclick="copyCode()">Copy</button>
+<span id="copy-status" role="status" aria-live="polite"></span></p>
 <p><b>Only paste this code into a terminal you are looking at.</b> Never give it to anyone else; if you did not start this login, close this page.</p>
 <script>
-function copyCode() {{
+var resetTimer = null;
+
+function selectCode() {{
   var el = document.getElementById('cli-code');
-  var text = el.textContent;
-  if (navigator.clipboard) {{
-    navigator.clipboard.writeText(text);
+  var range = document.createRange();
+  range.selectNodeContents(el);
+  var selection = window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+}}
+
+function setStatus(text) {{
+  document.getElementById('copy-status').textContent = text;
+}}
+
+function showCopied() {{
+  var button = document.getElementById('copy-button');
+  button.textContent = 'Copied';
+  setStatus('Code copied to the clipboard.');
+  if (resetTimer) {{
+    clearTimeout(resetTimer);
+  }}
+  resetTimer = setTimeout(function () {{
+    button.textContent = 'Copy';
+    setStatus('');
+  }}, 2000);
+}}
+
+function showManualCopy() {{
+  document.getElementById('copy-button').textContent = 'Copy';
+  setStatus('Press Ctrl+C / Cmd+C to copy');
+}}
+
+// Select the code and use the old command; the selection stays if it fails.
+function copyWithExecCommand() {{
+  selectCode();
+  try {{
+    return document.execCommand('copy');
+  }} catch (err) {{
+    return false;
+  }}
+}}
+
+function copyCode() {{
+  var text = document.getElementById('cli-code').textContent;
+  if (navigator.clipboard && navigator.clipboard.writeText) {{
+    navigator.clipboard.writeText(text).then(showCopied, function () {{
+      if (copyWithExecCommand()) {{
+        showCopied();
+      }} else {{
+        showManualCopy();
+      }}
+    }});
+    return;
+  }}
+  if (copyWithExecCommand()) {{
+    showCopied();
   }} else {{
-    var range = document.createRange();
-    range.selectNode(el);
-    getSelection().removeAllRanges();
-    getSelection().addRange(range);
+    showManualCopy();
   }}
 }}
 </script>

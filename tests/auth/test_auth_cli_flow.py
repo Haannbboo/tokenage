@@ -125,6 +125,21 @@ def _code_from_page(text: str) -> str:
     return match.group(1)
 
 
+def test_code_page_has_copy_button_and_status():
+    """The code page's Copy button confirms, and reports a manual fallback."""
+    page = _routes_module()._code_page("ABCD-EFGH-JKLM", "my-laptop", "you@example.com")
+
+    # The code stays the only text of the cli-code element.
+    assert _code_from_page(page) == "ABCD-EFGH-JKLM"
+    assert 'id="copy-button"' in page
+    assert ">Copy</button>" in page
+    assert 'id="copy-status"' in page
+    assert 'aria-live="polite"' in page
+    assert "Copied" in page
+    assert "execCommand('copy')" in page
+    assert "Press Ctrl+C / Cmd+C to copy" in page
+
+
 def _token_rows(fresh_db):
     engine = fresh_db.database_module.get_engine(fresh_db.db_path)
     with engine.connect() as conn:

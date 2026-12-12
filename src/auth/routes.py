@@ -416,25 +416,50 @@ async def auth_google_callback(request: Request):
         request.cookies.get(OAUTH_STATE_COOKIE_NAME), state
     )
     if data is None:
+        if state.startswith("cli."):
+            return _cli_error_page(
+                "This login link expired or was replaced by a newer login.",
+                clear_state=False,
+            )
         return _frontend_redirect(auth_error="invalid_state")
     origin = data.get("origin")
+    is_cli = isinstance(data.get("cli"), dict)
+
+    def fail(auth_error: str, reason: str) -> Response:
+        # A CLI login in a browser that already holds a web session would
+        # land on the dashboard, where the SPA drops ?auth_error= silently.
+        if is_cli:
+            return _cli_error_page(reason)
+        return _frontend_redirect(origin, auth_error=auth_error)
+
     if request.query_params.get("error") or not request.query_params.get("code"):
-        return _frontend_redirect(origin, auth_error="oauth_failed")
+        reason = (
+            "Google sign-in was cancelled or denied."
+            if request.query_params.get("error") == "access_denied"
+            else "Google sign-in failed."
+        )
+        return fail("oauth_failed", reason)
     code = request.query_params["code"]
     try:
         token = await auth_google.exchange_code(data["redirect_uri"], code)
         claims = await auth_google.verify_id_token(token, data["nonce"])
     except auth_google.OAuthFlowError:
         logger.exception("Google OAuth callback failed")
-        return _frontend_redirect(origin, auth_error="oauth_failed")
+        return fail("oauth_failed", "Google sign-in failed.")
     if claims.get("email_verified") is not True:
-        return _frontend_redirect(origin, auth_error="email_unverified")
+        return fail(
+            "email_unverified", "Google did not return a verified email address."
+        )
     email = str(claims.get("email", "")).strip().lower()
     if not email:
-        return _frontend_redirect(origin, auth_error="email_unverified")
+        return fail(
+            "email_unverified", "Google did not return a verified email address."
+        )
     if not google_email_allowed(email):
         # No user/token row is created for a rejected email.
-        return _frontend_redirect(origin, auth_error="not_allowlisted")
+        return fail(
+            "not_allowlisted", "That Google account is not allowed to use this server."
+        )
     picture = claims.get("picture")
     if not isinstance(picture, str) or len(picture) > 2048:
         picture = None
@@ -456,14 +481,25 @@ async def auth_google_callback(request: Request):
         user = get_or_create_user(email)
         # Same per-user budget as POST /auth/cli/start: one account must not
         # fill the pending-code namespace through the Google flow.
-        await asyncio.to_thread(check_cli_approve_rate_limit, user.id)
+        try:
+            await asyncio.to_thread(check_cli_approve_rate_limit, user.id)
+        except HTTPException as exc:
+            if exc.status_code != 429:
+                raise
+            page = _cli_error_page(
+                "Too many login attempts. Wait a minute first.",
+                status_code=429,
+            )
+            if exc.headers and "Retry-After" in exc.headers:
+                page.headers["Retry-After"] = exc.headers["Retry-After"]
+            return page
         update_user_name(user.id, str(claims.get("name") or "").strip() or None)
         update_user_picture(user.id, picture)
         device = _sanitize_device_name(str(cli_flow.get("device_name") or ""))
         code = await asyncio.to_thread(
             _mint_cli_code, user, device, str(cli_flow.get("code_challenge") or "")
         )
-        code_response = HTMLResponse(_code_page(code, device), headers=_NO_STORE)
+        code_response = HTMLResponse(_code_page(code, device, email), headers=_NO_STORE)
         # Not a _frontend_redirect, so clear the state cookie here: this
         # browser cannot replay the callback.
         code_response.delete_cookie(OAUTH_STATE_COOKIE_NAME)
@@ -572,8 +608,10 @@ def auth_devices_revoke(
 # and the user pastes it into the terminal — one flow for local, SSH, and
 # cross-device (phone-browser) logins. The code is PKCE S256-bound to the
 # CLI's code_challenge and redeemed at /auth/cli/exchange with the
-# verifier. A browser that already has a web session approves on a confirm
-# page instead of redoing Google.
+# verifier. Under non-Google providers a browser that already resolves to a
+# user approves on a confirm page; under Google the flow always goes to
+# Google with prompt=select_account so a different account can be picked,
+# and the CLI callback mints no web session (the existing one is untouched).
 
 _CODE_CHALLENGE_RE = re.compile(r"[A-Za-z0-9\-_]{43,128}")
 _DEFAULT_DEVICE_NAME = "cli-device"
@@ -667,16 +705,36 @@ tokenage as <b>{html.escape(user.email)}</b>.</p>
 </body></html>"""
 
 
-def _code_page(code: str, device_name: str) -> str:
+def _cli_error_page(
+    reason: str, *, status_code: int = 400, clear_state: bool = True
+) -> HTMLResponse:
+    response = HTMLResponse(
+        f"""<!doctype html>
+<html><head><title>tokenage CLI login</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto;">
+<h2>CLI login failed</h2>
+<p>{html.escape(reason)}</p>
+<p>Run <code>tokenage login</code> again to try again.</p>
+</body></html>""",
+        status_code=status_code,
+        headers=_NO_STORE,
+    )
+    if clear_state:
+        response.delete_cookie(OAUTH_STATE_COOKIE_NAME)
+    return response
+
+
+def _code_page(code: str, device_name: str, email: str) -> str:
     return f"""<!doctype html>
 <html><head><title>tokenage CLI login</title></head>
 <body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto;">
 <h2>CLI login code</h2>
 <p>Paste this code into your terminal
+for <b>{html.escape(email)}</b>
 (device <b>{html.escape(device_name)}</b>):</p>
 <code id="cli-code" style="font-size: 2rem; letter-spacing: 0.15em;">{html.escape(code)}</code>
 <p><button type="button" onclick="copyCode()">Copy</button></p>
-<p>If you did not start this login in a terminal, close this page.</p>
+<p><b>Only paste this code into a terminal you are looking at.</b> Never give it to anyone else; if you did not start this login, close this page.</p>
 <script>
 function copyCode() {{
   var el = document.getElementById('cli-code');
@@ -700,15 +758,16 @@ async def auth_cli_start(
     code_challenge: str | None = None,
     device_name: str | None = None,
 ):
-    """Start the CLI login: confirm page for a resolved user (session token or
-    local loopback owner); Google for anyone else under the google provider."""
+    """Start the CLI login: confirm page for a resolved user under non-Google
+    providers; under Google always the Google flow (account chooser), even
+    when this browser already holds a web session for another account."""
     challenge, device = _validate_cli_start_params(code_challenge, device_name)
-    resolved = _resolve_request_user(request)
-    if resolved is not None:
-        return HTMLResponse(
-            _confirm_page(resolved[0], device, challenge), headers=_NO_STORE
-        )
     if auth_provider() != "google":
+        resolved = _resolve_request_user(request)
+        if resolved is not None:
+            return HTMLResponse(
+                _confirm_page(resolved[0], device, challenge), headers=_NO_STORE
+            )
         raise HTTPException(
             status_code=401,
             detail="login required: run `tokenage server login-link` on the server",
@@ -716,11 +775,13 @@ async def auth_cli_start(
     await asyncio.to_thread(check_signin_rate_limit, request)
     if auth_google.google_credentials() is None:
         raise HTTPException(status_code=503, detail="google oauth not configured")
-    state = secrets.token_urlsafe(24)
+    state = "cli." + secrets.token_urlsafe(24)
     nonce = secrets.token_urlsafe(24)
     redirect_uri = _google_redirect_uri()
     try:
-        url = await auth_google.build_authorize_url(redirect_uri, state, nonce)
+        url = await auth_google.build_authorize_url(
+            redirect_uri, state, nonce, prompt="select_account"
+        )
     except auth_google.OAuthFlowError:
         logger.exception("Failed to build Google authorize URL")
         raise HTTPException(status_code=503, detail="google oauth not configured")
@@ -761,7 +822,7 @@ def auth_cli_start_approve(
         raise HTTPException(status_code=401, detail="login required")
     check_cli_approve_rate_limit(resolved[0].id)
     code = _mint_cli_code(resolved[0], device, challenge, resolved[1])
-    return HTMLResponse(_code_page(code, device), headers=_NO_STORE)
+    return HTMLResponse(_code_page(code, device, resolved[0].email), headers=_NO_STORE)
 
 
 @router.post("/auth/cli/exchange")

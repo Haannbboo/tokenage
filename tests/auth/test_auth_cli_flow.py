@@ -4,6 +4,7 @@ The Google handshake is mocked at the same seam functions as
 test_auth_web.py; the one-time code + PKCE exchange run for real.
 """
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -18,6 +19,7 @@ from sqlalchemy import text
 from tests.conftest import asgi_post, drain
 
 SESSION_COOKIE = "tokenage_session"
+OAUTH_STATE_COOKIE = "tokenage_oauth_state"
 
 
 def _routes_module():
@@ -58,11 +60,12 @@ def _mock_google_flow(api_module, monkeypatch, *, email="a@example.com"):
             "sub": "google-123",
         }
 
-    async def fake_build(redirect_uri, state, nonce):
-        return (
+    async def fake_build(redirect_uri, state, nonce, prompt=None):
+        url = (
             f"https://accounts.google.com/o/oauth2/v2/auth?"
             f"redirect_uri={redirect_uri}&state={state}&nonce={nonce}"
         )
+        return f"{url}&prompt={prompt}" if prompt else url
 
     monkeypatch.setattr(_routes_module().auth_google, "exchange_code", fake_exchange)
     monkeypatch.setattr(_routes_module().auth_google, "verify_id_token", fake_verify)
@@ -146,39 +149,49 @@ def test_cli_start_without_a_user_is_401_under_local_provider(api_module):
     assert remote.post("/auth/cli/start", data=_start_params()).status_code == 401
 
 
-# ---------------------------------------------------------- session shortcut
+# ------------------------------------------------- Google ignores web session
 
 
-def test_session_shortcut_confirm_and_exchange(api_module, monkeypatch, fresh_db):
+def test_google_cli_start_ignores_web_session_and_exchanges_for_google_account(
+    api_module, monkeypatch, fresh_db
+):
+    # Under the google provider a held web session no longer shortcuts to the
+    # confirm page: GET always redirects to Google with the account chooser,
+    # and the CLI callback must not replace the existing web session cookie.
     _enable_auth(monkeypatch)
     client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    _web_login(api_module, monkeypatch, client, email="a@example.com")
+    web_session = client.cookies.get(SESSION_COOKIE)
+    assert web_session
+    # Google now returns a different account than the session's.
+    _mock_google_flow(api_module, monkeypatch, email="b@example.com")
     verifier, challenge = _pkce_pair()
     params = {
         "code_challenge": challenge,
         "device_name": "<evil>host",
     }
 
-    page = client.get("/auth/cli/start", params=params)
-    assert page.status_code == 200
-    assert "text/html" in page.headers["content-type"]
-    assert page.headers["cache-control"] == "no-store"
-    # Attacker-influenced device name is escaped in the reflected page.
-    assert "&lt;evil&gt;host" in page.text
-    assert "a@example.com" in page.text
-    assert "Only approve logins you started" in page.text
-    # The approve form posts back with the flow parameters as hidden inputs.
-    assert 'method="post"' in page.text and 'name="code_challenge"' in page.text
-    assert 'name="device_name"' in page.text
+    start = client.get("/auth/cli/start", params=params, follow_redirects=False)
+    assert start.status_code == 302
+    query = parse_qs(urlparse(start.headers["location"]).query)
+    assert query["prompt"] == ["select_account"]
+    state = query["state"][0]
 
-    # A browser submits the hidden inputs as form-encoded body fields.
-    approved = client.post("/auth/cli/start", data=params)
-    assert approved.status_code == 200
-    assert "text/html" in approved.headers["content-type"]
-    assert approved.headers["cache-control"] == "no-store"
-    # The code is delivered in the response body, never in a URL.
-    assert "location" not in approved.headers
-    code = _code_from_page(approved.text)
+    callback = client.get(
+        f"/auth/google/callback?code=the-code&state={state}", follow_redirects=False
+    )
+    assert callback.status_code == 200
+    assert "location" not in callback.headers
+    assert callback.headers["cache-control"] == "no-store"
+    # CLI callback sets no web session; the a@example.com one still works.
+    assert callback.cookies.get(SESSION_COOKIE) is None
+    assert client.cookies.get(SESSION_COOKIE) == web_session
+    assert client.get("/auth/me").json()["user"]["email"] == "a@example.com"
+    # Attacker-influenced device name is escaped in the reflected code page.
+    assert "&lt;evil&gt;host" in callback.text
+    # The code page names the account the code is for.
+    assert "b@example.com" in callback.text
+    code = _code_from_page(callback.text)
     assert re.fullmatch(
         r"[BCDFGHJKLMNPQRSTVWXZ]{4}(-[BCDFGHJKLMNPQRSTVWXZ]{4}){2}", code
     )
@@ -186,7 +199,7 @@ def test_session_shortcut_confirm_and_exchange(api_module, monkeypatch, fresh_db
     exchanged = _exchange(client, code, verifier)
     assert exchanged.status_code == 200
     body = exchanged.json()
-    assert body["user"]["email"] == "a@example.com"
+    assert body["user"]["email"] == "b@example.com"
     assert body["device_name"] == "<evil>host"
     assert body["device_id"]
     assert body["cli_token"].startswith("tokenage_cli_")
@@ -204,6 +217,187 @@ def test_session_shortcut_confirm_and_exchange(api_module, monkeypatch, fresh_db
         ("ingest", "<evil>host", True, True),
         ("web", "browser", False, True),
     ]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "not_allowlisted",
+        "access_denied",
+        "exchange_error",
+        "verify_error",
+        "unverified",
+    ],
+)
+def test_google_cli_callback_error_renders_page_for_signed_in_browser(
+    api_module, monkeypatch, fresh_db, mode
+):
+    # A signed-in browser that goes through Google for a CLI login must see
+    # the failure on an HTML page: a /?auth_error= redirect would land on the
+    # existing account's dashboard, where the SPA drops the error silently.
+    _enable_auth(monkeypatch, allowlist=["a@example.com"])
+    client = TestClient(api_module.app)
+    _web_login(api_module, monkeypatch, client, email="a@example.com")
+    web_session = client.cookies.get(SESSION_COOKIE)
+    assert web_session
+    _mock_google_flow(api_module, monkeypatch, email="b@example.com")
+    auth_google = _routes_module().auth_google
+    if mode == "exchange_error":
+
+        async def failing_exchange(redirect_uri, code):
+            raise auth_google.OAuthFlowError("boom")
+
+        monkeypatch.setattr(auth_google, "exchange_code", failing_exchange)
+    elif mode == "verify_error":
+
+        async def failing_verify(token, nonce):
+            raise auth_google.OAuthFlowError("boom")
+
+        monkeypatch.setattr(auth_google, "verify_id_token", failing_verify)
+    elif mode == "unverified":
+
+        async def unverified_verify(token, nonce):
+            return {
+                "email": "b@example.com",
+                "email_verified": False,
+                "name": "Bob",
+                "sub": "google-123",
+            }
+
+        monkeypatch.setattr(auth_google, "verify_id_token", unverified_verify)
+    verifier, challenge = _pkce_pair()
+    start = client.get(
+        "/auth/cli/start",
+        params={"code_challenge": challenge, "device_name": "myhost"},
+        follow_redirects=False,
+    )
+    assert start.status_code == 302
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+    assert client.cookies.get(OAUTH_STATE_COOKIE)
+
+    if mode == "access_denied":
+        callback = client.get(
+            f"/auth/google/callback?error=access_denied&state={state}",
+            follow_redirects=False,
+        )
+        assert "cancelled or denied" in callback.text
+    else:
+        callback = client.get(
+            f"/auth/google/callback?code=the-code&state={state}",
+            follow_redirects=False,
+        )
+        expected = {
+            "not_allowlisted": "not allowed to use this server",
+            "exchange_error": "Google sign-in failed.",
+            "verify_error": "Google sign-in failed.",
+            "unverified": "Google did not return a verified email address.",
+        }[mode]
+        assert expected in callback.text
+
+    assert callback.status_code == 400
+    assert "location" not in callback.headers
+    assert "text/html" in callback.headers["content-type"]
+    assert callback.headers["cache-control"] == "no-store"
+    assert "CLI login failed" in callback.text
+    assert "tokenage login" in callback.text
+    # The single-use OAuth state cookie is cleared; the web session is not.
+    assert OAUTH_STATE_COOKIE in callback.headers["set-cookie"]
+    assert client.cookies.get(OAUTH_STATE_COOKIE) is None
+    assert callback.cookies.get(SESSION_COOKIE) is None
+    assert client.cookies.get(SESSION_COOKIE) == web_session
+    assert client.get("/auth/me").json()["user"]["email"] == "a@example.com"
+
+
+def test_google_cli_callback_invalid_state_renders_error_page(
+    api_module, monkeypatch, fresh_db
+):
+    # A CLI callback whose state no longer matches the cookie (expired, or a
+    # newer login overwrote it) must show the CLI error page in a signed-in
+    # browser instead of silently redirecting to the dashboard — and must not
+    # delete the state cookie, which may belong to the newer login.
+    _enable_auth(monkeypatch)
+    client = TestClient(api_module.app)
+    _web_login(api_module, monkeypatch, client, email="a@example.com")
+    web_session = client.cookies.get(SESSION_COOKIE)
+    assert web_session
+
+    # A plain (web) invalid state still redirects.
+    plain = client.get(
+        "/auth/google/callback?code=the-code&state=badplain", follow_redirects=False
+    )
+    assert plain.status_code == 302
+    assert plain.headers["location"] == "/?auth_error=invalid_state"
+
+    _mock_google_flow(api_module, monkeypatch, email="b<evil>@example.com")
+    states = []
+    for _ in range(2):
+        _, challenge = _pkce_pair()
+        start = client.get(
+            "/auth/cli/start",
+            params={"code_challenge": challenge, "device_name": "myhost"},
+            follow_redirects=False,
+        )
+        assert start.status_code == 302
+        states.append(parse_qs(urlparse(start.headers["location"]).query)["state"][0])
+    assert all(state.startswith("cli.") for state in states)
+    cookie_before = client.cookies.get(OAUTH_STATE_COOKIE)
+    assert cookie_before
+
+    stale = client.get(
+        f"/auth/google/callback?code=the-code&state={states[0]}",
+        follow_redirects=False,
+    )
+    assert stale.status_code == 400
+    assert "location" not in stale.headers
+    assert "text/html" in stale.headers["content-type"]
+    assert "expired" in stale.text
+    assert "replaced by a newer login" in stale.text
+    assert "tokenage login" in stale.text
+    assert OAUTH_STATE_COOKIE not in stale.headers.get("set-cookie", "")
+    assert client.cookies.get(OAUTH_STATE_COOKIE) == cookie_before
+    assert client.cookies.get(SESSION_COOKIE) == web_session
+    assert client.get("/auth/me").json()["user"]["email"] == "a@example.com"
+
+    # The newer login still completes, and its code page names the chosen
+    # account (escaped).
+    callback = client.get(
+        f"/auth/google/callback?code=the-code&state={states[1]}",
+        follow_redirects=False,
+    )
+    assert callback.status_code == 200
+    assert _code_from_page(callback.text)
+    assert "b&lt;evil&gt;@example.com" in callback.text
+    assert "b<evil>@example.com" not in callback.text
+
+
+def test_real_build_authorize_url_forwards_prompt_offline(api_module, monkeypatch):
+    # The real authlib builder (not the fake above): Google's authorize URL
+    # is pinned in src/auth/google.py and building the URL is local string
+    # formatting, so this needs no network stub.
+    _enable_auth(monkeypatch)
+    auth_google = _routes_module().auth_google
+
+    async def build():
+        with_prompt = await auth_google.build_authorize_url(
+            "http://test/auth/google/callback",
+            "state1",
+            "nonce1",
+            prompt="select_account",
+        )
+        without_prompt = await auth_google.build_authorize_url(
+            "http://test/auth/google/callback", "state2", "nonce2"
+        )
+        return with_prompt, without_prompt
+
+    with_prompt, without_prompt = asyncio.run(build())
+    assert urlparse(with_prompt).netloc == "accounts.google.com"
+    with_query = parse_qs(urlparse(with_prompt).query)
+    assert with_query["prompt"] == ["select_account"]
+    assert with_query["state"] == ["state1"]
+    assert with_query["nonce"] == ["nonce1"]
+    without_query = parse_qs(urlparse(without_prompt).query)
+    assert "prompt" not in without_query
+    assert without_query["state"] == ["state2"]
 
 
 def test_post_without_session_is_401(api_module, monkeypatch, fresh_db):
@@ -231,7 +425,9 @@ def test_google_path_renders_code_page_without_web_session(
     start = client.get("/auth/cli/start", params=params, follow_redirects=False)
     assert start.status_code == 302
     assert start.headers["location"].startswith("https://accounts.google.com/")
-    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+    query = parse_qs(urlparse(start.headers["location"]).query)
+    assert query["prompt"] == ["select_account"]
+    state = query["state"][0]
 
     callback = client.get(
         f"/auth/google/callback?code=the-code&state={state}", follow_redirects=False
@@ -1035,3 +1231,8 @@ def test_google_cli_codes_spend_the_approve_budget(api_module, monkeypatch, fres
     )
     assert limited.status_code == 429
     assert 1 <= int(limited.headers["retry-after"]) <= 60
+    assert "text/html" in limited.headers["content-type"]
+    assert "Too many login attempts" in limited.text
+    assert "tokenage login" in limited.text
+    assert OAUTH_STATE_COOKIE in limited.headers["set-cookie"]
+    assert client.cookies.get(OAUTH_STATE_COOKIE) is None

@@ -79,11 +79,14 @@ def _ensure_registered() -> None:
     )
 
 
-async def build_authorize_url(redirect_uri: str, state: str, nonce: str) -> str:
+async def build_authorize_url(
+    redirect_uri: str, state: str, nonce: str, prompt: str | None = None
+) -> str:
     """Build the Google consent-screen URL for this state/nonce."""
     _ensure_registered()
+    extra = {"prompt": prompt} if prompt is not None else {}
     result = await oauth.google.create_authorization_url(
-        redirect_uri, state=state, nonce=nonce
+        redirect_uri, state=state, nonce=nonce, **extra
     )
     return str(result["url"])
 

@@ -688,34 +688,201 @@ def _mint_cli_code(
     return code
 
 
+# The CLI login pages are server-rendered, so they cannot use the dashboard's
+# bundle. These tokens mirror frontend/src/index.css (:root and
+# [data-theme="dark"]) and the login-gate card in frontend/src/App.css, and the
+# logo is the mark from frontend/public/favicon.svg inlined, so the pages stay
+# self-contained even when the dashboard was never built.
+_CLI_PAGE_CSS = """
+:root {
+  color-scheme: light;
+  --main-bg: #fafafa;
+  --card-bg: #ffffff;
+  --border-color: #e5e5e5;
+  --border-strong: #d4d4d4;
+  --surface-sunken: #f5f5f5;
+  --text-primary: #171717;
+  --text-secondary: #525252;
+  --text-muted: #8a8a8a;
+  --badge-error-bg: #fdf2f2;
+  --badge-error-text: #a23b3b;
+  --badge-warn-bg: #fbf5e9;
+  --badge-warn-text: #8a6620;
+  --btn-primary-bg: #171717;
+  --btn-primary-fg: #ffffff;
+  --color-green: oklch(0.55 0.150 152);
+  --r-sm: 4px;
+  --r-md: 6px;
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'PingFang SC',
+    'Microsoft YaHei', sans-serif;
+  --font-mono: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --main-bg: #111111;
+    --card-bg: #161616;
+    --border-color: #262626;
+    --border-strong: #333333;
+    --surface-sunken: #1c1c1c;
+    --text-primary: #ededed;
+    --text-secondary: #a3a3a3;
+    --text-muted: #737373;
+    --badge-error-bg: rgba(239, 128, 128, 0.12);
+    --badge-error-text: #e59a9a;
+    --badge-warn-bg: rgba(200, 168, 108, 0.12);
+    --badge-warn-text: #c8a86c;
+    --btn-primary-bg: #ededed;
+    --btn-primary-fg: #111111;
+    --color-green: oklch(0.78 0.165 152);
+  }
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--main-bg);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+.card {
+  width: 100%;
+  max-width: 400px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 32px;
+  background: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: var(--r-md);
+  text-align: center;
+}
+.logo { display: block; width: 32px; height: 32px; margin: 0 auto; }
+h2 { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+p { color: var(--text-muted); line-height: 1.5; }
+b { color: var(--text-primary); font-weight: 600; }
+p code {
+  padding: 1px 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+  background: var(--surface-sunken);
+  border-radius: var(--r-sm);
+}
+#cli-code {
+  display: inline-block;
+  padding: 10px 14px;
+  font-family: var(--font-mono);
+  font-size: 1.75rem;
+  letter-spacing: 0.12em;
+  color: var(--text-primary);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-color);
+  border-radius: var(--r-md);
+}
+button {
+  font: inherit;
+  cursor: pointer;
+  border: none;
+  background: none;
+  color: inherit;
+}
+.btn-primary {
+  padding: 6px 14px;
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  border: 1px solid var(--btn-primary-bg);
+  border-radius: var(--r-md);
+  font-size: 12px;
+  font-weight: 500;
+}
+.btn-primary:hover { opacity: 0.88; }
+:focus-visible { outline: 2px solid var(--color-green); outline-offset: 2px; }
+#copy-status { color: var(--text-secondary); font-size: 12px; }
+.warn {
+  padding: 10px 14px;
+  background: var(--badge-warn-bg);
+  color: var(--badge-warn-text);
+  border-radius: var(--r-md);
+  font-size: 12px;
+  text-align: left;
+}
+.error {
+  padding: 10px 14px;
+  background: var(--badge-error-bg);
+  color: var(--badge-error-text);
+  border-radius: var(--r-md);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+}
+.warn b { color: inherit; }
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 6px;
+}
+.actions input[type="hidden"] { display: none; }
+.actions a { color: var(--text-muted); font-size: 12px; text-decoration: none; }
+.actions a:hover { color: var(--text-primary); }
+"""
+
+_CLI_PAGE_LOGO = """<svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+<defs><linearGradient id="g" x1="10" x2="54" y1="8" y2="56" gradientUnits="userSpaceOnUse">
+<stop stop-color="#1456f0"/><stop offset=".55" stop-color="#3daeff"/><stop offset="1" stop-color="#ea5ec1"/>
+</linearGradient></defs>
+<rect width="64" height="64" fill="#181e25" rx="18"/>
+<path fill="url(#g)" d="M16 17h32v8H36v22h-8V25H16v-8Z"/>
+<circle cx="46" cy="18" r="5" fill="#fff" fill-opacity=".86"/>
+</svg>"""
+
+
+def _cli_page(title: str, body: str) -> str:
+    """Wrap a CLI login page body in the shared dashboard-style shell."""
+    return (
+        "<!doctype html>\n"
+        '<html lang="en"><head><meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{html.escape(title)}</title>\n"
+        f"<style>{_CLI_PAGE_CSS}</style></head>\n"
+        f'<body><main class="card">{_CLI_PAGE_LOGO}\n{body}\n</main></body></html>'
+    )
+
+
 def _confirm_page(user: User, device_name: str, code_challenge: str) -> str:
-    return f"""<!doctype html>
-<html><head><title>tokenage CLI login</title></head>
-<body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto;">
-<h2>CLI login request</h2>
+    return _cli_page(
+        "tokenage CLI login",
+        f"""<h2>CLI login request</h2>
 <p>A CLI on device <b>{html.escape(device_name)}</b> is requesting access to
 tokenage as <b>{html.escape(user.email)}</b>.</p>
-<p><b>Only approve logins you started in a terminal you are looking at.</b></p>
-<form method="post" action="/auth/cli/start">
+<p class="warn"><b>Only approve logins you started in a terminal you are looking at.</b></p>
+<form method="post" action="/auth/cli/start" class="actions">
 <input type="hidden" name="code_challenge" value="{html.escape(code_challenge, quote=True)}">
 <input type="hidden" name="device_name" value="{html.escape(device_name, quote=True)}">
-<button type="submit">Approve</button>
-<a href="/" style="margin-left: 1rem;">Cancel</a>
-</form>
-</body></html>"""
+<button type="submit" class="btn-primary">Approve</button>
+<a href="/">Cancel</a>
+</form>""",
+    )
 
 
 def _cli_error_page(
     reason: str, *, status_code: int = 400, clear_state: bool = True
 ) -> HTMLResponse:
     response = HTMLResponse(
-        f"""<!doctype html>
-<html><head><title>tokenage CLI login</title></head>
-<body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto;">
-<h2>CLI login failed</h2>
-<p>{html.escape(reason)}</p>
-<p>Run <code>tokenage login</code> again to try again.</p>
-</body></html>""",
+        _cli_page(
+            "tokenage CLI login",
+            f"""<h2>CLI login failed</h2>
+<p class="error">{html.escape(reason)}</p>
+<p>Run <code>tokenage login</code> again to try again.</p>""",
+        ),
         status_code=status_code,
         headers=_NO_STORE,
     )
@@ -725,40 +892,16 @@ def _cli_error_page(
 
 
 def _code_page(code: str, device_name: str, email: str) -> str:
-    return f"""<!doctype html>
-<html><head><title>tokenage CLI login</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-body {{ font-family: system-ui, sans-serif; max-width: 32rem; margin: 4rem auto; padding: 0 1rem; }}
-#cli-code {{
-  display: inline-block;
-  font-size: 2rem;
-  letter-spacing: 0.15em;
-  padding: 0.5rem 0.75rem;
-  border: 1px solid #bbb;
-  border-radius: 6px;
-  background: #f5f5f5;
-}}
-#copy-button {{
-  font: inherit;
-  padding: 0.4rem 1rem;
-  border: 1px solid #666;
-  border-radius: 6px;
-  background: #fff;
-  cursor: pointer;
-}}
-#copy-button:hover {{ background: #eee; }}
-#copy-status {{ margin-left: 0.75rem; color: #444; }}
-</style></head>
-<body>
-<h2>CLI login code</h2>
+    return _cli_page(
+        "tokenage CLI login",
+        f"""<h2>CLI login code</h2>
 <p>Paste this code into your terminal
 for <b>{html.escape(email)}</b>
 (device <b>{html.escape(device_name)}</b>):</p>
 <p><code id="cli-code">{html.escape(code)}</code></p>
-<p><button type="button" id="copy-button" onclick="copyCode()">Copy</button>
+<p><button type="button" id="copy-button" class="btn-primary" onclick="copyCode()">Copy</button>
 <span id="copy-status" role="status" aria-live="polite"></span></p>
-<p><b>Only paste this code into a terminal you are looking at.</b> Never give it to anyone else; if you did not start this login, close this page.</p>
+<p class="warn"><b>Only paste this code into a terminal you are looking at.</b> Never give it to anyone else; if you did not start this login, close this page.</p>
 <script>
 var resetTimer = null;
 
@@ -821,8 +964,8 @@ function copyCode() {{
     showManualCopy();
   }}
 }}
-</script>
-</body></html>"""
+</script>""",
+    )
 
 
 @router.get("/auth/cli/start")

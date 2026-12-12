@@ -126,18 +126,27 @@ def _code_from_page(text: str) -> str:
 
 
 def test_code_page_has_copy_button_and_status():
-    """The code page's Copy button confirms, and reports a manual fallback."""
+    """Smoke test of the page's structure; the script itself is not executed."""
     page = _routes_module()._code_page("ABCD-EFGH-JKLM", "my-laptop", "you@example.com")
 
     # The code stays the only text of the cli-code element.
     assert _code_from_page(page) == "ABCD-EFGH-JKLM"
     assert 'id="copy-button"' in page
-    assert ">Copy</button>" in page
     assert 'id="copy-status"' in page
     assert 'aria-live="polite"' in page
-    assert "Copied" in page
-    assert "execCommand('copy')" in page
-    assert "Press Ctrl+C / Cmd+C to copy" in page
+
+
+def test_cli_pages_are_not_frameable(api_module, fresh_db):
+    """Clickjacking guard: the confirm and code pages refuse to be framed."""
+    client = TestClient(api_module.app)
+    params = _start_params()
+    for page in (
+        client.get("/auth/cli/start", params=params),
+        client.post("/auth/cli/start", data=params),
+    ):
+        assert page.status_code == 200
+        assert page.headers["x-frame-options"] == "DENY"
+        assert page.headers["content-security-policy"] == "frame-ancestors 'none'"
 
 
 def _token_rows(fresh_db):

@@ -42,6 +42,13 @@ logger = logging.getLogger(__name__)
 SESSION_COOKIE_NAME = "tokenage_session"
 OAUTH_STATE_COOKIE_NAME = "tokenage_oauth_state"
 _NO_STORE = {"Cache-Control": "no-store"}
+# The CLI login pages must never be framed: a framed Approve or Copy click
+# would let another site drive the login (clickjacking).
+_CLI_PAGE_HEADERS = {
+    **_NO_STORE,
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+}
 
 router = APIRouter()
 
@@ -499,7 +506,9 @@ async def auth_google_callback(request: Request):
         code = await asyncio.to_thread(
             _mint_cli_code, user, device, str(cli_flow.get("code_challenge") or "")
         )
-        code_response = HTMLResponse(_code_page(code, device, email), headers=_NO_STORE)
+        code_response = HTMLResponse(
+            _code_page(code, device, email), headers=_CLI_PAGE_HEADERS
+        )
         # Not a _frontend_redirect, so clear the state cookie here: this
         # browser cannot replay the callback.
         code_response.delete_cookie(OAUTH_STATE_COOKIE_NAME)
@@ -884,7 +893,7 @@ def _cli_error_page(
 <p>Run <code>tokenage login</code> again to try again.</p>""",
         ),
         status_code=status_code,
-        headers=_NO_STORE,
+        headers=_CLI_PAGE_HEADERS,
     )
     if clear_state:
         response.delete_cookie(OAUTH_STATE_COOKIE_NAME)
@@ -905,63 +914,51 @@ for <b>{html.escape(email)}</b>
 <script>
 var resetTimer = null;
 
-function selectCode() {{
-  var el = document.getElementById('cli-code');
+// The only feedback writer: it always cancels the pending reset first, so an
+// older timer can never wipe a newer message.
+function setFeedback(label, status, autoClear) {{
+  clearTimeout(resetTimer);
+  resetTimer = null;
+  document.getElementById('copy-button').textContent = label;
+  document.getElementById('copy-status').textContent = status;
+  if (autoClear) {{
+    resetTimer = setTimeout(function () {{
+      setFeedback('Copy', '', false);
+    }}, 2000);
+  }}
+}}
+
+// The single fallback: leave the code selected and ask for a manual copy.
+function manualCopy() {{
   var range = document.createRange();
-  range.selectNodeContents(el);
+  range.selectNodeContents(document.getElementById('cli-code'));
   var selection = window.getSelection();
   selection.removeAllRanges();
   selection.addRange(range);
-}}
-
-function setStatus(text) {{
-  document.getElementById('copy-status').textContent = text;
-}}
-
-function showCopied() {{
-  var button = document.getElementById('copy-button');
-  button.textContent = 'Copied';
-  setStatus('Code copied to the clipboard.');
-  if (resetTimer) {{
-    clearTimeout(resetTimer);
-  }}
-  resetTimer = setTimeout(function () {{
-    button.textContent = 'Copy';
-    setStatus('');
-  }}, 2000);
-}}
-
-function showManualCopy() {{
-  document.getElementById('copy-button').textContent = 'Copy';
-  setStatus('Press Ctrl+C / Cmd+C to copy');
-}}
-
-// Select the code and use the old command; the selection stays if it fails.
-function copyWithExecCommand() {{
-  selectCode();
-  try {{
-    return document.execCommand('copy');
-  }} catch (err) {{
-    return false;
-  }}
+  setFeedback('Copy', 'Code selected. Copy it manually.', false);
 }}
 
 function copyCode() {{
   var text = document.getElementById('cli-code').textContent;
   if (navigator.clipboard && navigator.clipboard.writeText) {{
-    navigator.clipboard.writeText(text).then(showCopied, function () {{
-      if (copyWithExecCommand()) {{
-        showCopied();
-      }} else {{
-        showManualCopy();
-      }}
-    }});
+    // A rejection settles after the click, where execCommand('copy') is
+    // refused for lack of a user gesture: go straight to the manual path.
+    navigator.clipboard.writeText(text).then(function () {{
+      setFeedback('Copied', 'Code copied to the clipboard.', true);
+    }}, manualCopy);
     return;
   }}
-  if (copyWithExecCommand()) {{
-    showCopied();
-  }} else {{
-    showManualCopy();
+  // No Clipboard API (plain HTTP): this click's user gesture still authorises
+  // the legacy copy, and the selection manualCopy() made stays if it fails.
+  manualCopy();
+  var copied = false;
+  try {{
+    copied = document.execCommand('copy');
+  }} catch (err) {{
+    copied = false;
+  }}
+  if (copied) {{
+    setFeedback('Copied', 'Code copied to the clipboard.', true);
   }}
 }}
 </script>""",
@@ -982,7 +979,7 @@ async def auth_cli_start(
         resolved = _resolve_request_user(request)
         if resolved is not None:
             return HTMLResponse(
-                _confirm_page(resolved[0], device, challenge), headers=_NO_STORE
+                _confirm_page(resolved[0], device, challenge), headers=_CLI_PAGE_HEADERS
             )
         raise HTTPException(
             status_code=401,
@@ -1038,7 +1035,9 @@ def auth_cli_start_approve(
         raise HTTPException(status_code=401, detail="login required")
     check_cli_approve_rate_limit(resolved[0].id)
     code = _mint_cli_code(resolved[0], device, challenge, resolved[1])
-    return HTMLResponse(_code_page(code, device, resolved[0].email), headers=_NO_STORE)
+    return HTMLResponse(
+        _code_page(code, device, resolved[0].email), headers=_CLI_PAGE_HEADERS
+    )
 
 
 @router.post("/auth/cli/exchange")

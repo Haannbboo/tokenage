@@ -932,3 +932,179 @@ def test_disable_finishes_a_cursor_cleanup_the_manifest_left_behind(
 
     assert mcode.disable(target(tmp_path), None) == SKIPPED
     assert not mcode_hooks.state_dir().exists()
+
+
+# ---------------------------------------------------- mid-turn reporting
+
+
+def state() -> dict:
+    return json.loads(next(mcode_hooks.state_dir().glob("*.json")).read_text())
+
+
+def test_post_tool_use_reports_the_rows_a_running_turn_has_finished(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    """A long turn no longer waits for Stop: each tool call sends the rows
+    before it, and keeps only the row that may still get tools."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    first = add_row(db)
+    tool = {"tool_name": "read", "tool_use_id": "toolu_1"}
+    hook("pre-tool-use", monkeypatch, capsys, **tool)
+    hook("post-tool-use", monkeypatch, capsys, duration_ms=42, **tool)
+    # The newest row of its turn can still receive a call: nothing is sent.
+    assert spool_files(tmp_path) == []
+
+    second = add_row(db)
+    hook("post-tool-use", monkeypatch, capsys, tool_name="bash", tool_use_id="t2")
+    assert [row_of(r) for r in completions(tmp_path)] == [first]
+    assert state()["cursor"] == first
+
+    hook("stop", monkeypatch, capsys)  # Stop still sends everything.
+    assert [row_of(r) for r in completions(tmp_path)] == [first, second]
+    (read,) = [r for r in spooled(tmp_path) if r.get("tool_name") == "read"]
+    assert row_of(read) == first and read["duration_ms"] == "42"
+    (bash,) = [r for r in spooled(tmp_path) if r.get("tool_name") == "bash"]
+    assert row_of(bash) == second
+    assert state()["tools"] == []
+
+
+def test_parallel_tool_calls_are_not_lost_to_a_mid_turn_drain(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    """One response asks for two tools. The first PostToolUse must not spool
+    its row: the second call would find it already sent and be dropped."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    asked = add_row(db)
+    one = {"tool_name": "read", "tool_use_id": "toolu_a"}
+    two = {"tool_name": "bash", "tool_use_id": "toolu_b"}
+    hook("pre-tool-use", monkeypatch, capsys, **one)
+    hook("pre-tool-use", monkeypatch, capsys, **two)
+    hook("post-tool-use", monkeypatch, capsys, duration_ms=10, **one)
+    assert spool_files(tmp_path) == []
+    hook("post-tool-use", monkeypatch, capsys, duration_ms=20, **two)
+    assert spool_files(tmp_path) == []
+
+    add_row(db)
+    hook("stop", monkeypatch, capsys)
+    decisions = [
+        r for r in spooled(tmp_path) if r["event.name"].endswith("tool_decision")
+    ]
+    assert [r["tool_name"] for r in decisions] == ["read", "bash"]
+    assert {row_of(r) for r in decisions} == {asked}
+    assert [r["duration_ms"] for r in decisions] == ["10", "20"]
+
+
+def test_a_row_with_a_call_still_running_is_held_until_the_call_finishes(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    """A call whose PostToolUse has not arrived keeps its row unsent even when
+    a later request of the same turn is already the newest row."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    asked = add_row(db)
+    slow = {"tool_name": "read", "tool_use_id": "toolu_1"}
+    hook("pre-tool-use", monkeypatch, capsys, **slow)
+    newest = add_row(db)
+    hook("post-tool-use", monkeypatch, capsys, tool_name="bash", tool_use_id="t2")
+    assert spool_files(tmp_path) == []
+
+    hook("post-tool-use", monkeypatch, capsys, duration_ms=42, **slow)
+    assert [row_of(r) for r in completions(tmp_path)] == [asked]
+    (read,) = [r for r in spooled(tmp_path) if r.get("tool_name") == "read"]
+    assert row_of(read) == asked and read["duration_ms"] == "42"
+
+    hook("stop", monkeypatch, capsys)
+    assert [row_of(r) for r in completions(tmp_path)] == [asked, newest]
+
+
+def test_another_sessions_newest_row_is_not_spooled_by_this_sessions_hook(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    """Two sessions share one cursor: the row a concurrent session may still
+    attach tools to is held by either session's PostToolUse."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    other = add_row(db, session_id="mvs_other")
+    mine = add_row(db)
+    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
+    assert spool_files(tmp_path) == []
+
+    hook(
+        "post-tool-use",
+        monkeypatch,
+        capsys,
+        session_id="mvs_other",
+        tool_name="bash",
+        tool_use_id="t2",
+    )
+    assert spool_files(tmp_path) == []
+
+    hook("stop", monkeypatch, capsys)
+    assert [row_of(r) for r in completions(tmp_path)] == [other, mine]
+    assert [r["tool_name"] for r in spooled(tmp_path) if "tool_name" in r] == [
+        "bash",
+        "read",
+    ]
+
+
+def test_no_row_is_sent_twice_by_post_tool_use_then_stop(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    rows = [add_row(db) for _ in range(5)]
+    for index in range(5):
+        hook(
+            "post-tool-use",
+            monkeypatch,
+            capsys,
+            tool_name="read",
+            tool_use_id=f"t{index}",
+        )
+        add_row(db)
+    hook("stop", monkeypatch, capsys)
+    hook("stop", monkeypatch, capsys)
+
+    sent = [row_of(r) for r in completions(tmp_path)]
+    assert sent == rows + [rows[-1] + index + 1 for index in range(5)]
+    assert len(set(sent)) == len(sent)
+
+
+def test_a_post_tool_use_timeout_keeps_the_batches_it_spooled(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    """The hook's time budget is unchanged: a PostToolUse drain that runs out
+    mid-way saves the cursor of what it spooled and sends nothing twice."""
+    db = data_dir / mcode_hooks.LEDGER
+    # The budget is simulated below; the real SIGALRM would make this depend
+    # on how loaded the machine running the suite is.
+    monkeypatch.setattr(mcode_hooks, "TIMEOUT_SECONDS", 60)
+    hook("session-start", monkeypatch, capsys)  # Cursor at 0.
+    add_row(db, repeat=250)
+    add_row(db, turn="turn_2")  # The newest of its turn: held.
+    hook("pre-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t")
+    records = mcode_hooks._row_records
+    converted = []
+
+    def converting(row, *args):
+        converted.append(row[0])
+        if len(converted) > mcode_hooks.DRAIN_ROWS:  # The budget ends in page 2.
+            raise TimeoutError()  # What SIGALRM raises in main().
+
+        return records(row, *args)
+
+    monkeypatch.setattr(mcode_hooks, "_row_records", converting)
+    hook("post-tool-use", monkeypatch, capsys, duration_ms=1, tool_use_id="t")
+    monkeypatch.setattr(mcode_hooks, "_row_records", records)
+
+    assert sorted(row_of(r) for r in completions(tmp_path)) == list(range(1, 101))
+    assert state()["cursor"] == 100
+    assert [tool["row_id"] for tool in state()["tools"]] == [250]
+
+    hook("post-tool-use", monkeypatch, capsys, tool_name="bash", tool_use_id="t2")
+    assert sorted(row_of(r) for r in completions(tmp_path)) == list(range(1, 250))
+    hook("stop", monkeypatch, capsys)
+    assert sorted(row_of(r) for r in completions(tmp_path)) == list(range(1, 252))
+    assert state()["tools"] == []

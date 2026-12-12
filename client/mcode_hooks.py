@@ -5,7 +5,9 @@ mcode records one row per model request in its own SQLite ledger,
 store-wide cursor, opened read-only, and spool them as OTLP JSON for the client
 service to deliver. Rows are committed before the hooks fire, and draining on
 SessionStart as well as Stop recovers the rows of failed or cancelled turns,
-for which mcode skips Stop.
+for which mcode skips Stop. PostToolUse drains too, so a long turn reports
+usage as it goes; it holds back the rows that may still receive tool calls
+(``_unfinished``) and leaves them to a later hook.
 
 Standard library only, because every hook is a cold start inside the agent's
 turn. Only usage metadata is read: ids, time, model and token counts, plus tool
@@ -562,13 +564,45 @@ def _row_records(
     return records
 
 
+def _unfinished(state: dict, conn: sqlite3.Connection, cursor: int) -> set[int]:
+    """The ids past the cursor that may still receive a tool call.
+
+    ``_tool`` binds a call to the newest row of its session and turn, so that
+    row can still gain tools: a parallel call whose hook has not fired yet
+    would find its row already spooled and lose it. A row with a call whose
+    PostToolUse has not arrived is held for the same reason. Only rows past
+    the cursor are considered; a spooled row never becomes the newest again,
+    because ids only grow.
+    """
+    rows = conn.execute(
+        f"SELECT MAX(id) FROM {TABLE} WHERE id > ? GROUP BY session_id, turn_id",
+        (cursor,),
+    ).fetchall()
+    return {row[0] for row in rows if _is_int(row[0])} | {
+        tool["row_id"]
+        for tool in state["tools"]
+        if tool["row_id"] > cursor and tool.get("duration_ms") is None
+    }
+
+
 def _drain(
-    state: dict, conn: sqlite3.Connection, store: str, bound: str, now_ms: int, save
+    state: dict,
+    conn: sqlite3.Connection,
+    store: str,
+    bound: str,
+    now_ms: int,
+    save,
+    hold: bool = False,
 ) -> None:
     """Spool rows past the cursor. The cursor passes only rows that are durably
     spooled (or never sent); the rest are read again by a later hook. Every
     spooled batch is checkpointed, so a time budget that runs out further on
-    never spools the same batch again."""
+    never spools the same batch again.
+
+    ``hold`` (PostToolUse) stops before the first row that may still receive a
+    tool call: the cursor is one integer, so a held row and everything after it
+    wait for a later hook or for Stop, which drains everything.
+    """
     now_ns = now_ms * 1_000_000
     envelope = len(_payload([]))
     endpoints = _endpoints(data_dir())
@@ -583,6 +617,12 @@ def _drain(
             f"SELECT {', '.join(COLUMNS)} FROM {TABLE} WHERE id > ? ORDER BY id LIMIT ?",
             (state["cursor"], DRAIN_ROWS),
         ).fetchall()
+        if hold and rows:
+            unfinished = _unfinished(state, conn, state["cursor"])
+            for index, row in enumerate(rows):
+                if row[0] in unfinished:
+                    rows = rows[:index]
+                    break
         # Keep each row in one file, its completion after its decisions.
         batches: list[tuple[list[dict], int]] = []  # (records, last row id)
         batch: list[dict] = []
@@ -665,6 +705,11 @@ def _handle(event: str) -> None:
         entry = _tool(state, conn, payload, now_ms - (duration or 0))
         if entry is not None and duration is not None:
             entry["duration_ms"] = duration
+        if event == "post-tool-use":
+            # The turn is still running: report the rows it has finished, and
+            # leave the ones that may still get tool calls to a later hook.
+            assert bound is not None
+            _drain(state, conn, store, bound, now_ms, save, hold=True)
 
     _with_store(bound, update)
     if event == "session-start":

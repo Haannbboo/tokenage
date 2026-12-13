@@ -90,7 +90,7 @@ Dashboard：https://app.tokenage.dev/
 | Session 和 project | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 工具调用及耗时 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 失败的请求 | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ |
-| 实时更新 | ✅ | ✅ | ✅ | ✅ | 每轮结束后 | 每轮结束后 |
+| 实时更新 | ✅ | ✅ | ✅ | ✅ | 每轮结束后 | 轮次进行中尽量上报，其余在每轮结束后 |
 | **🔒 Prompts、responses、transcripts、代码** | | | **永不离开你的机器** | | | |
 
 <sub>➖ 该 agent 不上报这项数据。数据通过各 agent 内置的 OpenTelemetry export（Claude Code、Codex）或 tokenage plugin（OpenCode、Kilo、Antigravity、MiniMax Code）采集；`tokenage login` 会完成配置。</sub>

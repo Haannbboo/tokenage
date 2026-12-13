@@ -90,7 +90,7 @@ Dashboard: https://app.tokenage.dev/
 | Sessions and projects | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Tool calls and duration | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Failed requests | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ |
-| Real-time updates | ✅ | ✅ | ✅ | ✅ | After each turn | After each turn |
+| Real-time updates | ✅ | ✅ | ✅ | ✅ | After each turn | During the turn (best-effort), rest after each turn |
 | **🔒 Prompts, responses, transcripts, code** | | | **Never leave your machine** | | | |
 
 <sub>➖ The agent doesn't report it. Captured through each agent's built-in OpenTelemetry export (Claude Code, Codex) or the tokenage plugin (OpenCode, Kilo, Antigravity, MiniMax Code); `tokenage login` sets it up.</sub>

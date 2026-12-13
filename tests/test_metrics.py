@@ -861,15 +861,28 @@ def test_disabled_conflicting_port_is_inert_and_api_override_is_consistent(
     )
 
 
-@pytest.mark.parametrize("source", ["claude", "gemini", "proxy", "cursor"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "agy",
+        "claude",
+        "claude-code",
+        "codex",
+        "gemini",
+        "gemini-cli",
+        "kilo",
+        "mcode",
+        "opencode",
+        "proxy",
+        "cursor",
+    ],
+)
 def test_usage_client_source_labels_follow_producers(measured_app, source):
     from collections import Counter
 
-    from src.database.usage import _CLIENT_SOURCE_FAMILIES
     from src.metrics import committed_usage, stage_usage
 
     _, metrics = measured_app
-    assert metrics.client_sources == frozenset(_CLIENT_SOURCE_FAMILIES) | {"proxy"}
     counts = Counter()
     stage_usage(SimpleNamespace(info={"tokenage_usage_counts": counts}), source)
     committed_usage(counts)

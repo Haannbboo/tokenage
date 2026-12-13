@@ -265,6 +265,7 @@ class AuthGateMiddleware(BaseHTTPMiddleware):
                 else None,
             )
         user, auth_token = resolved
+        # Limit per user and token kind so browsers can still revoke busy CLI tokens.
         if auth_token is not None:  # the loopback owner (no token) is exempt
             try:
                 retry_after = await asyncio.to_thread(

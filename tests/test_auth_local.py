@@ -343,7 +343,7 @@ def test_otlp_tokenless_loopback_is_401_under_google(
 # --------------------------------------------------------------- migration
 
 
-def test_api_is_rate_limited_per_user_but_loopback_owner_is_exempt(
+def test_api_limit_per_user_and_token_kind_exempts_loopback_owner(
     api_module, fresh_db, monkeypatch
 ):
     import src.config.app

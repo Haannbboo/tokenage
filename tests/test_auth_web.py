@@ -792,20 +792,32 @@ def test_devices_revoke_unknown_id_is_404(api_module, monkeypatch, fresh_db):
     assert response.status_code == 404
 
 
-def test_cli_can_only_revoke_its_current_device(api_module, monkeypatch, fresh_db):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cli_can_only_revoke_its_current_device(
+    api_module, monkeypatch, fresh_db, legacy
+):
     _enable_auth(monkeypatch)
     from src.auth.tokens import mint_device_tokens, mint_token, resolve_token
 
     web, user = mint_token("a@example.com", kind="web")
-    cli, _, device = mint_device_tokens(user.id, "first-installation", "first")
+    if legacy:
+        cli, _ = mint_token("a@example.com", kind="cli")
+        _, token = resolve_token(cli)
+        assert token.device_id is None
+        current_id = token.id
+    else:
+        cli, _, device = mint_device_tokens(user.id, "first-installation", "first")
+        current_id = device.id
     other, ingest, second = mint_device_tokens(user.id, "second-installation", "second")
     client = TestClient(api_module.app, headers={"Authorization": f"Bearer {cli}"})
     listing = client.get("/auth/devices").json()
-    assert [d["id"] for d in listing["devices"] if d["current"]] == [device.id]
+    assert [d["id"] for d in listing["devices"] if d["current"]] == [current_id]
     for target in (second.id, listing["web_sessions"][0]["id"]):
         assert client.post(f"/auth/devices/{target}/revoke").status_code == 404
     for token in (web, cli, other, ingest):
         assert resolve_token(token) is not None
+    assert client.post(f"/auth/devices/{current_id}/revoke").status_code == 204
+    assert resolve_token(cli) is None
 
 
 def test_exhausted_cli_budget_does_not_block_browser_revoke(

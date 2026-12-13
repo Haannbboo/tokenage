@@ -629,9 +629,9 @@ def auth_devices_revoke(
 # and the user pastes it into the terminal — one flow for local, SSH, and
 # cross-device (phone-browser) logins. The code is PKCE S256-bound to the
 # CLI's code_challenge and redeemed at /auth/cli/exchange with the
-# verifier. Under non-Google providers a browser that already resolves to a
-# user approves on a confirm page; under Google the flow always goes to
-# Google with prompt=select_account so a different account can be picked,
+# verifier. Non-Google providers require a web session cookie or the direct
+# loopback owner to approve on the confirm page. Google always uses
+# prompt=select_account so a different account can be picked,
 # and the CLI callback mints no web session (the existing one is untouched).
 
 _CODE_CHALLENGE_RE = re.compile(r"[A-Za-z0-9\-_]{43,128}")

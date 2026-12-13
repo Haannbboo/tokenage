@@ -268,7 +268,7 @@ class AuthGateMiddleware(BaseHTTPMiddleware):
         if auth_token is not None:  # the loopback owner (no token) is exempt
             try:
                 retry_after = await asyncio.to_thread(
-                    rate_limit_hit, f"api:{user.id}", "api_per_minute"
+                    rate_limit_hit, f"api:{user.id}:{auth_token.kind}", "api_per_minute"
                 )
             except TRANSIENT_DB_ERRORS as exc:
                 # Middleware runs outside FastAPI's route exception handlers.

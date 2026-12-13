@@ -473,25 +473,38 @@ def test_post_without_session_is_401(api_module, monkeypatch, fresh_db):
     assert response.status_code == 401
 
 
-def test_cli_bearer_cannot_approve_another_login(api_module, monkeypatch, fresh_db):
-    _enable_auth(monkeypatch)
-    browser = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, browser)
-    exchanged = _approve_and_exchange(browser, "first-device")
-    assert exchanged.status_code == 200
-    token = exchanged.json()["cli_token"]
-
+@pytest.mark.parametrize(
+    "kind,bearer,origin",
+    [
+        ("cli", True, False),
+        ("web", True, False),
+        ("cli", False, True),
+        ("cli", False, False),
+        ("ingest", False, False),
+    ],
+)
+def test_cli_start_refuses_ineligible_credentials_even_on_loopback(
+    api_module, fresh_db, kind, bearer, origin
+):
+    token, _ = _routes_module().mint_token("a@example.com", kind=kind)
     client = TestClient(api_module.app)
-    google = _routes_module().auth_google
-    with patch.object(google, "store_cli_code", wraps=google.store_cli_code) as store:
-        response = client.post(
-            "/auth/cli/start",
-            data=_start_params("second-device"),
-            headers={"Authorization": f"Bearer {token}"},
-        )
+    if bearer:
+        client.headers["authorization"] = f"Bearer {token}"
+    else:
+        client.cookies.set(SESSION_COOKIE, token)
+    if origin:
+        client.headers["origin"] = str(client.base_url).rstrip("/")
+
+    assert client.get("/auth/cli/start", params=_start_params()).status_code == 401
+    with (
+        patch.object(_routes_module().auth_google, "store_cli_code") as store,
+        patch.object(_routes_module(), "check_cli_approve_rate_limit") as limit,
+    ):
+        response = client.post("/auth/cli/start", data=_start_params())
     assert response.status_code == 401
     assert response.json()["detail"] == "login required"
     store.assert_not_called()
+    limit.assert_not_called()
 
 
 # ------------------------------------------------------------ Google path
@@ -531,10 +544,16 @@ def test_google_path_renders_code_page_without_web_session(
     assert exchanged.json()["device_name"] == "myhost"
 
 
+def _local_browser(api_module, email="a@example.com"):
+    token, _ = _routes_module().mint_token(email, kind="web", device_name="browser")
+    client = TestClient(api_module.app, client=("203.0.113.1", 1))
+    client.cookies.set(SESSION_COOKIE, token)
+    client.headers["origin"] = str(client.base_url).rstrip("/")
+    return client
+
+
 def test_exchange_normalizes_code(api_module, monkeypatch, fresh_db):
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     verifier, challenge = _pkce_pair()
     params = {"code_challenge": challenge, "device_name": "d"}
     approved = client.post("/auth/cli/start", data=params)
@@ -546,9 +565,7 @@ def test_exchange_normalizes_code(api_module, monkeypatch, fresh_db):
 
 
 def test_exchange_replay_fails(api_module, monkeypatch, fresh_db):
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     verifier, challenge = _pkce_pair()
     params = {"code_challenge": challenge, "device_name": "d"}
     approved = client.post("/auth/cli/start", data=params)
@@ -563,9 +580,7 @@ def test_exchange_replay_fails(api_module, monkeypatch, fresh_db):
 def test_exchange_wrong_verifier_fails_and_mints_nothing(
     api_module, monkeypatch, fresh_db
 ):
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     _, challenge = _pkce_pair()
     params = {"code_challenge": challenge, "device_name": "d"}
     approved = client.post("/auth/cli/start", data=params)
@@ -579,9 +594,7 @@ def test_exchange_wrong_verifier_fails_and_mints_nothing(
 
 def test_exchange_expired_code_fails(api_module, monkeypatch, fresh_db, isolated_home):
 
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     _, challenge = _pkce_pair()
     params = {"code_challenge": challenge, "device_name": "d"}
     approved = client.post("/auth/cli/start", data=params)
@@ -628,9 +641,7 @@ def test_malformed_client_fields_422_and_leave_the_code_unusable(
 ):
     # A rejected client_version must not consume the one-time code, and must
     # not answer 400 — the CLI retries 400 with an identical body three times.
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     verifier, challenge = _pkce_pair()
     approved = client.post(
         "/auth/cli/start",
@@ -667,9 +678,7 @@ def test_malformed_client_fields_422_and_leave_the_code_unusable(
 def test_relogin_keeps_running_agents_ingest_token(api_module, monkeypatch, fresh_db):
     from src.auth.tokens import resolve_token
 
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     first = _approve_and_exchange(client, "laptop", installation_key="a" * 64)
     assert first.status_code == 200
     first_tokens = first.json()
@@ -709,9 +718,7 @@ def test_relogin_does_not_keep_revoked_ingest_credentials(
 ):
     from src.auth.tokens import hash_token, resolve_token
 
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     first = _approve_and_exchange(client, "laptop", installation_key="a" * 64).json()
     engine = fresh_db.database_module.get_engine(fresh_db.db_path)
     with engine.begin() as conn:
@@ -750,9 +757,7 @@ def test_relogin_rejects_foreign_or_wrong_kind_ingest_token(
 ):
     from src.auth.tokens import mint_token, resolve_token
 
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     first = _approve_and_exchange(client, "laptop", installation_key="a" * 64).json()
     if candidate in ("other_device", "other_cli"):
         other = _approve_and_exchange(client, "other", installation_key="b" * 64).json()
@@ -815,9 +820,7 @@ def test_exchange_validation_never_echoes_ingest_token(
 def test_invalid_ingest_token_422_preserves_cli_code(
     api_module, monkeypatch, fresh_db, ingest_token
 ):
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     first = _approve_and_exchange(client, "laptop", installation_key="a" * 64)
     assert first.status_code == 200
     verifier, challenge = _pkce_pair()
@@ -850,9 +853,7 @@ def test_invalid_ingest_token_422_preserves_cli_code(
 def test_installed_machine_relogin_rotates_both_tokens_and_revoke_stops_ingest(
     api_module, otlp_module, monkeypatch, fresh_db
 ):
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     installation_key = "a" * 64
     first = _approve_and_exchange(
         client,
@@ -906,9 +907,7 @@ def test_installed_machine_relogin_rotates_both_tokens_and_revoke_stops_ingest(
 
 
 def test_same_hostname_distinct_installations(api_module, monkeypatch, fresh_db):
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     from src.auth.tokens import resolve_token
 
     first = _approve_and_exchange(client, "laptop", installation_key="a" * 64)
@@ -935,16 +934,13 @@ def test_same_hostname_distinct_installations(api_module, monkeypatch, fresh_db)
 def test_installation_key_is_scoped_to_user_and_cross_user_revoke_is_404(
     api_module, monkeypatch, fresh_db
 ):
-    _enable_auth(monkeypatch)
-    first_client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, first_client, email="a@example.com")
+    first_client = _local_browser(api_module, email="a@example.com")
     first = _approve_and_exchange(
         first_client, "shared-hostname", installation_key="a" * 64
     )
     assert first.status_code == 200
 
-    second_client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, second_client, email="b@example.com")
+    second_client = _local_browser(api_module, email="b@example.com")
     second = _approve_and_exchange(
         second_client,
         "shared-hostname",
@@ -967,9 +963,7 @@ def test_installation_key_is_scoped_to_user_and_cross_user_revoke_is_404(
 def test_exchange_creates_device_pair_and_leaves_unlinked_tokens_alone(
     api_module, monkeypatch, fresh_db
 ):
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
 
     tokens = _routes_module().mint_token
     tokens("a@example.com", kind="cli", device_name="myhost")
@@ -1131,15 +1125,12 @@ def test_user_revoke_kills_approved_codes_and_devices(
 ):
     from src.auth.tokens import list_user_devices, revoke_user_tokens
 
-    _enable_auth(monkeypatch)
-    victim = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, victim)
+    victim = _local_browser(api_module)
     installed = _approve_and_exchange(victim, "laptop")
     assert installed.status_code == 200
     verifier, challenge = _pkce_pair()
     pending = victim.post("/auth/cli/start", data={"code_challenge": challenge})
-    other = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, other, email="b@example.com")
+    other = _local_browser(api_module, email="b@example.com")
     other_verifier, other_challenge = _pkce_pair()
     other_pending = other.post(
         "/auth/cli/start", data={"code_challenge": other_challenge}
@@ -1160,12 +1151,10 @@ def test_exchange_applies_current_email_policy(api_module, monkeypatch, fresh_db
     import src.config.app
     from src.auth.tokens import get_local_owner
 
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     verifier, challenge = _pkce_pair()
     pending = client.post("/auth/cli/start", data={"code_challenge": challenge})
-    src.config.app.CONFIG["auth"]["allowlist"] = ["b@example.com"]
+    _enable_auth(monkeypatch, allowlist=["b@example.com"])
     tokens_before = len(_token_rows(fresh_db))
     response = _exchange(client, _code_from_page(pending.text), verifier)
     assert response.status_code == 403
@@ -1254,9 +1243,7 @@ def test_revoke_during_exchange_waits_and_revokes_what_it_minted(
 
     from src.auth import tokens
 
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     verifier, challenge = _pkce_pair()
     approved = client.post("/auth/cli/start", data={"code_challenge": challenge})
     revoker = threading.Thread(
@@ -1284,17 +1271,14 @@ def test_revoke_during_exchange_waits_and_revokes_what_it_minted(
 
 
 def test_cli_approvals_are_budgeted_per_user(api_module, monkeypatch, fresh_db):
-    _enable_auth(monkeypatch)
-    client = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, client)
+    client = _local_browser(api_module)
     for _ in range(10):
         approved = client.post("/auth/cli/start", data={"code_challenge": "a" * 43})
         assert approved.status_code == 200
     limited = client.post("/auth/cli/start", data={"code_challenge": "a" * 43})
     assert limited.status_code == 429
     assert 1 <= int(limited.headers["retry-after"]) <= 60
-    other = TestClient(api_module.app)
-    _web_login(api_module, monkeypatch, other, email="b@example.com")
+    other = _local_browser(api_module, email="b@example.com")
     assert (
         other.post("/auth/cli/start", data={"code_challenge": "a" * 43})
     ).status_code == 200

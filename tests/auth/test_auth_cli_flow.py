@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import secrets
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -470,6 +471,27 @@ def test_post_without_session_is_401(api_module, monkeypatch, fresh_db):
     client = TestClient(api_module.app)
     response = client.post("/auth/cli/start", data=_start_params())
     assert response.status_code == 401
+
+
+def test_cli_bearer_cannot_approve_another_login(api_module, monkeypatch, fresh_db):
+    _enable_auth(monkeypatch)
+    browser = TestClient(api_module.app)
+    _web_login(api_module, monkeypatch, browser)
+    exchanged = _approve_and_exchange(browser, "first-device")
+    assert exchanged.status_code == 200
+    token = exchanged.json()["cli_token"]
+
+    client = TestClient(api_module.app)
+    google = _routes_module().auth_google
+    with patch.object(google, "store_cli_code", wraps=google.store_cli_code) as store:
+        response = client.post(
+            "/auth/cli/start",
+            data=_start_params("second-device"),
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    assert response.status_code == 401
+    assert response.json()["detail"] == "login required"
+    store.assert_not_called()
 
 
 # ------------------------------------------------------------ Google path

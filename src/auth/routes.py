@@ -1052,14 +1052,14 @@ def auth_cli_start_approve(
     code_challenge: str | None = Form(default=None),
     device_name: str | None = Form(default=None),
 ):
-    """Approve the CLI login from the confirm page (requires a resolved user).
+    """Approve the CLI login as a web session or direct loopback owner.
 
     Cookie authentication requires a matching Origin or Referer; the loopback
     owner rule also refuses a cross-site Origin (see is_direct_loopback).
     """
     challenge, device = _validate_cli_start_params(code_challenge, device_name)
     resolved = _resolve_request_user(request)
-    if resolved is None:
+    if resolved is None or (resolved[1] is not None and resolved[1].kind != "web"):
         raise HTTPException(status_code=401, detail="login required")
     check_cli_approve_rate_limit(resolved[0].id)
     code = _mint_cli_code(resolved[0], device, challenge, resolved[1])

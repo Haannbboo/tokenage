@@ -65,7 +65,7 @@ def load_config(path: str | None = None) -> dict[str, Any]:
 
     rate_limits = config.setdefault("rate_limits", {})
     rate_limits.setdefault("ingest_per_minute", 1000)  # per token: OTLP + usage
-    rate_limits.setdefault("api_per_minute", 1200)  # per user: authenticated API
+    rate_limits.setdefault("api_per_minute", 1200)  # per user and token kind
     # signin: per client IP (IPv6 by /64), anonymous Google/CLI sign-in starts
     # and login links. Needs real client IPs (FORWARDED_ALLOW_IPS) before
     # enabling, or every caller behind the proxy shares one budget.

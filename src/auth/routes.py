@@ -162,18 +162,25 @@ def _require_cookie_origin(request: Request) -> None:
 
 def _resolve_request_user(
     request: Request,
+    *,
+    web_cookie_only: bool = False,
 ) -> tuple[User, AuthToken | None] | None:
     """Resolve the request to (user, auth_token), or None.
 
     A valid bearer/cookie token wins. A bearer token that doesn't resolve is
     None (no owner fallback). Otherwise a direct loopback request under the
     local provider is the owner (auth_token None); a stale cookie falls back
-    here so it can't lock the owner's browser out. Anything else is None.
+    here so it can't lock the owner's browser out. With web_cookie_only,
+    bearers and valid non-web cookies are refused even on loopback.
     """
     bearer = _bearer_token(request)
+    if web_cookie_only and bearer:
+        return None
     token = bearer or request.cookies.get(SESSION_COOKIE_NAME)
     if token:
         resolved = resolve_token(token)
+        if web_cookie_only and resolved is not None and resolved[1].kind != "web":
+            return None
         if resolved is not None and resolved[1].kind != "ingest":
             if bearer is None:
                 _require_cookie_origin(request)
@@ -606,6 +613,11 @@ def auth_devices_revoke(
     user: User = Depends(get_current_user),
 ):
     """Revoke a machine or legacy token owned by the caller."""
+    token = request.state.auth_token
+    if token is not None and token.kind != "web":
+        # Legacy CLI tokens appear as their own device in GET /auth/devices.
+        if device_id != (token.device_id or token.id):
+            raise HTTPException(status_code=404, detail="not found")
     if not revoke_device(device_id, user.id) and not revoke_token(device_id, user.id):
         raise HTTPException(status_code=404, detail="not found")
     return Response(status_code=204)
@@ -617,9 +629,9 @@ def auth_devices_revoke(
 # and the user pastes it into the terminal — one flow for local, SSH, and
 # cross-device (phone-browser) logins. The code is PKCE S256-bound to the
 # CLI's code_challenge and redeemed at /auth/cli/exchange with the
-# verifier. Under non-Google providers a browser that already resolves to a
-# user approves on a confirm page; under Google the flow always goes to
-# Google with prompt=select_account so a different account can be picked,
+# verifier. Non-Google providers require a web session cookie or the direct
+# loopback owner to approve on the confirm page. Google always uses
+# prompt=select_account so a different account can be picked,
 # and the CLI callback mints no web session (the existing one is untouched).
 
 _CODE_CHALLENGE_RE = re.compile(r"[A-Za-z0-9\-_]{43,128}")
@@ -999,12 +1011,13 @@ async def auth_cli_start(
     code_challenge: str | None = None,
     device_name: str | None = None,
 ):
-    """Start the CLI login: confirm page for a resolved user under non-Google
-    providers; under Google always the Google flow (account chooser), even
-    when this browser already holds a web session for another account."""
+    """Show CLI confirmation to web cookie holders and direct loopback owners.
+
+    Google always requires the account chooser, even with a web session.
+    """
     challenge, device = _validate_cli_start_params(code_challenge, device_name)
     if auth_provider() != "google":
-        resolved = _resolve_request_user(request)
+        resolved = _resolve_request_user(request, web_cookie_only=True)
         if resolved is not None:
             return HTMLResponse(
                 _confirm_page(resolved[0], device, challenge), headers=_CLI_PAGE_HEADERS
@@ -1052,13 +1065,17 @@ def auth_cli_start_approve(
     code_challenge: str | None = Form(default=None),
     device_name: str | None = Form(default=None),
 ):
-    """Approve the CLI login from the confirm page (requires a resolved user).
+    """Approve via a web session cookie or the direct loopback owner.
 
-    Cookie authentication requires a matching Origin or Referer; the loopback
-    owner rule also refuses a cross-site Origin (see is_direct_loopback).
+    Bearers are refused even on loopback. Google requires the OAuth flow.
+
+    Cookies require a matching Origin or Referer. The loopback owner rule
+    also refuses a cross-site Origin (see is_direct_loopback).
     """
     challenge, device = _validate_cli_start_params(code_challenge, device_name)
-    resolved = _resolve_request_user(request)
+    if auth_provider() == "google":
+        raise HTTPException(status_code=401, detail="login required")
+    resolved = _resolve_request_user(request, web_cookie_only=True)
     if resolved is None:
         raise HTTPException(status_code=401, detail="login required")
     check_cli_approve_rate_limit(resolved[0].id)

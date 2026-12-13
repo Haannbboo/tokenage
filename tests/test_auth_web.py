@@ -792,6 +792,55 @@ def test_devices_revoke_unknown_id_is_404(api_module, monkeypatch, fresh_db):
     assert response.status_code == 404
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cli_can_only_revoke_its_current_device(
+    api_module, monkeypatch, fresh_db, legacy
+):
+    _enable_auth(monkeypatch)
+    from src.auth.tokens import mint_device_tokens, mint_token, resolve_token
+
+    web, user = mint_token("a@example.com", kind="web")
+    if legacy:
+        cli, _ = mint_token("a@example.com", kind="cli")
+        _, token = resolve_token(cli)
+        assert token.device_id is None
+        current_id = token.id
+    else:
+        cli, _, device = mint_device_tokens(user.id, "first-installation", "first")
+        current_id = device.id
+    other, ingest, second = mint_device_tokens(user.id, "second-installation", "second")
+    client = TestClient(api_module.app, headers={"Authorization": f"Bearer {cli}"})
+    listing = client.get("/auth/devices").json()
+    assert [d["id"] for d in listing["devices"] if d["current"]] == [current_id]
+    for target in (second.id, listing["web_sessions"][0]["id"]):
+        assert client.post(f"/auth/devices/{target}/revoke").status_code == 404
+    for token in (web, cli, other, ingest):
+        assert resolve_token(token) is not None
+    assert client.post(f"/auth/devices/{current_id}/revoke").status_code == 204
+    assert resolve_token(cli) is None
+
+
+def test_exhausted_cli_budget_does_not_block_browser_revoke(
+    api_module, monkeypatch, fresh_db
+):
+    import src.config.app
+    from src.auth.tokens import mint_device_tokens, mint_token, resolve_token
+
+    _enable_auth(monkeypatch)
+    monkeypatch.setitem(src.config.app.CONFIG["rate_limits"], "api_per_minute", 1)
+    web, user = mint_token("a@example.com", kind="web")
+    cli, _, device = mint_device_tokens(user.id, "first-installation", "first")
+    client = TestClient(api_module.app, headers={"Authorization": f"Bearer {cli}"})
+    assert client.get("/auth/devices").status_code == 200
+    assert client.get("/auth/devices").status_code == 429
+
+    browser = TestClient(api_module.app)
+    browser.cookies.set(SESSION_COOKIE, web)
+    browser.headers["origin"] = str(browser.base_url).rstrip("/")
+    assert browser.post(f"/auth/devices/{device.id}/revoke").status_code == 204
+    assert resolve_token(cli) is None
+
+
 def test_device_self_revoke_without_origin_rejects_cli_and_ingest(
     api_module, monkeypatch, fresh_db
 ):
@@ -1284,11 +1333,9 @@ def test_signin_limit_keys_ipv6_by_64_and_mapped_ipv4_as_ipv4():
     assert key("::ffff:203.0.113.1") != key("::ffff:203.0.113.2")
 
 
-def test_signed_in_cli_post_approval_spends_no_signin_budget(
+def test_signed_in_cli_post_cannot_skip_google_account_chooser(
     api_module, monkeypatch, fresh_db
 ):
-    # POST approval still spends none; GET under google now starts the
-    # Google flow (spending the one signin credit) even with a web session.
     _enable_auth(monkeypatch)
     _mock_authorize_url(api_module, monkeypatch)
     _limit_signin(monkeypatch, 1)
@@ -1307,10 +1354,9 @@ def test_signed_in_cli_post_approval_spends_no_signin_budget(
     assert parse_qs(urlparse(start.headers["location"]).query)["prompt"] == [
         "select_account"
     ]
-    for _ in range(3):
-        assert (
-            client.post("/auth/cli/start", data={"code_challenge": "a" * 43})
-        ).status_code == 200
+    response = client.post("/auth/cli/start", data={"code_challenge": "a" * 43})
+    assert response.status_code == 401
+    assert response.json()["detail"] == "login required"
 
 
 def test_signin_flood_does_not_evict_another_users_pending_login(

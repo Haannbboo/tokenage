@@ -89,7 +89,7 @@ db: {}
 
 # rate_limits:          # sliding one-minute windows, shared across workers/nodes
 #   ingest_per_minute: 1000   # per ingest token
-#   api_per_minute: 1200      # per user
+#   api_per_minute: 1200      # per user and token kind
 #   signin_per_minute: 0      # per client IP (IPv6 /64) on sign-in starts; 0 = off.
 #                             # Enable only once the API sees real client IPs
 #                             # (FORWARDED_ALLOW_IPS), else the proxy is one client.

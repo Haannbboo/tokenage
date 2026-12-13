@@ -299,10 +299,12 @@ def _with_store(bound: str | None, update) -> None:
             if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
                 conn.execute("BEGIN")
 
-            def save(state: dict) -> None:
+            def save(state: dict, mark: list | None = None) -> None:
                 """The same atomic write, taken from inside the drain with the
                 mark of the cursor it reached."""
-                state["mark"] = _mark(conn, state["cursor"])
+                state["mark"] = (
+                    mark if mark is not None else _mark(conn, state["cursor"])
+                )
                 _write_atomic(path, json.dumps(state))
 
             if not _has_table(conn):
@@ -645,9 +647,8 @@ def _mid_turn_drain(
     )
     try:
         # Never wait on SQLite here: a writer's lock would push the hook past
-        # its budget. The timeout stays at zero for the cursor mark _with_store
-        # reads next; that read only fails when the state it would rewrite is
-        # already saved.
+        # its budget. Checkpoints use the fetched rows, so a busy ledger on
+        # _with_store's final mark read cannot undo a spooled batch.
         conn.execute("PRAGMA busy_timeout=0")
         upper = _max_id(conn)
         # ponytail: a backlog past the cursor larger than ``MID_TURN_BACKLOG_MAX``
@@ -698,11 +699,11 @@ def _drain(
     query += " ORDER BY id LIMIT ?"
     endpoints = None
 
-    def checkpoint(reached: int) -> None:
+    def checkpoint(reached: int, mark: list) -> None:
         state["cursor"] = reached
         if prune:
             state["tools"] = [t for t in state["tools"] if t["row_id"] > reached]
-        save(state)
+        save(state, mark)
 
     for _ in range(DRAIN_QUERIES):
         args = [state["cursor"]]
@@ -737,12 +738,13 @@ def _drain(
             previous = row[0]
         if rows:
             batches.append((batch, rows[-1][0]))
+        marks = {row[0]: [row[1], row[4]] for row in rows}
         for records, reached in batches:
             if records and not _spool(
                 otlp_dir(), _payload(records), OTLP_MAX_FILES, bound=bound
             ):
                 break
-            checkpoint(reached)
+            checkpoint(reached, marks[reached])
         # Stop after a failed spool (the cursor stopped short of the last row)
         # or a partial page.
         if state["cursor"] != previous or len(rows) < DRAIN_ROWS:
@@ -807,9 +809,8 @@ def _handle(event: str) -> None:
         # it must not hold the drain back until the clock catches up with it.
         if _is_int(drained) and 0 <= now_ms - drained < DRAIN_INTERVAL_MS:
             return  # Throttled; Stop and SessionStart still drain everything.
-        # The stamp only moves forward: a clock that steps back must not
-        # reopen the window.
-        state["drained_ms"] = max(drained, now_ms) if _is_int(drained) else now_ms
+        # Start a new throttle interval even after a backward clock step.
+        state["drained_ms"] = now_ms
         # Save before draining: a hook whose budget runs out mid-drain keeps
         # the call it just finished, and the throttle stamp.
         save(state)

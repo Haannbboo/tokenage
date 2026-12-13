@@ -1207,18 +1207,22 @@ def test_the_throttle_clock_is_read_under_the_store_lock(
     assert state()["drained_ms"] == stamped + mcode_hooks.DRAIN_INTERVAL_MS
 
 
-def test_the_throttle_stamp_never_moves_backwards(
+def test_the_throttle_restarts_after_a_backward_clock_step(
     tmp_path, data_dir, monkeypatch, capsys, clock
 ):
-    """A clock that steps back must not reopen the window."""
     db = data_dir / mcode_hooks.LEDGER
     hook("session-start", monkeypatch, capsys)
     add_row(db)
     hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
-    stamped = state()["drained_ms"]
+    assert state()["drained_ms"] == clock["ms"]
 
     clock["ms"] -= 2 * mcode_hooks.DRAIN_INTERVAL_MS
+    stamped = clock["ms"]
     hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t2")
+    assert state()["drained_ms"] == stamped
+
+    tick(clock, 1)
+    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t3")
     assert state()["drained_ms"] == stamped
 
 
@@ -1512,7 +1516,6 @@ def test_a_stamp_the_clock_left_behind_does_not_block_the_drain(
         tool_name="read",
         tool_use_id="t1",
     )
-    stamped = state()["drained_ms"]
     add_row(db)
 
     clock["ms"] -= 2 * mcode_hooks.DRAIN_INTERVAL_MS
@@ -1525,7 +1528,7 @@ def test_a_stamp_the_clock_left_behind_does_not_block_the_drain(
         tool_use_id="t2",
     )
     assert [row_of(r) for r in completions(tmp_path)] == [first]
-    assert state()["drained_ms"] == stamped
+    assert state()["drained_ms"] == clock["ms"]
 
 
 def test_a_full_spool_leaves_the_mid_turn_drain_to_stop(
@@ -1555,6 +1558,32 @@ def test_a_full_spool_leaves_the_mid_turn_drain_to_stop(
 
     hook("stop", monkeypatch, capsys)
     assert [row_of(r) for r in completions(tmp_path)] == [first, newest]
+
+
+def test_a_busy_ledger_after_spooling_keeps_the_mid_turn_checkpoint(
+    tmp_path, data_dir, monkeypatch, capsys
+):
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    first = add_row(db, ts=1_796_585_618_821)
+    second = add_row(db)
+    real = mcode_hooks._mark
+
+    def busy_after_spool(conn, row_id):
+        if spool_files(tmp_path):
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        return real(conn, row_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mcode_hooks, "_mark", busy_after_spool)
+        hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
+
+    assert state()["cursor"] == first
+    assert state()["mark"] == [SESSION, 1_796_585_618_821]
+    hook("stop", monkeypatch, capsys)
+    assert [row_of(r) for r in completions(tmp_path)] == [first, second]
 
 
 def test_a_writer_lock_makes_the_mid_turn_drain_skip_without_waiting(

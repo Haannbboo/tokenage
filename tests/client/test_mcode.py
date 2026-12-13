@@ -1043,11 +1043,12 @@ def test_a_late_hook_of_an_earlier_turn_still_attaches(
     ]
 
 
-def test_a_durationless_or_denied_call_never_blocks_stop(
+def test_a_denied_call_never_blocks_stop(
     tmp_path, data_dir, monkeypatch, capsys, clock
 ):
-    """A call mcode never finishes — denied, with no PostToolUse at all — and a
-    PostToolUse that reports no duration hold nothing back."""
+    """A call mcode never finishes — denied, with no PostToolUse at all — holds
+    its row back from the mid-turn drain, and stops nothing: Stop sends
+    everything."""
     db = data_dir / mcode_hooks.LEDGER
     hook("session-start", monkeypatch, capsys)
     asked = add_row(db)
@@ -1055,8 +1056,8 @@ def test_a_durationless_or_denied_call_never_blocks_stop(
     newest = add_row(db)
     # No duration_ms: the call is over all the same.
     hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t2")
-    # The denied call never held its row: the mid-turn drain already sent it.
-    assert [row_of(r) for r in completions(tmp_path)] == [asked]
+    # Neither call has reported a duration: both rows wait for Stop.
+    assert spool_files(tmp_path) == []
 
     hook("stop", monkeypatch, capsys)
     assert [row_of(r) for r in completions(tmp_path)] == [asked, newest]
@@ -1146,14 +1147,36 @@ def test_post_tool_use_drains_at_most_once_every_interval(
     db = data_dir / mcode_hooks.LEDGER
     hook("session-start", monkeypatch, capsys)
     first = add_row(db)
-    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
+    # Every call reports a duration: none of them holds its row back.
+    hook(
+        "post-tool-use",
+        monkeypatch,
+        capsys,
+        duration_ms=1,
+        tool_name="read",
+        tool_use_id="t1",
+    )
     add_row(db)
-    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t2")
+    hook(
+        "post-tool-use",
+        monkeypatch,
+        capsys,
+        duration_ms=1,
+        tool_name="read",
+        tool_use_id="t2",
+    )
     assert spool_files(tmp_path) == []  # Throttled; the call is still staged.
     assert len(state()["tools"]) == 2
 
     tick(clock)
-    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t3")
+    hook(
+        "post-tool-use",
+        monkeypatch,
+        capsys,
+        duration_ms=1,
+        tool_name="read",
+        tool_use_id="t3",
+    )
     assert [row_of(r) for r in completions(tmp_path)] == [first]
     assert state()["drained_ms"] == clock["ms"]
     assert len(spool_files(tmp_path)) == 1
@@ -1244,6 +1267,9 @@ def test_a_backlog_over_the_cap_is_left_to_stop(
     """One hook must not scan or spool an unbounded suffix: past the ceiling
     PostToolUse skips its drain and Stop sends the rows."""
     db = data_dir / mcode_hooks.LEDGER
+    # The real SIGALRM would make this depend on how loaded the machine
+    # running the suite is; the deadline is tested by the simulated timeouts.
+    monkeypatch.setattr(mcode_hooks, "TIMEOUT_SECONDS", 60)
     hook("session-start", monkeypatch, capsys)
     add_row(db, repeat=mcode_hooks.MID_TURN_BACKLOG_MAX + 1)
     hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
@@ -1268,13 +1294,16 @@ def test_a_row_committed_between_the_two_reads_is_left_to_stop(
     with sqlite3.connect(db) as conn:
         conn.execute("PRAGMA journal_mode=delete")
         conn.executescript(DDL)
+    # The real SIGALRM would make this depend on how loaded the machine
+    # running the suite is; the deadline is tested by the simulated timeouts.
+    monkeypatch.setattr(mcode_hooks, "TIMEOUT_SECONDS", 60)
     use(directory, monkeypatch)
     hook("session-start", monkeypatch, capsys)  # Cursor at 0.
     unturned = add_row(db, turn=None)  # Never held, so the drain has work.
     real = mcode_hooks._first_held
 
-    def inserting(conn, cursor, upper):
-        held = real(conn, cursor, upper)
+    def inserting(conn, cursor, upper, pending=()):
+        held = real(conn, cursor, upper, pending)
         add_row(db)  # mcode commits a row between the two reads.
         return held
 
@@ -1299,6 +1328,7 @@ def test_no_row_is_sent_twice_by_post_tool_use_then_stop(
             "post-tool-use",
             monkeypatch,
             capsys,
+            duration_ms=1,  # A finished call holds nothing back.
             tool_name="read",
             tool_use_id=f"t{index}",
         )
@@ -1403,3 +1433,165 @@ def test_a_post_tool_use_timeout_before_the_first_batch_keeps_the_call(
         ("read", "42"),
         ("bash", None),
     ]
+
+
+# ------------------------------------------------ mid-turn reporting, round 4
+
+
+def test_an_in_flight_call_holds_its_row_until_its_own_post_tool_use(
+    tmp_path, data_dir, monkeypatch, capsys, clock
+):
+    """A long tool staged on an older row of the turn keeps that row from the
+    mid-turn drain: a newer row in the same turn is not enough to send it."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    asked = add_row(db)
+    long_tool = {"tool_name": "read", "tool_use_id": "toolu_long"}
+    hook("pre-tool-use", monkeypatch, capsys, **long_tool)
+    newest = add_row(db)  # Same turn: `asked` is no longer the newest row.
+    hook(
+        "post-tool-use",
+        monkeypatch,
+        capsys,
+        duration_ms=5,
+        tool_name="bash",
+        tool_use_id="t2",
+    )
+    # Another tool's PostToolUse drains; the long call is still running.
+    assert spool_files(tmp_path) == []
+
+    tick(clock)
+    hook("post-tool-use", monkeypatch, capsys, duration_ms=9000, **long_tool)
+    # Its own PostToolUse reports the row that asked for it, once, in full.
+    assert [row_of(r) for r in completions(tmp_path)] == [asked]
+    (read,) = decisions(tmp_path)
+    assert row_of(read) == asked and read["duration_ms"] == "9000"
+
+    hook("stop", monkeypatch, capsys)
+    assert [row_of(r) for r in completions(tmp_path)] == [asked, newest]
+    (read,) = [r for r in decisions(tmp_path) if r["tool_name"] == "read"]
+    assert row_of(read) == asked and read["duration_ms"] == "9000"
+
+
+def test_a_duplicate_post_tool_use_neither_rebinds_nor_resends_its_call(
+    tmp_path, data_dir, monkeypatch, capsys, clock
+):
+    """The mid-turn drain keeps a spooled call's staged entry as its binding,
+    so a duplicate PostToolUse finds it and does nothing."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    asked = add_row(db)
+    tool = {"tool_name": "read", "tool_use_id": "toolu_1"}
+    hook("pre-tool-use", monkeypatch, capsys, **tool)
+    newest = add_row(db)
+    hook("post-tool-use", monkeypatch, capsys, duration_ms=42, **tool)
+    assert [row_of(r) for r in completions(tmp_path)] == [asked]
+
+    tick(clock)
+    hook("post-tool-use", monkeypatch, capsys, duration_ms=42, **tool)  # A replay.
+    hook("stop", monkeypatch, capsys)
+
+    assert [row_of(r) for r in completions(tmp_path)] == [asked, newest]
+    (read,) = decisions(tmp_path)  # Neither a second decision nor a newer row.
+    assert row_of(read) == asked and read["duration_ms"] == "42"
+
+
+def test_a_stamp_the_clock_left_behind_does_not_block_the_drain(
+    tmp_path, data_dir, monkeypatch, capsys, clock
+):
+    """NTP steps the clock back: a stamp in the future counts as elapsed, so
+    the drain is not frozen until the clock catches up with it."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    first = add_row(db)
+    hook(
+        "post-tool-use",
+        monkeypatch,
+        capsys,
+        duration_ms=1,
+        tool_name="read",
+        tool_use_id="t1",
+    )
+    stamped = state()["drained_ms"]
+    add_row(db)
+
+    clock["ms"] -= 2 * mcode_hooks.DRAIN_INTERVAL_MS
+    hook(
+        "post-tool-use",
+        monkeypatch,
+        capsys,
+        duration_ms=1,
+        tool_name="read",
+        tool_use_id="t2",
+    )
+    assert [row_of(r) for r in completions(tmp_path)] == [first]
+    assert state()["drained_ms"] == stamped
+
+
+def test_a_full_spool_leaves_the_mid_turn_drain_to_stop(
+    tmp_path, data_dir, monkeypatch, capsys, clock
+):
+    """An offline client must not fill the shared spool with one file per row
+    before Stop batches the turn."""
+    db = data_dir / mcode_hooks.LEDGER
+    hook("session-start", monkeypatch, capsys)
+    directory = tmp_path / ".tokenage" / "spool" / "otlp"
+    directory.mkdir(parents=True)
+    for index in range(mcode_hooks.MID_TURN_SPOOL_MAX + 1):
+        (directory / f"{index}.json").write_text(mcode_hooks._payload([]))
+    first = add_row(db)
+    newest = add_row(db)
+
+    hook(
+        "post-tool-use",
+        monkeypatch,
+        capsys,
+        duration_ms=1,
+        tool_name="read",
+        tool_use_id="t1",
+    )
+    assert len(spool_files(tmp_path)) == mcode_hooks.MID_TURN_SPOOL_MAX + 1
+    assert state()["cursor"] == 0
+
+    hook("stop", monkeypatch, capsys)
+    assert [row_of(r) for r in completions(tmp_path)] == [first, newest]
+
+
+def test_a_writer_lock_makes_the_mid_turn_drain_skip_without_waiting(
+    tmp_path, monkeypatch, capsys
+):
+    """A writer holding the ledger must not push PostToolUse past its budget:
+    the drain gives up at once and leaves the rows to a later hook or to Stop,
+    and the call it finished stays saved."""
+    directory = tmp_path / "profile"
+    db = directory / "v2" / "sqlite" / "runtime-state.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA journal_mode=delete")
+        conn.executescript(DDL)
+    use(directory, monkeypatch)
+    hook("session-start", monkeypatch, capsys)  # Cursor at 0.
+    unturned = add_row(db, turn=None)  # Never held, so the drain has work.
+    turned = add_row(db)  # The row the call below is staged on.
+    real = mcode_hooks._first_held
+    writer = sqlite3.connect(db, isolation_level=None)
+
+    def locking(conn, cursor, upper, pending=()):
+        writer.execute("BEGIN EXCLUSIVE")  # mcode writes its ledger mid-hook.
+        return real(conn, cursor, upper, pending)
+
+    monkeypatch.setattr(mcode_hooks, "_first_held", locking)
+    started = time.monotonic()
+    hook("post-tool-use", monkeypatch, capsys, tool_name="read", tool_use_id="t1")
+    elapsed = time.monotonic() - started
+    monkeypatch.setattr(mcode_hooks, "_first_held", real)
+    writer.execute("ROLLBACK")
+    writer.close()
+
+    assert elapsed < mcode_hooks.TIMEOUT_SECONDS / 2  # Well under the budget.
+    assert spool_files(tmp_path) == []
+    (staged,) = state()["tools"]  # The state was saved before the drain.
+    assert staged["tool_name"] == "read" and staged["row_id"] == turned
+
+    hook("stop", monkeypatch, capsys)
+    assert [row_of(r) for r in completions(tmp_path)] == [unturned, turned]

@@ -11,6 +11,8 @@ Real-time, privacy-first usage and cost tracking for your coding agents.
 [![client](https://img.shields.io/github/v/tag/Haannbboo/tokenage?filter=client-v*&label=client&color=3daeff)](https://github.com/Haannbboo/tokenage/tags)
 [![CI](https://github.com/Haannbboo/tokenage/actions/workflows/ci.yml/badge.svg)](https://github.com/Haannbboo/tokenage/actions/workflows/ci.yml)
 
+[English](README.md) | [简体中文](docs/README_CN.md)
+
 <a href="https://tokenage.dev/demo/" target="_blank">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/Haannbboo/tokenage@main/docs/assets/screenshots/overview-dark.jpg">
@@ -27,7 +29,8 @@ Real-time, privacy-first usage and cost tracking for your coding agents.
 <img src="frontend/public/models/codex-color.svg" height="20" align="absmiddle" alt=""> Codex &nbsp;&nbsp;
 <picture><source media="(prefers-color-scheme: dark)" srcset="frontend/public/models/opencode-dark.png"><img src="frontend/public/models/opencode.svg" height="20" align="absmiddle" alt=""></picture> OpenCode &nbsp;&nbsp;
 <picture><source media="(prefers-color-scheme: dark)" srcset="frontend/public/models/kilocode-dark.png"><img src="frontend/public/models/kilocode.png" height="20" align="absmiddle" alt=""></picture> Kilo &nbsp;&nbsp;
-<img src="frontend/public/models/google-antigravity.png" height="20" align="absmiddle" alt=""> Antigravity
+<img src="frontend/public/models/google-antigravity.png" height="20" align="absmiddle" alt=""> Antigravity &nbsp;&nbsp;
+<img src="frontend/public/models/minimax-color.svg" height="20" align="absmiddle" alt=""> MiniMax Code
 
 </div>
 

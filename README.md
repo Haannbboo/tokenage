@@ -116,7 +116,7 @@ Dashboard: https://app.tokenage.dev/
 |---|---|
 | One machine (server + client) | `curl -fsSL https://raw.githubusercontent.com/Haannbboo/tokenage/main/install.sh \| sh`, then pick **Both** |
 | Docker, SQLite | `docker compose up -d` |
-| Docker, bundled Postgres | Uncomment the bundled `db.url` in `config.yaml`, then `docker compose --profile postgres up -d` |
+| Docker, bundled Postgres | Set `db.url` as shown in [docker/README.md](docker/README.md), then `docker compose --profile postgres up -d` |
 
 The Docker setups run from a checkout with a config file:
 

@@ -355,11 +355,15 @@ def test_list_prints_or_picks(tty, yes, monkeypatch, setup_update, capsys):
         assert "TOKENAGE_CLIENT_VERSION" not in setup_update[1][1]
     else:
         output = capsys.readouterr().out
-        assert (
-            output.index("client-v0.1.100")
-            < output.index("client-v0.1.30")
-            < output.index("client-v0.1.28")
-        )
+        assert [
+            line.strip()
+            for line in output.splitlines()
+            if line.strip().startswith("client-v")
+        ] == [
+            "client-v0.1.100",
+            "client-v0.1.30 (installed)",
+            "client-v0.1.28",
+        ]
         assert len(setup_update) == 1
 
 
@@ -458,7 +462,9 @@ def test_list_with_missing_or_closed_stdin(closed, monkeypatch, setup_update, ca
     monkeypatch.setattr(sys, "stdin", stream if closed else None)
     monkeypatch.setattr(update, "_list_versions", lambda *args: ["0.1.28"])
     assert update.run_update(check=False, dry_run=False, list_versions=True) == 0
-    assert "client-v0.1.28" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "client-v0.1.28" in output
+    assert "(installed)" not in output
     assert len(setup_update) == 1
 
 

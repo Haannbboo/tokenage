@@ -231,8 +231,9 @@ def _update_from_installer(
             print("  No client releases found.")
             return 0
         if not prompts.interactive() or check:
-            for _, label in options:
-                print(f"  {label}")
+            for value, label in options:
+                marker = " (installed)" if value == installed else ""
+                print(f"  {label}{marker}")
             return 0
         try:
             version = prompts.select(

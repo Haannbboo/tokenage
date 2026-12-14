@@ -18,6 +18,7 @@ from protocol.provider import (
 )
 
 DEFAULT_MAX_RECORDS_PER_REQUEST = 1_000
+RETIRED_SERVICE_NAMES = {"gemini-cli"}
 CLAUDE_CUSTOM_BASE_URL = "anthropic.custom_base_url"
 CODEX_PROVIDER_NAME = "provider_name"
 CODEX_SERVICE_NAMES = {"codex_cli_rs", "codex_exec", "codex-app-server"}

@@ -26,6 +26,7 @@ from client.otlp_spool import publish_lock
 from client.paths import read_object, relay_port, relay_ports, relay_state_path
 from protocol.otlp import (
     DEFAULT_MAX_RECORDS_PER_REQUEST,
+    RETIRED_SERVICE_NAMES,
     codex_header_attributes,
     prepare_group,
     sanitize_record,
@@ -66,6 +67,9 @@ def _export_batch(
     try:
         codex = codex_header_attributes(headers)
         for group in json.loads(data).get("resourceLogs", []):
+            service, session, records = prepare_group(group, codex)
+            if service in RETIRED_SERVICE_NAMES:
+                continue
             count = sum(
                 len(scope.get("logRecords", [])) for scope in group.get("scopeLogs", [])
             )
@@ -74,7 +78,6 @@ def _export_batch(
             rejected += count - accepted
             if not accepted:
                 continue
-            service, session, records = prepare_group(group, codex)
             resource = {
                 "attributes": [
                     {"key": key, "value": {"stringValue": value}}

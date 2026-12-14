@@ -139,16 +139,19 @@ def test_codex_missing_config_dir_announces_the_skip(tmp_path):
 
 
 @pytest.mark.parametrize("token", ["", "ingest-secret"])
-def test_codex_configure_preserves_nested_headers(tmp_path, token):
+@pytest.mark.parametrize(
+    "table", ["otel.exporter.otlp-http", """'otel'."exporter".'otlp-http'"""]
+)
+def test_codex_configure_preserves_nested_headers(tmp_path, token, table):
     config = tmp_path / "config.toml"
-    config.write_text("""model = "test"
+    config.write_text(f"""model = "test"
 [otel]
 environment = "production"
-[otel.exporter.otlp-http]
+[{table}]
 endpoint = "https://old.example/v1/logs"
 protocol = "json"
 timeout_ms = 8000
-[otel.exporter.otlp-http.headers] # user headers
+[{table}.headers] # user headers
 x-custom = "keep"
 x-tokenage-token = "old-token"
 [otel.trace_exporter.otlp-http]

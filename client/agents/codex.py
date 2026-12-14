@@ -128,6 +128,12 @@ def update_existing_otel_config(
     return new_content
 
 
+# TOML allows each component of a dotted table name to be quoted independently.
+_HTTP_TABLE = r"[ \t]*\.[ \t]*".join(
+    rf"""(?:{key}|"{key}"|'{key}')""" for key in ("otel", "exporter", "otlp-http")
+)
+
+
 def _edit_otel_config(content: str, parsed: dict, exporter: dict, http: dict) -> str:
     if "otel" not in parsed:
         return content.rstrip() + (
@@ -135,7 +141,7 @@ def _edit_otel_config(content: str, parsed: dict, exporter: dict, http: dict) ->
             + _inline_toml({"otlp-http": http})
             + "\n"
         )
-    if re.search(r"(?m)^\[otel\.exporter\.otlp-http\]", content):
+    if re.search(rf"(?m)^\[[ \t]*{_HTTP_TABLE}[ \t]*\]", content):
         return _write_http_keys(content, http)
     section = re.search(
         r"(?ms)^\[otel\][^\S\n]*(?:#[^\n]*)?(?:\n|\Z)(.*?)(?=^\[|\Z)",
@@ -181,13 +187,14 @@ def _write_http_keys(content: str, http: dict) -> str:
     # The parsed headers are rendered inline below. Remove their old table so
     # TOML does not declare the same headers twice.
     content = re.sub(
-        r"(?ms)^\[otel\.exporter\.otlp-http\.headers(?:\.[^\]]+)?\]"
+        rf"""(?ms)^\[[ \t]*{_HTTP_TABLE}[ \t]*\.[ \t]*(?:headers|"headers"|'headers')[ \t]*"""
+        r"(?:\.[^\]]+)?\]"
         r"[^\S\n]*(?:#[^\n]*)?(?:\n|\Z).*?(?=^\[|\Z)",
         "",
         content,
     )
     section = re.search(
-        r"(?ms)(^\[otel\.exporter\.otlp-http\][^\S\n]*(?:#[^\n]*)?(?:\n|\Z))"
+        rf"(?ms)(^\[[ \t]*{_HTTP_TABLE}[ \t]*\][^\S\n]*(?:#[^\n]*)?(?:\n|\Z))"
         r"(.*?)(?=^\[|\Z)",
         content,
     )
@@ -407,22 +414,24 @@ def _http_exporter(parsed: dict) -> dict:
 
 def reconcile_endpoint(
     target: str, server: str | None, endpoint: str, token: str | None
-) -> None:
+) -> bool:
+    """Return whether the requested endpoint is in place."""
     path = Path(target)
     if not path.exists():
-        return
+        return False
     content = path.read_text(encoding="utf-8")
     http = _http_exporter(tomllib.loads(content))
     current = http.get("endpoint")
     if not owned_endpoint(current, server):
-        return
+        return False
     headers = http.get("headers") or {}
     if current == endpoint and headers.get("x-tokenage-token") == token:
-        return
+        return True
     _write_private(
         path,
         update_existing_otel_config(content, endpoint, token, report=report_base_url()),
     )
+    return True
 
 
 def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:

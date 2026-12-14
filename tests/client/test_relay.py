@@ -284,7 +284,15 @@ def test_large_body_and_request_limit_across_groups(tmp_path, monkeypatch):
     groups[0]["scopeLogs"][0]["logRecords"][0] = {
         "body": {"stringValue": "x" * 2_000_001}
     }
-    response = client.post("/v1/logs", json={"resourceLogs": groups})
+    retired = {
+        "resource": {
+            "attributes": [
+                {"key": "service.name", "value": {"stringValue": "gemini-cli"}}
+            ]
+        },
+        "scopeLogs": [{"logRecords": [{}] * 1000}],
+    }
+    response = client.post("/v1/logs", json={"resourceLogs": [retired, *groups]})
     assert response.json() == {"partialSuccess": {"rejectedLogRecords": 2}}
     assert (
         sum(

@@ -16,6 +16,7 @@ from protocol.otlp import (
     CODEX_PROVIDER_NAME,
     CODEX_SERVICE_NAMES,
     DEFAULT_MAX_RECORDS_PER_REQUEST,
+    RETIRED_SERVICE_NAMES,
     codex_header_attributes,
     prepare_group,
     sanitize_record,
@@ -62,7 +63,6 @@ _MCODE_MODEL = re.compile(r"[A-Za-z0-9_.:@+/\-]{1,128}")  # Matches the client h
 KILO_SERVICE_NAMES = {"kilo"}
 AGY_SERVICE_NAMES = {"agy"}
 MCODE_SERVICE_NAMES = {"mcode"}
-RETIRED_SERVICE_NAMES = {"gemini-cli"}
 
 # State cache for merging Codex events: conversation key -> {duration_ms, ttft_ms, start_ms}
 # `start_ms` comes from codex.websocket_request (the send time of a sampling

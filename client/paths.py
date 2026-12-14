@@ -140,9 +140,7 @@ def relay_endpoint(port: int | None = None) -> str:
 def is_relay_endpoint(current: object) -> bool:
     if not isinstance(current, str) or not current.startswith("http://127.0.0.1:"):
         return False
-    return current == relay_endpoint(DEFAULT_RELAY_PORT) or any(
-        current == relay_endpoint(port) for port in relay_ports()
-    )
+    return any(current == relay_endpoint(port) for port in relay_ports())
 
 
 def owned_endpoint(current: object, expected: str | None) -> bool:

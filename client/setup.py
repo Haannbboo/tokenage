@@ -453,7 +453,7 @@ def wire_agents(
             else None
         )
         with wiring_lock():
-            if name in NATIVE_AGENTS:
+            if name == "codex" and direct_codex:
                 relay_opt_in(name).unlink(missing_ok=True)
             code = AGENT_MODULES[name].configure(
                 agent_targets()[name], local or logs_endpoint, None if local else token
@@ -480,12 +480,13 @@ def finish_login_relay(wired: list[str], server: str) -> None:
     if pending and (relay := _available_relay(start_service=False)):
         with wiring_lock():
             for name in pending:
-                AGENT_MODULES[name].reconcile_endpoint(
+                if AGENT_MODULES[name].reconcile_endpoint(
                     agent_targets()[name], server, relay, None
-                )
-                relay_opt_in(name).touch(mode=0o600)
+                ):
+                    relay_opt_in(name).touch(mode=0o600)
 
 
+@wiring_lock()
 def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
     """Remove owned wiring from detected agents outside the pick.
 
@@ -493,6 +494,9 @@ def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
     """
     targets = agent_targets()
     stopped = []
+    for name in NATIVE_AGENTS:
+        if name not in chosen:
+            relay_opt_in(name).unlink(missing_ok=True)
     states = read_agent_states(expected_endpoint)
     detected = installed_agents()
     detected += [name for name in PLUGIN_AGENTS if name not in detected]
@@ -511,8 +515,6 @@ def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
                 and is_relay_endpoint(states[name]["configured_endpoint"])
             )
         ):
-            if name in NATIVE_AGENTS:
-                relay_opt_in(name).unlink(missing_ok=True)
             code = AGENT_MODULES[name].disable(targets[name], expected_endpoint)
             if code == DONE:
                 stopped.append(name)
@@ -530,6 +532,7 @@ class DisableResult:
     failed: list[str] = field(default_factory=list)
 
 
+@wiring_lock()
 def disable_agents(*, expected_endpoint: str | None = None) -> DisableResult:
     """Remove tokenage's telemetry settings from the agents it manages.
 

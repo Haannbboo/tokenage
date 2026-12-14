@@ -82,13 +82,14 @@ def _provider_attributes(env: dict[str, Any]) -> dict[str, str]:
 
 def reconcile_endpoint(
     target: str, server: str | None, endpoint: str, token: str | None
-) -> None:
+) -> bool:
+    """Return whether the requested endpoint is in place."""
     path = Path(target)
     settings = load_settings(path)
     env = settings.get("env", {})
     current = env.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
     if not owned_endpoint(current, server):
-        return
+        return False
     headers = env.get("OTEL_EXPORTER_OTLP_HEADERS")
     _remove_token(env)
     if token:
@@ -99,6 +100,7 @@ def reconcile_endpoint(
     if current != endpoint or headers != env.get("OTEL_EXPORTER_OTLP_HEADERS"):
         env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = endpoint
         write_private(path, json.dumps(settings, indent=2) + "\n")
+    return True
 
 
 def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:

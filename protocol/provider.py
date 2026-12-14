@@ -18,6 +18,9 @@ PROVIDER_ATTRIBUTE = "tokenage.provider"
 HOST_ATTRIBUTE = "tokenage.base_url_host"
 PROVIDER_HEADER = "x-tokenage-provider"
 HOST_HEADER = "x-tokenage-base-url-host"
+SOURCE_ATTRIBUTE = "tokenage.source"
+SOURCE_HEADER = "x-tokenage-source"
+CODEX_SOURCES = frozenset({"codex", "traex"})
 
 CUSTOM = "custom"
 LOCAL = "local"

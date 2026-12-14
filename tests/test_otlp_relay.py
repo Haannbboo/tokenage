@@ -115,3 +115,54 @@ def test_relay_queue_parity(
         assert "gateway.example.com" not in payload
     assert server.post("/v1/logs", json=json.loads(payload)).status_code == 200
     assert queue == direct
+
+
+@pytest.mark.parametrize("relayed", [False, True])
+@pytest.mark.parametrize("source,expected", [("traex", "traex"), ("claude", "codex")])
+def test_codex_source(
+    source, expected, relayed, otlp_module, fresh_db, tmp_path, monkeypatch
+):
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from src.database.models import ToolCall, Usage
+    from tests.conftest import drain
+
+    headers = {"x-tokenage-source": source}
+    tool = {"conversation.id": "conv-1", "call_id": "call", "tool_name": "read"}
+    records = [
+        {"attributes": _attrs({"event.name": "codex.tool_decision", **tool})},
+        codex_record(),
+        {
+            "attributes": _attrs(
+                {"event.name": "codex.tool_result", **tool, "duration_ms": 42}
+            )
+        },
+    ]
+    body = {
+        "resourceLogs": [
+            {
+                "resource": {"attributes": _attrs({"service.name": "codex_cli_rs"})},
+                "scopeLogs": [{"logRecords": records}],
+            }
+        ]
+    }
+    if relayed:
+        monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
+        credentials_path().write_text(
+            json.dumps({"server_url": "https://example.org", "ingest_token": "test"})
+        )
+        local = TestClient(relay.create_app(), base_url="http://localhost:19437")
+        assert local.post("/v1/logs", json=body, headers=headers).status_code == 200
+        (path,) = agy_hooks.otlp_dir().glob("*.json")
+        body = json.loads(path.read_text())
+        headers = {}
+    server = _authed_client(otlp_module, fresh_db)
+    assert server.post("/v1/logs", json=body, headers=headers).status_code == 200
+    drain()
+    with Session(fresh_db.database_module.get_engine()) as db:
+        usage = db.scalars(select(Usage)).one()
+        call = db.scalars(select(ToolCall)).one()
+        assert usage.client_source == call.client_source == expected
+        assert usage.provider == ("traex" if expected == "traex" else "openai")
+        assert call.duration_ms == 42

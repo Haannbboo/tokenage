@@ -404,9 +404,12 @@ def test_codex_ip_literal_host_header_is_local(otlp_module, fresh_db):
         ),
     ],
 )
-def test_codex_cross_check(otlp_module, fresh_db, header, provider_name, expected):
+@pytest.mark.parametrize("source", ["codex", "traex"])
+def test_codex_cross_check(
+    otlp_module, fresh_db, source, header, provider_name, expected
+):
     client = _authed_client(otlp_module, fresh_db)
-    headers = {"x-tokenage-provider": header}
+    headers = {"x-tokenage-provider": header, "x-tokenage-source": source}
     if header == "custom":
         headers["x-tokenage-base-url-host"] = "example.com"
     post(
@@ -448,3 +451,61 @@ def test_queue_keeps_only_well_typed_provider_name(otlp_module, value, kept):
 def test_queue_keeps_only_a_real_custom_base_url_flag(otlp_module, value, kept):
     record = {"attributes": [{"key": "anthropic.custom_base_url", "value": value}]}
     assert bool(otlp_module._queue_record(record)["attributes"]) is kept
+
+
+@pytest.mark.parametrize(
+    "record_source,expected",
+    [
+        ({}, "traex"),
+        ({"tokenage.source": "codex"}, "openai"),
+        ({"tokenage.source": "invalid"}, "openai"),
+    ],
+)
+def test_codex_source_record_then_resource_then_header(
+    otlp_module, fresh_db, record_source, expected
+):
+    post(
+        _authed_client(otlp_module, fresh_db),
+        "codex_cli_rs",
+        codex_record(**record_source),
+        resource=_attrs({"tokenage.source": "traex"}),
+        headers={"x-tokenage-source": "codex"},
+    )
+    assert stored(fresh_db) == [(expected, None, None, None)]
+
+
+@pytest.mark.parametrize("source", ["codex", "traex"])
+def test_codex_missing_model_uses_source(otlp_module, source):
+    record = codex_record(model="", **{"tokenage.source": source})
+    fields = otlp_module._extract_codex_fields(
+        record, record["attributes"], "codex_cli_rs", user_id="user"
+    )
+    assert fields["model"] == f"{source}-unknown"
+
+
+@pytest.mark.parametrize("source,result", [("codex", "traex"), ("traex", "codex")])
+def test_late_codex_tool_result_across_sources(otlp_module, fresh_db, source, result):
+    from src.database.models import ToolCall
+
+    client = _authed_client(otlp_module, fresh_db)
+    tool = {"conversation.id": "conv-1", "call_id": "call", "tool_name": "read"}
+    post(
+        client,
+        "codex_cli_rs",
+        {"attributes": _attrs({"event.name": "codex.tool_decision", **tool})},
+        codex_record(),
+        headers={"x-tokenage-source": source},
+    )
+    post(
+        client,
+        "codex_cli_rs",
+        {
+            "attributes": _attrs(
+                {"event.name": "codex.tool_result", **tool, "duration_ms": 42}
+            )
+        },
+        headers={"x-tokenage-source": result},
+    )
+    with Session(fresh_db.database_module.get_engine()) as db:
+        call = db.scalars(select(ToolCall)).one()
+        assert (call.client_source, call.duration_ms) == (source, 42)

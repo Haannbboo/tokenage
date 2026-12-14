@@ -165,7 +165,7 @@ def main(argv: list[str]) -> int:
     )
     sub = parser.add_subparsers(dest="action", required=True)
     start = sub.add_parser("session-start", help="read SessionStart JSON from stdin")
-    start.add_argument("--agent", choices=("claude", "codex"), required=True)
+    start.add_argument("--agent", choices=("claude", "codex", "traex"), required=True)
     try:
         args = parser.parse_args(argv)
     except SystemExit:

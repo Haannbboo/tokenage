@@ -693,6 +693,7 @@ def test_post_report_dropped_when_signed_out(tmp_path, monkeypatch, cfg):
         ("opencode/1.14.24 ai-sdk/provider-utils/4.0.23", "opencode"),
         ("my-wrapper/1.0 anthropic-sdk/0.1", "my-wrapper"),
         ("codex-tui/0.124.0 (Mac OS)", "codex"),
+        ("traex/1.0 codex-cli", "traex"),
         ("curl/8.7.1", "curl"),
         ("plain-token", None),
         ("", None),

@@ -142,6 +142,7 @@ class Metrics:
                 "mcode",
                 "opencode",
                 "proxy",
+                "traex",
             }
         )
         self.registry = CollectorRegistry()

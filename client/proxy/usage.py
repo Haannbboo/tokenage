@@ -16,6 +16,8 @@ def parse_client_source(user_agent: str) -> str | None:
         return None
 
     # Prefer stable agent/provider markers anywhere in the UA over the leading token.
+    if "traex" in normalized:
+        return "traex"
     if "codex" in normalized:
         return "codex"
     if "claude" in normalized:

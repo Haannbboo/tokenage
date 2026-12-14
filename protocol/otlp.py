@@ -4,12 +4,15 @@ from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from protocol.provider import (
+    CODEX_SOURCES,
     CUSTOM,
     HOST_ATTRIBUTE,
     HOST_HEADER,
     LOCAL,
     PROVIDER_ATTRIBUTE,
     PROVIDER_HEADER,
+    SOURCE_ATTRIBUTE,
+    SOURCE_HEADER,
     ip_literal,
     is_private_host,
     reported_private_host,
@@ -62,9 +65,14 @@ _QUEUE_ATTRIBUTES = frozenset(
         "variant",
         PROVIDER_ATTRIBUTE,
         HOST_ATTRIBUTE,
+        SOURCE_ATTRIBUTE,
         CLAUDE_CUSTOM_BASE_URL,
     ]
 )
+
+
+def valid_codex_source(value: object) -> bool:
+    return isinstance(value, str) and value in CODEX_SOURCES
 
 
 # Client-sent provider fields: one value of an allowed kind, of that kind's
@@ -73,6 +81,7 @@ _QUEUE_ATTRIBUTES = frozenset(
 # host dropped, a `custom` provider is stored as `local`, as new clients send.
 _KIND_TYPES = {"stringValue": str, "boolValue": bool}
 _PROVIDER_FIELDS: dict[str, tuple[tuple[str, ...], Callable[[Any], bool]]] = {
+    SOURCE_ATTRIBUTE: (("stringValue",), valid_codex_source),
     PROVIDER_ATTRIBUTE: (("stringValue",), valid_provider),
     HOST_ATTRIBUTE: (
         ("stringValue",),
@@ -127,7 +136,12 @@ def sanitize_record(record: dict) -> dict:
 
 # Provider values that may arrive on the resource (Claude's
 # OTEL_RESOURCE_ATTRIBUTES) instead of on each record.
-RESOURCE_PROVIDER_KEYS = (PROVIDER_ATTRIBUTE, HOST_ATTRIBUTE, CLAUDE_CUSTOM_BASE_URL)
+RESOURCE_PROVIDER_KEYS = (
+    PROVIDER_ATTRIBUTE,
+    HOST_ATTRIBUTE,
+    SOURCE_ATTRIBUTE,
+    CLAUDE_CUSTOM_BASE_URL,
+)
 
 
 def resource_providers(attributes: list) -> list:
@@ -149,10 +163,11 @@ def with_missing_attributes(record: dict, extra: list) -> dict:
 
 
 def codex_header_attributes(headers: Mapping[str, str]) -> list:
-    """Codex's provider headers as attributes; untrusted, so invalid ones drop.
+    """Codex's provider and source headers as attributes; untrusted, so invalid ones drop.
     An IP-literal host passes so ``sanitize_record`` stores ``custom`` as ``local``."""
     attributes = []
     for header, key, valid in (
+        (SOURCE_HEADER, SOURCE_ATTRIBUTE, valid_codex_source),
         (PROVIDER_HEADER, PROVIDER_ATTRIBUTE, valid_provider),
         (HOST_HEADER, HOST_ATTRIBUTE, lambda v: valid_host(v) or ip_literal(v)),
     ):

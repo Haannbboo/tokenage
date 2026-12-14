@@ -868,6 +868,7 @@ def test_disabled_conflicting_port_is_inert_and_api_override_is_consistent(
         "claude",
         "claude-code",
         "codex",
+        "traex",
         "gemini",
         "gemini-cli",
         "kilo",

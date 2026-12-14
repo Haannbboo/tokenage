@@ -16,6 +16,8 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from protocol.provider import CODEX_SOURCES
+
 from . import metrics
 from .database.base_url import resolve_base_url_id
 from .database.errors import TRANSIENT_DB_ERRORS
@@ -302,7 +304,9 @@ def update_tool_call_duration(
         .where(
             ToolCall.tool_use_id == tool_use_id,
             ToolCall.user_id == user_id,
-            ToolCall.client_source == client_source,
+            ToolCall.client_source.in_(
+                CODEX_SOURCES if client_source in CODEX_SOURCES else (client_source,)
+            ),
         )
         .values(duration_ms=duration_ms)
     )

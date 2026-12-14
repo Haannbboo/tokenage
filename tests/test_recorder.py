@@ -976,13 +976,16 @@ def test_record_usage_drops_otlp_with_normalized_model(test_db):
     assert _record_otlp_usage(test_db, model="STEALTH/SPACE-BUNNY-ALPHA") is None
 
 
-def test_record_usage_merges_kilo_and_opencode_across_the_family(test_db):
-    """Kilo is a fork sharing OpenCode's OTLP extraction; the proxy may still
-    label its traffic "opencode" if Kilo doesn't rebrand its user agent."""
-    otlp_usage = _record_otlp_usage(test_db, client_source="kilo")
+@pytest.mark.parametrize(
+    "otlp_source,proxy_source",
+    [("kilo", "opencode"), ("traex", "codex"), ("codex", "traex")],
+)
+def test_record_usage_merges_across_the_family(test_db, otlp_source, proxy_source):
+    """The proxy user agent and OTLP may identify different family members."""
+    otlp_usage = _record_otlp_usage(test_db, client_source=otlp_source)
     assert otlp_usage is not None
 
-    proxy_usage = _record_proxy_usage(test_db, client_source="opencode")
+    proxy_usage = _record_proxy_usage(test_db, client_source=proxy_source)
 
     assert proxy_usage is not None
     assert proxy_usage.id == otlp_usage.id

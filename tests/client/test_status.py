@@ -46,6 +46,7 @@ def test_status_json_is_the_service_report_plus_account(
     data = json.loads(capsys.readouterr().out.strip())
     assert data.pop("account")["signed_in"] is False
     assert data.pop("proxy") is None
+    assert "relay" not in data
     assert data == service.health_payload()
     assert all(found["found"] is False for found in data["detected"].values())
 

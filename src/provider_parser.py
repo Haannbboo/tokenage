@@ -7,6 +7,7 @@ lives here, so it can change with server releases.
 
 from collections.abc import Mapping
 
+from protocol.otlp import CLAUDE_CUSTOM_BASE_URL, CODEX_PROVIDER_NAME
 from protocol.provider import (
     CUSTOM,
     HOST_ATTRIBUTE,
@@ -43,10 +44,6 @@ AGENT_DEFAULTS: dict[str, str] = {
     "agy": "google",
     "mcode": "minimax",
 }
-
-# Agent-native signals that tell whether the client's carrier is stale.
-CLAUDE_CUSTOM_BASE_URL = "anthropic.custom_base_url"
-CODEX_PROVIDER_NAME = "provider_name"
 
 
 def host_name(host: str) -> str:

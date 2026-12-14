@@ -106,3 +106,44 @@ def client_root() -> Path | None:
 def client_config_path() -> Path:
     """The client's local settings; never the server's."""
     return tracker_home() / "client.yaml"
+
+
+DEFAULT_RELAY_PORT = 19437
+
+
+def relay_state_path() -> Path:
+    return tracker_home() / "run" / "relay.json"
+
+
+def relay_ports() -> list[int]:
+    """Most recent binding first, including state written before history existed."""
+    try:
+        state = read_object(relay_state_path()) or {}
+    except ValueError:
+        return []
+    history = state.get("history")
+    ports = [state.get("port"), *(history if isinstance(history, list) else [])]
+    return list(dict.fromkeys(p for p in ports if type(p) is int and 0 < p <= 65535))[
+        :8
+    ]
+
+
+def relay_port() -> int:
+    ports = relay_ports()
+    return ports[0] if ports else DEFAULT_RELAY_PORT
+
+
+def relay_endpoint(port: int | None = None) -> str:
+    return f"http://127.0.0.1:{port or relay_port()}/v1/logs"
+
+
+def is_relay_endpoint(current: object) -> bool:
+    if not isinstance(current, str) or not current.startswith("http://127.0.0.1:"):
+        return False
+    return current == relay_endpoint(DEFAULT_RELAY_PORT) or any(
+        current == relay_endpoint(port) for port in relay_ports()
+    )
+
+
+def owned_endpoint(current: object, expected: str | None) -> bool:
+    return (bool(expected) and current == expected) or is_relay_endpoint(current)

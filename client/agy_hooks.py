@@ -49,7 +49,7 @@ EVENTS = (
 TIMEOUT_SECONDS = 0.8
 STDIN_MAX_BYTES = 4 * 1024 * 1024  # toolCall.args can carry a whole file
 EVENT_MAX_FILES = 1000  # client.event_spool.MAX_FILES
-OTLP_MAX_FILES = 1000  # client.otlp_spool.MAX_FILES
+OTLP_MAX_FILES = 5_000  # Nearly seven hours at one export every five seconds.
 OTLP_MAX_BYTES = 65536  # client.otlp_spool.MAX_BYTES
 AGY_MAX_BUFFERED_TOOLS = 100  # Matches the collector's per-message tool cap.
 OTLP_MAX_RECORDS = 200  # per spool file; the collector takes at most 1000
@@ -125,28 +125,50 @@ def _write_atomic(path: Path, text: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _spool(directory: Path, text: str, max_files: int, *, bound: str | None) -> bool:
-    """True only when the file is durably in the spool."""
+def _spool(
+    directory: Path, text: str | list[str], max_files: int, *, bound: str | None
+) -> bool:
+    """Stage split exports before publishing any file to the drain."""
+    batch = [text] if isinstance(text, str) else text
+    if len(batch) > max_files:
+        return False
+    available = max_files - len(batch)
+    staged: list[tuple[Path, Path]] = []
     try:
         if bound is None or not _private_dir(directory):
             return False
         paths = list(directory.glob("*.json"))
-        if len(paths) >= max_files:
+        if len(paths) > available:
             # A previous login's files can never be sent with this login's
             # credentials; reclaim the oldest of them before refusing this one.
             foreign = sorted(
                 (path for path in paths if path.name.split(".")[-2] != bound),
                 key=lambda path: path.stat().st_mtime_ns,
             )
-            for path in foreign[: len(paths) - max_files + 1]:
+            for path in foreign[: len(paths) - available]:
                 try:
                     path.unlink()
                 except OSError:
                     pass
-            if sum(1 for _ in directory.glob("*.json")) >= max_files:
+            if sum(1 for _ in directory.glob("*.json")) > available:
                 return False
-        _write_atomic(directory / f"{uuid.uuid4()}.{bound}.json", text)
+        for payload in batch:
+            path = directory / f"{uuid.uuid4()}.{bound}.json"
+            if len(batch) == 1:
+                _write_atomic(path, payload)
+                return True
+            temp = path.with_suffix(".tmp")
+            staged.append((temp, path))
+            _write_atomic(temp, payload)
+        for temp, path in staged:
+            temp.replace(path)
     except OSError:
+        for pair in staged:
+            for file in pair:
+                try:
+                    file.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return False
     return True
 

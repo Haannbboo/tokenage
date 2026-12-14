@@ -654,10 +654,12 @@ def test_latency_is_stable_on_redelivery_with_a_new_row(
     clock["ms"] += 1000
     append(transcript, planner(2))
     run("stop", base(transcript), monkeypatch, capsys)
-    (first,), (second, new) = [
+    # Both spool writes can have the same mtime. The retry includes the new row.
+    batches = [
         [r for r in records(payload) if r["event.name"] == "agy.invocation_completed"]
         for payload in spooled()
     ]
+    (first,), (second, new) = sorted(batches, key=len)
     assert first["message.id"] == second["message.id"] == f"{CONVERSATION}:1"
     assert new["message.id"] == f"{CONVERSATION}:2"
     assert "duration_ms" not in new
@@ -1120,7 +1122,8 @@ def test_stranded_indexed_tool_does_not_map_to_earlier_row_and_retries_identical
     append(transcript, *new_rows)
     run("stop", base(transcript), monkeypatch, capsys)
 
-    attempt1, attempt2 = [records(payload) for payload in spooled()]
+    # The retry includes step 4 even if both files have the same mtime.
+    attempt1, attempt2 = sorted(map(records, spooled()), key=len)
     step1_a1 = [r for r in attempt1 if r["message.id"] == f"{CONVERSATION}:1"]
     step1_a2 = [r for r in attempt2 if r["message.id"] == f"{CONVERSATION}:1"]
     assert [

@@ -19,6 +19,7 @@ from client.agents import (
     write_private as _write_private,
 )
 from client.hooks import update_session_hooks
+from client.paths import owned_endpoint
 from client.provider import report_base_url
 from protocol.provider import (
     _PRIVATE_SUFFIXES,
@@ -324,13 +325,11 @@ def _disable(config_path: Path, expected_endpoint: str | None) -> int:
         hook_removed = True
     else:
         hook_removed = False
-    otel = parsed.get("otel")
-    exporter = otel.get("exporter") if isinstance(otel, dict) else None
-    http = exporter.get("otlp-http") if isinstance(exporter, dict) else None
-    if not isinstance(http, dict) or not http.get("endpoint"):
+    http = _http_exporter(parsed)
+    if not http.get("endpoint"):
         _info(f"No tokenage telemetry in {config_path}")
         return DONE if hook_removed else SKIPPED
-    if not expected_endpoint or http["endpoint"] != expected_endpoint:
+    if not owned_endpoint(http["endpoint"], expected_endpoint):
         note = (
             "collector unknown"
             if not expected_endpoint
@@ -399,18 +398,41 @@ def configure(target: str | Path, logs_endpoint: str, token: str | None = None) 
     return DONE
 
 
-def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:
-    """Rewrite the provider headers when they went stale, and only while the
-    HTTP exporter points at ``expected_endpoint``. True when the file was written."""
-    config_path = Path(target).expanduser()
-    content = config_path.read_text(encoding="utf-8")
-    parsed = tomllib.loads(content)
+def _http_exporter(parsed: dict) -> dict:
     otel = parsed.get("otel")
     exporter = otel.get("exporter") if isinstance(otel, dict) else None
     http = exporter.get("otlp-http") if isinstance(exporter, dict) else None
-    if not expected_endpoint or not isinstance(http, dict):
-        return False
-    if http.get("endpoint") != expected_endpoint:
+    return http if isinstance(http, dict) else {}
+
+
+def reconcile_endpoint(
+    target: str, server: str | None, endpoint: str, token: str | None
+) -> None:
+    path = Path(target)
+    if not path.exists():
+        return
+    content = path.read_text(encoding="utf-8")
+    http = _http_exporter(tomllib.loads(content))
+    current = http.get("endpoint")
+    if not owned_endpoint(current, server):
+        return
+    headers = http.get("headers") or {}
+    if current == endpoint and headers.get("x-tokenage-token") == token:
+        return
+    _write_private(
+        path,
+        update_existing_otel_config(content, endpoint, token, report=report_base_url()),
+    )
+
+
+def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:
+    """Rewrite the provider headers when they went stale, and only while the
+    HTTP exporter points at our server or relay. True when the file was written."""
+    config_path = Path(target).expanduser()
+    content = config_path.read_text(encoding="utf-8")
+    parsed = tomllib.loads(content)
+    http = _http_exporter(parsed)
+    if not owned_endpoint(http.get("endpoint"), expected_endpoint):
         return False
     headers = http.get("headers")
     headers = headers if isinstance(headers, dict) else {}
@@ -423,7 +445,7 @@ def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:
     token = headers.get("x-tokenage-token")
     new_content = update_existing_otel_config(
         content,
-        expected_endpoint,
+        http["endpoint"],
         token if isinstance(token, str) else None,
         report=report,
     )

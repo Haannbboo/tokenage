@@ -635,7 +635,7 @@ def _mid_turn_drain(
     """
     if time.monotonic() >= deadline:
         return  # The budget is spent; Stop and SessionStart still drain.
-    # ponytail: past MID_TURN_SPOOL_MAX (100 of the spool's 1,000 files) this
+    # ponytail: past MID_TURN_SPOOL_MAX this
     # drain stops, so an offline client cannot fill the shared spool with one
     # file per row before Stop batches the turn.
     if len(list(otlp_dir().glob("*.json"))) > MID_TURN_SPOOL_MAX:

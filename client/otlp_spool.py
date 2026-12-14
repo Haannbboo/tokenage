@@ -22,6 +22,9 @@ from client.agy_hooks import binding_of
 from client.agy_hooks import otlp_dir as spool_dir
 from client.auth import load_credentials
 
+# The drain must not observe a partially published relay export during rollback.
+publish_lock = threading.Lock()
+
 BATCH_SIZE = 20  # requests per pass: one spool file is one request
 RETENTION_SECONDS = 7 * 86400  # Usage spooled offline survives a long weekend.
 
@@ -90,7 +93,9 @@ def drain_once() -> bool:
             pass
     candidates = []
     cutoff = time.time_ns() - RETENTION_SECONDS * 1_000_000_000
-    for path in list(directory.glob("*.json"))[:MAX_FILES]:
+    with publish_lock:
+        paths = list(directory.glob("*.json"))[:MAX_FILES]
+    for path in paths:
         try:
             modified = path.lstat().st_mtime_ns
             if modified < cutoff:

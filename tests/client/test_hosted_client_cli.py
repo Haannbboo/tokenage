@@ -79,6 +79,7 @@ def client_home(tmp_path, monkeypatch):
     # A successful login starts the daemon; tests must never spawn processes.
     from client import service
 
+    monkeypatch.setattr(service, "_manager", lambda: None)
     monkeypatch.setattr(service, "start", lambda: 0)
 
 

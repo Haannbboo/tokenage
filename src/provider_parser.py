@@ -9,6 +9,7 @@ from collections.abc import Mapping
 
 from protocol.otlp import CLAUDE_CUSTOM_BASE_URL, CODEX_PROVIDER_NAME
 from protocol.provider import (
+    CODEX_SOURCES,
     CUSTOM,
     HOST_ATTRIBUTE,
     LOCAL,
@@ -39,6 +40,7 @@ PROVIDER_RULES: list[tuple[str, str]] = [
 AGENT_DEFAULTS: dict[str, str] = {
     "claude": "anthropic",
     "codex": "openai",
+    "traex": "traex",
     "opencode": "unknown",
     "kilo": "unknown",
     "agy": "google",
@@ -66,7 +68,7 @@ def _stale(agent: str, sent: str, attributes: Mapping[str, object]) -> str | Non
             return CUSTOM
         if custom is False and sent in (CUSTOM, LOCAL):
             return "anthropic"
-    elif agent == "codex":
+    elif agent in CODEX_SOURCES:
         # A non-openai header is a declared provider name, kept as-is;
         # `openai` is sent only for the undeclared default, so it here
         # with another provider_name is a stale header.

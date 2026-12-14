@@ -100,6 +100,7 @@ _CLIENT_SOURCE_FAMILIES: dict[str, str] = {
     "claude": "claude",
     "claude-code": "claude",
     "codex": "codex",
+    "traex": "codex",
     "gemini": "gemini",
     "gemini-cli": "gemini",
     "opencode": "opencode",

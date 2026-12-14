@@ -400,3 +400,36 @@ def test_project_buffer_memory_fallback_first_wins(load_module, monkeypatch):
     sessions.apply_session_project(db, user_id="u", session_id="s", project="first")
     sessions.apply_session_project(db, user_id="u", session_id="s", project="second")
     assert buffer == {"u:s": "first"}
+
+
+def test_traex_hook_joins_codex_format_session(
+    api_module, otlp_module, fresh_db, tmp_path, monkeypatch
+):
+    import io
+    import json
+
+    from client import event_spool, hooks
+    from tests.test_otlp import _authed_client
+    from tests.test_otlp_provider import codex_record
+    from tests.test_otlp_provider import post as post_logs
+
+    reports = []
+    monkeypatch.setattr(event_spool, "write_report", reports.append)
+    cwd = tmp_path / "orchard"
+    cwd.mkdir()
+    payload = {"session_id": "conv-1", "cwd": str(cwd)}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    assert hooks.main(["session-start", "--agent", "traex"]) == 0
+    (report,) = reports
+    assert report.agent == "traex"
+    client = _authed_client(otlp_module, fresh_db)
+    token = client.headers["x-tokenage-token"]
+    assert (
+        post(TestClient(api_module.app), token, report.event().model_dump()).status_code
+        == 204
+    )
+    post_logs(
+        client, "codex_cli_rs", codex_record(), headers={"x-tokenage-source": "traex"}
+    )
+    row = project_row(fresh_db)
+    assert (row.client_source, row.project_name) == ("traex", "orchard")

@@ -370,9 +370,12 @@ export function nameColor(name: string) {
 }
 
 /** First keyword contained in the name wins; a key ending in '/' must be a prefix. */
-function keywordHue(name: string, table: [string, string][]) {
+function keywordHue(name: string, table: [string | RegExp, string][]) {
   const n = name.toLowerCase()
-  const match = table.find(([key]) => key.endsWith('/') ? n.startsWith(key) : n.includes(key))
+  const match = table.find(([key]) => {
+    if (key instanceof RegExp) return key.test(n)
+    return key.endsWith('/') ? n.startsWith(key) : n.includes(key)
+  })
   return match ? hue(match[1]) : null
 }
 
@@ -388,11 +391,12 @@ export function modelColor(model: string) {
   return id ? hue(id) : nameColor(model)
 }
 
-const PROVIDER_HUES: [string, string][] = [
+const TRAE_PROVIDER = /(^|[-_/\s.])trae/
+const PROVIDER_HUES: [string | RegExp, string][] = [
   ['tencent/', 'royal'], ['anthropic', 'orange'], ['openai', 'slate'], ['google', 'blue'], ['minimax', 'rose'],
   ['xiaomi', 'sand'], ['openrouter', 'indigo'], ['opencode', 'green'], ['inclusionai', 'indigo'], ['poolside', 'amber'],
   ['deepseek', 'royal'], ['doubao', 'cyan'], ['seed', 'cyan'], ['z-ai', 'royal'], ['stepfun', 'sky'], ['volce', 'sky'],
-  ['nvidia', 'lime'], ['cohere', 'teal'], ['qwen', 'violet'], ['dots', 'teal'],
+  ['nvidia', 'lime'], ['cohere', 'teal'], ['qwen', 'violet'], ['dots', 'teal'], [TRAE_PROVIDER, 'teal'],
 ]
 
 export function providerColor(provider: string) {
@@ -400,7 +404,7 @@ export function providerColor(provider: string) {
 }
 
 const SOURCE_HUES: [string, string][] = [
-  ['claude', 'orange'], ['codex', 'slate'], ['gemini', 'blue'], ['opencode', 'green'], ['open-code', 'green'],
+  ['claude', 'orange'], ['codex', 'slate'], ['traex', 'teal'], ['gemini', 'blue'], ['opencode', 'green'], ['open-code', 'green'],
   ['kilo', 'cyan'], ['hermes', 'purple'], ['agy', 'indigo'], ['mcode', 'rose'], ['proxy', 'violet'],
 ]
 
@@ -536,6 +540,7 @@ export function getProviderIcon(provider: string, theme: Theme = getTheme()) {
   if (p.includes('qwen')) return <img src="/models/qwen-color.svg" alt="" style={style} />
   if (p.includes('dots')) return <img src="/models/dots-studio.png" alt="" style={style} />
   if (p.replace(/[-_\s]/g, '').includes('commandcode')) return <img src={dark ? '/models/commandcode-dark.svg' : '/models/commandcode.svg'} alt="" style={style} />
+  if (TRAE_PROVIDER.test(p)) return <img src="/models/trae.svg" alt="" style={style} />
   return null
 }
 
@@ -546,6 +551,7 @@ export function getSourceIcon(source: string, theme: Theme = getTheme()) {
   if (s === 'agy') return <img src="/models/google-antigravity.png" alt="" style={style} />
   if (s === 'mcode') return <img src="/models/minimax-color.svg" alt="" style={style} />
   if (s.includes('hermes')) return <img src={dark ? '/models/hermesagent-dark.png' : '/models/hermesagent.svg'} alt="" style={style} />
+  if (s === 'traex') return <img src="/models/trae.svg" alt="" style={style} />
   if (s.includes('codex')) return <img src="/models/codex-color.svg" alt="" style={style} />
   if (s.includes('opencode') || s.includes('open-code')) return <img src={dark ? '/models/opencode-dark.png' : '/models/opencode.svg'} alt="" style={style} />
   if (s.includes('claude')) return <img src="/models/claude-ai-icon.svg" alt="" style={style} />
@@ -557,7 +563,7 @@ export function shortSessionId(id: string) {
   return id.length > 8 ? `${id.slice(0, 8)}…` : id
 }
 
-const SOURCE_DISPLAY_NAMES = new Map([['agy', 'Antigravity'], ['mcode', 'MiniMax Code']])
+const SOURCE_DISPLAY_NAMES = new Map([['agy', 'Antigravity'], ['mcode', 'MiniMax Code'], ['traex', 'TRAE']])
 
 export function getSourceDisplayName(source: string) {
   return SOURCE_DISPLAY_NAMES.get(source.toLowerCase()) ?? source

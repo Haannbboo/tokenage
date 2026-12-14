@@ -20,9 +20,15 @@ from protocol.otlp import (
     codex_header_attributes,
     prepare_group,
     sanitize_record,
+    valid_codex_source,
 )
 from protocol.otlp import attribute as _attr
-from protocol.provider import HOST_ATTRIBUTE, PROVIDER_ATTRIBUTE, valid_provider
+from protocol.provider import (
+    HOST_ATTRIBUTE,
+    PROVIDER_ATTRIBUTE,
+    SOURCE_ATTRIBUTE,
+    valid_provider,
+)
 from protocol.usage_report import normalize_effort
 from src.config.app import CONFIG
 
@@ -969,6 +975,11 @@ def _handle_codex_state_event(attrs: list, user_id: str) -> bool:
     return False
 
 
+def _codex_source(attrs: list) -> str:
+    source = _attr(attrs, SOURCE_ATTRIBUTE)
+    return source if valid_codex_source(source) else "codex"
+
+
 def _extract_codex_fields(
     record: dict,
     attrs: list,
@@ -1027,7 +1038,8 @@ def _extract_codex_fields(
     prompt_length = PROMPT_LENGTH_TRACKER.consume_for_usage_event(
         service_name, attrs, "", user_id=user_id
     )
-    model = _attr(attrs, "model") or "codex-unknown"
+    source = _codex_source(attrs)
+    model = _attr(attrs, "model") or f"{source}-unknown"
 
     # Pop buffered tool calls for this conversation.id
     conv_id = _attr(attrs, "conversation.id")
@@ -1039,12 +1051,12 @@ def _extract_codex_fields(
     return {
         "ts": ts,
         **_provider_fields(
-            "codex",
+            source,
             attrs,
             provider_name=_codex_provider_names.get(state_key) if state_key else None,
         ),
         "model": model,
-        "client_source": "codex",
+        "client_source": source,
         "session_id": usage_session_id,
         "endpoint": "otlp",
         "prompt_tokens": prompt_tokens,
@@ -1207,7 +1219,7 @@ def _parse_log_record(
             update_tool_call_duration(
                 tool_use_id=scoped_id(call_id, user_id),
                 user_id=user_id,
-                client_source="codex",
+                client_source=_codex_source(attrs),
                 duration_ms=duration_ms,
                 session=session,
             )
@@ -1339,7 +1351,7 @@ def _parse_log_record(
                         tool_name=tool_info["tool_name"],
                         duration_ms=tool_info.get("duration_ms"),
                         user_id=user_id,
-                        client_source="codex",
+                        client_source=fields["client_source"],
                         ts=tool_info["ts"],
                         session=session,
                     )

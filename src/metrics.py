@@ -128,12 +128,22 @@ class Metrics:
         from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
         from ._version import get_commit, get_version
-        from .database.usage import _CLIENT_SOURCE_FAMILIES
 
-        # Import the canonical map only in workers. Lifecycle hooks import this
-        # module in the master, which must not preload database/config modules:
-        # replacement workers need to read the current configuration on SIGHUP.
-        self.client_sources = frozenset(_CLIENT_SOURCE_FAMILIES) | {"proxy"}
+        # Bound label cardinality independently of usage deduplication.
+        self.client_sources = frozenset(
+            {
+                "agy",
+                "claude",
+                "claude-code",
+                "codex",
+                "gemini",
+                "gemini-cli",
+                "kilo",
+                "mcode",
+                "opencode",
+                "proxy",
+            }
+        )
         self.registry = CollectorRegistry()
         self.build = Gauge(
             "tokenage_build_info",

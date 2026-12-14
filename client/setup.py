@@ -40,7 +40,6 @@ from client.paths import (
     display_endpoint,
     is_relay_endpoint,
     relay_endpoint,
-    relay_port,
     tracker_home,
 )
 
@@ -279,12 +278,10 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
         and isinstance(claude_endpoint, str)
     )
 
-    codex_otel = _read_toml(Path(agent_targets()["codex"])).get("otel")
+    codex_config = _read_toml(Path(agent_targets()["codex"]))
+    codex_otel = codex_config.get("otel")
     codex_otel = codex_otel if isinstance(codex_otel, dict) else {}
-    codex_exporter = codex_otel.get("exporter")
-    codex_exporter = codex_exporter if isinstance(codex_exporter, dict) else {}
-    codex_http = codex_exporter.get("otlp-http")
-    codex_http = codex_http if isinstance(codex_http, dict) else {}
+    codex_http = codex._http_exporter(codex_config)
     codex_endpoint = codex_http.get("endpoint")
     codex_configured = not (
         codex_otel.get("enabled") is False or codex_http.get("enabled") is False
@@ -294,10 +291,9 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
     if expected_endpoint and any(
         is_relay_endpoint(url) for url in (claude_endpoint, codex_endpoint)
     ):
-        from client.relay import answers
+        from client.relay import live_port
 
-        port = relay_port()
-        if answers(port):
+        if (port := live_port()) is not None:
             relay = relay_endpoint(port)
     states = {
         "claude": _health(
@@ -390,11 +386,10 @@ def _codex_uses_proxy() -> bool:
 
 def _available_relay(*, start_service: bool) -> str | None:
     from client import service
-    from client.relay import answers
+    from client.relay import live_port
 
     try:
-        port = relay_port()
-        if answers(port):
+        if (port := live_port()) is not None:
             return relay_endpoint(port)
         status = service.service_status()
         if not status["running"]:
@@ -410,8 +405,7 @@ def _available_relay(*, start_service: bool) -> str | None:
         deadline = time.monotonic() + RELAY_WAIT_SECONDS
         while time.monotonic() < deadline:
             time.sleep(0.1)
-            port = relay_port()
-            if answers(port):
+            if (port := live_port()) is not None:
                 return relay_endpoint(port)
     except Exception:
         pass  # A missing or unavailable service leaves direct export working.
@@ -474,7 +468,6 @@ def finish_login_relay(wired: list[str], server: str) -> None:
         name
         for name in wired
         if name in NATIVE_AGENTS
-        and not relay_opt_in(name).exists()
         and not (name == "codex" and codex_direct_marker().exists())
     ]
     if pending and (relay := _available_relay(start_service=False)):

@@ -1,13 +1,20 @@
 import json
 import socket
-import threading
-import time
 from http.client import HTTPConnection
 
 import pytest
 from starlette.testclient import TestClient
 
 from client import agy_hooks, paths, relay, service, setup, status
+
+
+def _spooled_record_count():
+    return sum(
+        len(scope["logRecords"])
+        for path in agy_hooks.otlp_dir().glob("*.json")
+        for resource in json.loads(path.read_text())["resourceLogs"]
+        for scope in resource["scopeLogs"]
+    )
 
 
 def test_split_and_refusal(tmp_path, monkeypatch):
@@ -39,35 +46,6 @@ def test_split_and_refusal(tmp_path, monkeypatch):
             == 1
         )
     assert client.post("/v1/logs", json=batch).status_code == 503
-
-
-def test_export_parses_one_body_at_a_time(tmp_path, monkeypatch):
-    monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
-    active = peak = 0
-    guard = threading.Lock()
-    real_loads = relay.json.loads
-
-    def slow_loads(data, *args, **kwargs):
-        nonlocal active, peak
-        with guard:
-            active += 1
-            peak = max(peak, active)
-        time.sleep(0.05)
-        with guard:
-            active -= 1
-        return real_loads(data, *args, **kwargs)
-
-    monkeypatch.setattr(relay.json, "loads", slow_loads)
-    body = bytearray(b'{"resourceLogs": []}')
-    threads = [
-        threading.Thread(target=relay._export, args=(body, {}, "bound"))
-        for _ in range(4)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert peak == 1
 
 
 @pytest.fixture
@@ -108,61 +86,6 @@ def test_exports_with_six_keep_alive_connections(running_relay):
             conn.close()
 
 
-def test_concurrent_exports_queue_after_four_bodies(running_relay, monkeypatch):
-    active = peak = 0
-    guard = threading.Lock()
-    export = relay._export
-
-    def slow_export(*args):
-        nonlocal active, peak
-        with guard:
-            active += 1
-            peak = max(peak, active)
-        try:
-            time.sleep(0.1)
-            return export(*args)
-        finally:
-            with guard:
-                active -= 1
-
-    monkeypatch.setattr(relay, "_export", slow_export)
-    connections = [
-        HTTPConnection(relay.HOST, running_relay, timeout=5) for _ in range(6)
-    ]
-    try:
-        for conn in connections:
-            conn.request(
-                "POST", "/v1/logs", b"{}", {"Content-Type": "application/json"}
-            )
-        for conn in connections:
-            response = conn.getresponse()
-            response.read()
-            assert response.status == 200
-        assert peak == 4
-    finally:
-        for conn in connections:
-            conn.close()
-
-
-def test_stalled_body_times_out_and_releases_slot(running_relay, monkeypatch):
-    monkeypatch.setattr(relay, "BODY_TIMEOUT", 0.05)
-    headers = {"Content-Type": "application/json"}
-    # Exhaust all four slots if any timeout path consistently leaks its slot.
-    for _ in range(4):
-        conn = HTTPConnection(relay.HOST, running_relay, timeout=5)
-        try:
-            conn.request("POST", "/v1/logs", b"{", {**headers, "Content-Length": "2"})
-            assert conn.getresponse().status == 408
-        finally:
-            conn.close()
-    conn = HTTPConnection(relay.HOST, running_relay, timeout=5)
-    try:
-        conn.request("POST", "/v1/logs", b"{}", headers)
-        assert conn.getresponse().status == 200
-    finally:
-        conn.close()
-
-
 def test_taken_port_retargets_and_reuses(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path / ".tokenage"))
@@ -183,7 +106,7 @@ def test_taken_port_retargets_and_reuses(tmp_path, monkeypatch):
         assert handle
         try:
             port = paths.relay_port()
-            assert port != previous and relay.answers(port)
+            assert port != previous and relay.live_port() == port
             assert f"running on 127.0.0.1:{port}" in status.render(status.collect())
             service._check_once({})
             states = setup.read_agent_states("https://example.org")
@@ -195,7 +118,7 @@ def test_taken_port_retargets_and_reuses(tmp_path, monkeypatch):
     handle = relay.start_relay()
     assert handle
     try:
-        assert paths.relay_port() == port and relay.answers(port)
+        assert relay.live_port() == port
     finally:
         handle.stop()
 
@@ -245,17 +168,7 @@ def test_oversized_record_does_not_drop_neighbors(tmp_path, monkeypatch):
     batch = {"resourceLogs": [{"scopeLogs": [{"logRecords": [{}, big, {}]}]}]}
     response = client.post("/v1/logs", json=batch)
     assert response.json() == {"partialSuccess": {"rejectedLogRecords": 1}}
-    assert (
-        sum(
-            len(
-                json.loads(p.read_text())["resourceLogs"][0]["scopeLogs"][0][
-                    "logRecords"
-                ]
-            )
-            for p in agy_hooks.otlp_dir().glob("*.json")
-        )
-        == 2
-    )
+    assert _spooled_record_count() == 2
 
 
 def test_retry_preferred_port_and_log_failure(tmp_path, monkeypatch, caplog):
@@ -282,7 +195,7 @@ def test_large_body_and_request_limit_across_groups(tmp_path, monkeypatch):
     client = TestClient(relay.create_app(), base_url="http://localhost:19437")
     groups = [{"scopeLogs": [{"logRecords": [{}] * 501}]} for _ in range(2)]
     groups[0]["scopeLogs"][0]["logRecords"][0] = {
-        "body": {"stringValue": "x" * 2_000_001}
+        "body": {"stringValue": "x" * 1_900_000}
     }
     retired = {
         "resource": {
@@ -294,21 +207,11 @@ def test_large_body_and_request_limit_across_groups(tmp_path, monkeypatch):
     }
     response = client.post("/v1/logs", json={"resourceLogs": [retired, *groups]})
     assert response.json() == {"partialSuccess": {"rejectedLogRecords": 2}}
-    assert (
-        sum(
-            len(
-                json.loads(p.read_text())["resourceLogs"][0]["scopeLogs"][0][
-                    "logRecords"
-                ]
-            )
-            for p in agy_hooks.otlp_dir().glob("*.json")
-        )
-        == 1000
-    )
+    assert _spooled_record_count() == 1000
     assert (
         client.post(
             "/v1/logs",
-            content=b" " * 16_000_001,
+            content=b" " * 2_000_001,
             headers={"content-type": "application/json"},
         ).status_code
         == 413

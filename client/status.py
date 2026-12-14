@@ -28,11 +28,11 @@ def collect() -> dict[str, Any]:
     }
     if credentials.get("device_name"):
         account["device_name"] = credentials["device_name"]
-    from client.relay import answers
+    from client.relay import live_port
     from client.setup import CODEX_PROXY_NOTICE, codex_direct_marker
 
-    port = relay_port()
-    relay = {"port": port, "state": "running" if answers(port) else "stopped"}
+    port = live_port()
+    relay = {"port": port or relay_port(), "state": "running" if port else "stopped"}
     data = {**health_payload(), "account": account, "proxy": _proxy()}
     if relay["state"] == "running" or any(
         is_relay_endpoint(agent["configured_endpoint"])

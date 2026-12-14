@@ -618,7 +618,9 @@ def test_setup_checks_service_and_relay(machine, monkeypatch, starts, answers):
     monkeypatch.setattr(
         service, "start", lambda: running.append(True) or 0 if starts else 1
     )
-    monkeypatch.setattr(relay, "answers", lambda port: bool(running) and answers)
+    monkeypatch.setattr(
+        relay, "live_port", lambda: paths.relay_port() if running and answers else None
+    )
     if not answers:
         monkeypatch.setattr(setup, "RELAY_WAIT_SECONDS", 0)
     targets = setup.agent_targets()
@@ -664,9 +666,8 @@ def test_setup_waits_for_new_port_and_respects_stopped_unit(machine, monkeypatch
     )
     assert setup._available_relay(start_service=True) is None
     monkeypatch.setattr(service, "_manager_active", lambda manager: True)
-    ports = iter([19437, 19437, 19438])
-    monkeypatch.setattr(setup, "relay_port", lambda: next(ports))
-    monkeypatch.setattr(relay, "answers", lambda port: port == 19438)
+    ports = iter([None, None, 19438])
+    monkeypatch.setattr(relay, "live_port", lambda: next(ports))
     assert setup._available_relay(start_service=True) == paths.relay_endpoint(19438)
 
 
@@ -688,7 +689,7 @@ def test_service_repairs_wiring_and_restores_direct_after_stop(machine, monkeypa
             )
 
     direct()
-    monkeypatch.setattr(relay, "answers", lambda port: True)
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
     service._check_once({})
     direct()  # An upgrade alone must not opt in.
     assert setup.run_setup(disable=False) == 0
@@ -700,12 +701,12 @@ def test_service_repairs_wiring_and_restores_direct_after_stop(machine, monkeypa
     before = [p.stat().st_mtime_ns for p in targets]
     service._check_once({})
     assert [p.stat().st_mtime_ns for p in targets] == before
-    monkeypatch.setattr(relay, "answers", lambda port: False)
+    monkeypatch.setattr(relay, "live_port", lambda: None)
     data = status.collect()
     assert data["relay"]["state"] == "stopped" and not status.is_healthy(data)
     service._check_once({})
     direct()
-    monkeypatch.setattr(relay, "answers", lambda port: True)
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
     service._check_once({})
     monkeypatch.setattr(service, "_manager", lambda: "systemd")
 
@@ -728,7 +729,7 @@ def test_codex_proxy_choice_survives_service_environment(
 
     _record_relay()
     _sign_in(machine)
-    monkeypatch.setattr(relay, "answers", lambda port: True)
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
     monkeypatch.setenv(proxy, "http://proxy.invalid")
     setup.relay_opt_in("codex").touch()
     assert setup.run_setup(disable=False) == 0
@@ -786,7 +787,7 @@ def test_user_loopback_collector_survives_maintenance(machine, monkeypatch, port
         f'[otel.exporter.otlp-http]\nendpoint = "{endpoint}"\nheaders = {{auth = "private"}}\n'
     )
     before = [p.read_bytes() for p in (claude, codex)]
-    monkeypatch.setattr(relay, "answers", lambda port: True)
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
     service._reconcile_relay()
     service._reconcile_relay(stopping=True)
     for name in setup.NATIVE_AGENTS:
@@ -803,7 +804,7 @@ def test_signed_out_stop_removes_relay(machine, monkeypatch, capsys):
 
     _record_relay()
     _sign_in(machine)
-    monkeypatch.setattr(relay, "answers", lambda port: True)
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
     assert setup.run_setup(disable=False) == 0
     assert auth.logout(keep_agents=True) == 0
     assert "drop usage until sign-in" in capsys.readouterr().err

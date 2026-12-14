@@ -129,9 +129,15 @@ def update_existing_otel_config(
 
 
 # TOML allows each component of a dotted table name to be quoted independently.
-_HTTP_TABLE = r"[ \t]*\.[ \t]*".join(
-    rf"""(?:{key}|"{key}"|'{key}')""" for key in ("otel", "exporter", "otlp-http")
+def _table_path(*keys: str) -> str:
+    return r"[ \t]*\.[ \t]*".join(rf"""(?:{key}|"{key}"|'{key}')""" for key in keys)
+
+
+_OTEL_SECTION = re.compile(
+    rf"(?ms)^\[[ \t]*{_table_path('otel')}[ \t]*\][^\S\n]*(?:#[^\n]*)?(?:\n|\Z)(.*?)(?=^\[|\Z)"
 )
+_EXPORTER_TABLE = _table_path("otel", "exporter")
+_HTTP_TABLE = _table_path("otel", "exporter", "otlp-http")
 
 
 def _edit_otel_config(content: str, parsed: dict, exporter: dict, http: dict) -> str:
@@ -143,10 +149,7 @@ def _edit_otel_config(content: str, parsed: dict, exporter: dict, http: dict) ->
         )
     if re.search(rf"(?m)^\[[ \t]*{_HTTP_TABLE}[ \t]*\]", content):
         return _write_http_keys(content, http)
-    section = re.search(
-        r"(?ms)^\[otel\][^\S\n]*(?:#[^\n]*)?(?:\n|\Z)(.*?)(?=^\[|\Z)",
-        content,
-    )
+    section = _OTEL_SECTION.search(content)
     if section and re.search(r"(?m)^\s*exporter\s*=", section.group(1)):
         return _write_http_keys(content, http)
     if not exporter and section:
@@ -211,10 +214,7 @@ def _write_http_keys(content: str, http: dict) -> str:
             )
         )
         return content[: section.start(2)] + body + content[section.end(2) :]
-    section = re.search(
-        r"(?ms)^\[otel\][^\S\n]*(?:#[^\n]*)?(?:\n|\Z)(.*?)(?=^\[|\Z)",
-        content,
-    )
+    section = _OTEL_SECTION.search(content)
     if section:
         body = section.group(1)
         exporter = tomllib.loads(content)["otel"].get("exporter")
@@ -274,10 +274,7 @@ def update_session_hook(content: str, *, remove: bool = False) -> str:
 
 
 def _remove_http_exporter(content: str, exporter) -> str:
-    section = re.search(
-        r"(?ms)^\[otel\][^\S\n]*(?:#[^\n]*)?(?:\n|\Z)(.*?)(?=^\[|\Z)",
-        content,
-    )
+    section = _OTEL_SECTION.search(content)
     if section and re.search(r"(?m)^\s*exporter\s*=", section.group(1)):
         body = re.sub(
             r"(?m)^\s*exporter\s*=.*$",
@@ -288,21 +285,18 @@ def _remove_http_exporter(content: str, exporter) -> str:
         return content[: section.start(1)] + body + content[section.end(1) :]
     # Remove only the HTTP exporter and its own header subtables.
     cleaned = re.sub(
-        r"(?ms)^\[otel\.exporter\.otlp-http(?:\.[^\]]+)?\]"
+        rf"(?ms)^\[[ \t]*{_HTTP_TABLE}[ \t]*(?:\.[^\]]+)?\]"
         r"[^\S\n]*(?:#[^\n]*)?(?:\n|\Z).*?(?=^\[|\Z)",
         "",
         content,
     )
     if exporter == "none":
         cleaned = re.sub(
-            r"(?ms)^\[otel\.exporter\][^\S\n]*(?:#[^\n]*)?(?:\n|\Z).*?(?=^\[|\Z)",
+            rf"(?ms)^\[[ \t]*{_EXPORTER_TABLE}[ \t]*\][^\S\n]*(?:#[^\n]*)?(?:\n|\Z).*?(?=^\[|\Z)",
             "",
             cleaned,
         )
-        section = re.search(
-            r"(?ms)^\[otel\][^\S\n]*(?:#[^\n]*)?(?:\n|\Z)(.*?)(?=^\[|\Z)",
-            cleaned,
-        )
+        section = _OTEL_SECTION.search(cleaned)
         if not section:
             return cleaned.rstrip() + '\n\n[otel]\nexporter = "none"\n'
         body = section.group(1).rstrip() + '\nexporter = "none"\n'

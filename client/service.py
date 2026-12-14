@@ -36,7 +36,6 @@ from client.paths import (
     display_endpoint,
     is_relay_endpoint,
     relay_endpoint,
-    relay_port,
     tracker_home,
 )
 from client.setup import (
@@ -462,7 +461,7 @@ def _refresh_providers(agents: dict[str, dict[str, Any]]) -> None:
 def _reconcile_relay(*, stopping: bool = False) -> None:
     """Repair owned endpoints on every check, including after a port change."""
     from client.otlp_spool import _identity
-    from client.relay import answers
+    from client.relay import live_port
 
     identity = _identity()
     targets = agent_targets()
@@ -475,15 +474,14 @@ def _reconcile_relay(*, stopping: bool = False) -> None:
                         AGENT_MODULES[name].disable(targets[name], None)
         return
     server, token, _ = identity
-    port = relay_port()
-    serving = not stopping and answers(port)
+    port = None if stopping else live_port()
     chosen = chosen_agents() if not stopping else None
     for name in NATIVE_AGENTS:
         if chosen is not None and name not in chosen:
             continue
         try:
             with wiring_lock():
-                local = serving and not (
+                local = port is not None and not (
                     name == "codex" and codex_direct_marker().exists()
                 )
                 # Direct endpoints are eligible only after setup/login opted in.

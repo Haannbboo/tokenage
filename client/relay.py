@@ -33,14 +33,8 @@ from protocol.otlp import (
 )
 
 HOST = "127.0.0.1"
-MAX_BODY = 16_000_000
-SLOT_TIMEOUT = 30
-BODY_TIMEOUT = 30
+MAX_BODY = 2_000_000
 logger = logging.getLogger(__name__)
-# One body parsed, stripped and spooled at a time: a 16 MB body expands to a few
-# hundred MB, and any local process could otherwise exhaust the service's memory
-# by posting several at once.
-_PARSE_SLOT = threading.Semaphore(1)
 
 
 def _encode(resource: dict, records: tuple, files: list[str]) -> int:
@@ -92,8 +86,6 @@ def _export_batch(
                 map(sanitize_record, islice(records, accepted)), spool.OTLP_MAX_RECORDS
             ):
                 rejected += _encode(resource, batch, files)
-                if len(files) > spool.OTLP_MAX_FILES:
-                    return JSONResponse({}, 503)
     except (
         ValueError,
         TypeError,
@@ -114,12 +106,6 @@ def _export_batch(
     return JSONResponse({})
 
 
-def _export(data: bytearray, headers: Mapping[str, str], bound: str) -> JSONResponse:
-    """Strip and spool one body, holding the single parse slot meanwhile."""
-    with _PARSE_SLOT:
-        return _export_batch(data, headers, bound)
-
-
 async def receive(request: Request) -> JSONResponse:
     port = request.scope["server"][1]
     if request.headers.get("host") not in (f"{HOST}:{port}", f"localhost:{port}"):
@@ -131,52 +117,45 @@ async def receive(request: Request) -> JSONResponse:
         != "application/json"
     ):
         return JSONResponse({}, 415)
-    slots = request.app.state.body_slots
-    try:
-        async with asyncio.timeout(SLOT_TIMEOUT):
-            await slots.acquire()
-    except TimeoutError:
+    bound = await asyncio.to_thread(spool.binding)
+    if not bound:
         return JSONResponse({}, 503)
-    try:
-        bound = await asyncio.to_thread(spool.binding)
-        if not bound:
-            return JSONResponse({}, 503)
-        data = bytearray()
-        try:
-            async with asyncio.timeout(BODY_TIMEOUT):
-                async for chunk in request.stream():
-                    if len(data) + len(chunk) > MAX_BODY:
-                        return JSONResponse({}, 413)
-                    data.extend(chunk)
-        except TimeoutError:
-            return JSONResponse({}, 408, headers={"Connection": "close"})
-        return await asyncio.to_thread(_export, data, request.headers, bound)
-    finally:
-        slots.release()
+    # ponytail: No concurrency bound. Budget up to 2 MB per in-flight body plus
+    # its parsed objects. If memory grows too large, bound bodies with a per-app
+    # asyncio.Semaphore and serialize parses. Uvicorn's limit_concurrency counts
+    # idle keep-alives, so a limit of four can 503 every exporter at four sessions.
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_BODY:
+            return JSONResponse({}, 413)
+        data.extend(chunk)
+    return await asyncio.to_thread(_export_batch, data, request.headers, bound)
 
 
 def create_app() -> Starlette:
-    app = Starlette(routes=[Route("/v1/logs", receive, methods=["POST", "OPTIONS"])])
-    app.state.body_slots = asyncio.Semaphore(4)
-    return app
+    return Starlette(routes=[Route("/v1/logs", receive, methods=["POST", "OPTIONS"])])
 
 
-def answers(port: int) -> bool:
-    # Always use loopback directly, even when HTTP_PROXY is configured.
-    conn = HTTPConnection(HOST, port, timeout=0.5)
+def live_port() -> int | None:
+    """Return the recorded port only while its process and listener respond."""
     try:
         state = read_object(relay_state_path()) or {}
+        port = state.get("port")
         pid = state.get("pid")
-        if state.get("port") != port or not isinstance(pid, int) or pid <= 0:
-            return False
+        if type(port) is not int or not 0 < port <= 65535:
+            return None
+        if type(pid) is not int or pid <= 0:
+            return None
         os.kill(pid, 0)
-        conn.request("OPTIONS", "/v1/logs")
-        response = conn.getresponse()
-        return response.status == 200
+        # Always use loopback directly, even when HTTP_PROXY is configured.
+        conn = HTTPConnection(HOST, port, timeout=0.5)
+        try:
+            conn.request("OPTIONS", "/v1/logs")
+            return port if conn.getresponse().status == 200 else None
+        finally:
+            conn.close()
     except (HTTPException, OSError, ValueError, OverflowError):
-        return False
-    finally:
-        conn.close()
+        return None
 
 
 @dataclass
@@ -212,10 +191,6 @@ def start_relay() -> RelayHandle | None:
         server = uvicorn.Server(
             uvicorn.Config(
                 create_app(),
-                # Each agent session keeps about one idle connection open.
-                # Leave ample room for sessions while limiting sockets and
-                # uvicorn's per-connection buffering for queued requests.
-                limit_concurrency=64,
                 access_log=False,
                 log_config=None,
                 ws="none",

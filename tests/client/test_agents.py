@@ -140,13 +140,20 @@ def test_codex_missing_config_dir_announces_the_skip(tmp_path):
 
 @pytest.mark.parametrize("token", ["", "ingest-secret"])
 @pytest.mark.parametrize(
-    "table", ["otel.exporter.otlp-http", """'otel'."exporter".'otlp-http'"""]
+    "table",
+    [
+        "otel.exporter.otlp-http",
+        'otel.exporter."otlp-http"',
+        """ otel . "exporter" . 'otlp-http' """,
+        """'otel'."exporter".'otlp-http'""",
+    ],
 )
 def test_codex_configure_preserves_nested_headers(tmp_path, token, table):
     config = tmp_path / "config.toml"
     config.write_text(f"""model = "test"
-[otel]
+[ "otel" ]
 environment = "production"
+[otel . 'exporter']
 [{table}]
 endpoint = "https://old.example/v1/logs"
 protocol = "json"
@@ -176,6 +183,11 @@ endpoint = "https://traces.example"
     assert {
         k: v for k, v in tomllib.loads(config.read_text()).items() if k != "hooks"
     } == expected
+
+    result = _run("codex", [str(config), "--disable", ENDPOINT], tmp_path)
+    assert result.returncode == 0, result.stderr
+    expected["otel"]["exporter"] = "none"
+    assert tomllib.loads(config.read_text()) == expected
 
 
 def test_codex_configure_without_final_newline_preserves_options(tmp_path):

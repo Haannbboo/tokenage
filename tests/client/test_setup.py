@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from client import auth, setup
+from client import auth, paths, setup
 
 ENDPOINT = "https://app.example.com/otlp/v1/logs"
 
@@ -38,7 +38,23 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (home / ".claude").mkdir()
     # Logout revocation is covered in test_client_auth; keep these offline.
     monkeypatch.setattr(auth, "_revoke_logout_device", lambda credentials: False)
+    monkeypatch.setattr("client.service._manager", lambda: None)
+    for key in (
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(key, raising=False)
     return home
+
+
+def _record_relay():
+    auth.save_private_object(
+        paths.relay_state_path(), {"port": paths.DEFAULT_RELAY_PORT}
+    )
 
 
 def _sign_in(home: Path, endpoint: str = ENDPOINT) -> None:
@@ -587,3 +603,252 @@ def test_stop_untracked_agents_is_quiet_without_our_endpoint(machine, capsys, en
     setup.stop_untracked_agents([], ENDPOINT)
     output = capsys.readouterr()
     assert output.out == output.err == ""
+
+
+@pytest.mark.parametrize("starts,answers", [(False, True), (True, False), (True, True)])
+def test_setup_checks_service_and_relay(machine, monkeypatch, starts, answers):
+    from client import relay, service
+    from client.paths import relay_endpoint
+
+    _record_relay()
+    _sign_in(machine)
+    running = []
+    monkeypatch.setattr(service, "_manager", lambda: "systemd")
+    monkeypatch.setattr(service, "_manager_active", lambda manager: bool(running))
+    monkeypatch.setattr(
+        service, "start", lambda: running.append(True) or 0 if starts else 1
+    )
+    monkeypatch.setattr(
+        relay, "live_port", lambda: paths.relay_port() if running and answers else None
+    )
+    if not answers:
+        monkeypatch.setattr(setup, "RELAY_WAIT_SECONDS", 0)
+    targets = setup.agent_targets()
+    for name in setup.NATIVE_AGENTS:
+        setup.AGENT_MODULES[name].configure(targets[name], ENDPOINT, "old-token")
+    assert setup.run_setup(disable=False) == 0
+    local = starts and answers
+    expected = relay_endpoint() if local else ENDPOINT
+    states = setup.read_agent_states(ENDPOINT)
+    for name in setup.NATIVE_AGENTS:
+        content = Path(targets[name]).read_text()
+        assert states[name]["configured_endpoint"] == expected
+        assert "old-token" not in content
+        assert ("tokenage_ingest_x" in content) is not local
+    if local:
+        settings = Path(targets["claude"])
+        data = json.loads(settings.read_text())
+        data["env"]["ANTHROPIC_BASE_URL"] = "https://gateway.example.com"
+        settings.write_text(json.dumps(data))
+        config = Path(targets["codex"])
+        config.write_text(
+            'openai_base_url = "https://gateway.example.com"\n' + config.read_text()
+        )
+        service._refresh_providers(service.health_payload()["agents"])
+        assert "tokenage.base_url_host=gateway.example.com" in settings.read_text()
+        assert "x-tokenage-base-url-host" in config.read_text()
+        assert relay_endpoint() in config.read_text()
+    assert auth.logout(keep_agents=False) == 0
+    for name in setup.NATIVE_AGENTS:
+        assert expected not in Path(targets[name]).read_text()
+
+
+def test_setup_waits_for_new_port_and_respects_stopped_unit(machine, monkeypatch):
+    from client import paths, relay, service
+
+    _sign_in(machine)
+    monkeypatch.setattr(service, "_manager", lambda: "systemd")
+    monkeypatch.setattr(service, "_manager_active", lambda manager: False)
+    service.unit_path().parent.mkdir(parents=True)
+    service.unit_path().touch()
+    monkeypatch.setattr(
+        service, "start", lambda: pytest.fail("re-enabled stopped unit")
+    )
+    assert setup._available_relay(start_service=True) is None
+    monkeypatch.setattr(service, "_manager_active", lambda manager: True)
+    ports = iter([None, None, 19438])
+    monkeypatch.setattr(relay, "live_port", lambda: next(ports))
+    assert setup._available_relay(start_service=True) == paths.relay_endpoint(19438)
+
+
+def test_service_repairs_wiring_and_restores_direct_after_stop(machine, monkeypatch):
+    from subprocess import CompletedProcess
+
+    from client import paths, relay, service, status
+
+    _record_relay()
+    _sign_in(machine)
+    assert setup.run_setup(disable=False) == 0
+    monkeypatch.setattr(service, "_report_once", lambda *_: None)
+    targets = [Path(setup.agent_targets()[name]) for name in setup.NATIVE_AGENTS]
+
+    def direct():
+        for path in targets:
+            assert (
+                ENDPOINT in path.read_text() and "tokenage_ingest_x" in path.read_text()
+            )
+
+    direct()
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
+    service._check_once({})
+    direct()  # An upgrade alone must not opt in.
+    assert setup.run_setup(disable=False) == 0
+    for path in targets:
+        assert (
+            paths.relay_endpoint() in path.read_text()
+            and "tokenage_ingest_x" not in path.read_text()
+        )
+    before = [p.stat().st_mtime_ns for p in targets]
+    service._check_once({})
+    assert [p.stat().st_mtime_ns for p in targets] == before
+    monkeypatch.setattr(relay, "live_port", lambda: None)
+    data = status.collect()
+    assert data["relay"]["state"] == "stopped" and not status.is_healthy(data)
+    service._check_once({})
+    direct()
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
+    service._check_once({})
+    monkeypatch.setattr(service, "_manager", lambda: "systemd")
+
+    def stop_unit(cmd):
+        assert all(paths.relay_endpoint() in p.read_text() for p in targets)
+        return CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(service, "_run", stop_unit)
+    assert service.stop() == 0
+    direct()
+    service._check_once({})
+    assert all(paths.relay_endpoint() in p.read_text() for p in targets)
+
+
+@pytest.mark.parametrize("proxy", ["HTTP_PROXY", "all_proxy"])
+def test_codex_proxy_choice_survives_service_environment(
+    machine, monkeypatch, capsys, proxy
+):
+    from client import paths, relay, service, status
+
+    _record_relay()
+    _sign_in(machine)
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
+    monkeypatch.setenv(proxy, "http://proxy.invalid")
+    setup.relay_opt_in("codex").touch()
+    assert setup.run_setup(disable=False) == 0
+    assert not setup.relay_opt_in("codex").exists()
+    assert "NO_PROXY" in capsys.readouterr().out
+    monkeypatch.delenv(proxy)
+    service._reconcile_relay()
+    data = status.collect()
+    assert "NO_PROXY" in status.render(data)
+    assert data["agents"]["codex"]["configured_endpoint"] == ENDPOINT
+    assert data["agents"]["claude"]["configured_endpoint"] == paths.relay_endpoint()
+    monkeypatch.setenv(proxy, "http://proxy.invalid")
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv("no_proxy", "localhost, 127.0.0.1")
+    assert setup.run_setup(disable=False) == 0
+    # Codex reads NO_PROXY by presence, so an empty NO_PROXY hides no_proxy and
+    # its unstripped export would go through the proxy: keep it direct.
+    assert setup.codex_direct_marker().exists()
+    assert status.collect()["agents"]["codex"]["configured_endpoint"] == ENDPOINT
+
+
+def test_disable_stale_relay_when_signed_out(machine, capsys):
+    from client.paths import relay_endpoint, relay_state_path
+
+    auth.save_private_object(relay_state_path(), {"port": 12346, "history": [12345]})
+    endpoint = relay_endpoint(12345)
+    setup.wire_agents(logs_endpoint=endpoint, token=None)
+    assert setup.read_agent_states(None)["claude"]["status"] == "configured"
+    assert setup.run_setup(disable=True) == 0
+    assert "collector unknown" not in capsys.readouterr().err
+    for name in setup.NATIVE_AGENTS:
+        assert endpoint not in Path(setup.agent_targets()[name]).read_text()
+
+
+@pytest.mark.parametrize("port", [4318, paths.DEFAULT_RELAY_PORT])
+def test_user_loopback_collector_survives_maintenance(machine, monkeypatch, port):
+    from client import relay, service
+
+    _sign_in(machine)
+    endpoint = paths.relay_endpoint(port)
+    claude = machine / ".claude/settings.json"
+    codex = machine / ".codex/config.toml"
+    claude.write_text(
+        json.dumps(
+            {
+                "env": {
+                    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": endpoint,
+                    "OTEL_EXPORTER_OTLP_HEADERS": "auth=private",
+                    "OTEL_LOG_USER_PROMPTS": "1",
+                }
+            }
+        )
+    )
+    codex.write_text(
+        f'[otel.exporter.otlp-http]\nendpoint = "{endpoint}"\nheaders = {{auth = "private"}}\n'
+    )
+    before = [p.read_bytes() for p in (claude, codex)]
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
+    service._reconcile_relay()
+    service._reconcile_relay(stopping=True)
+    for name in setup.NATIVE_AGENTS:
+        assert not setup.AGENT_MODULES[name].refresh_provider(
+            setup.agent_targets()[name], ENDPOINT
+        )
+    setup.stop_untracked_agents([], ENDPOINT)
+    setup.disable_agents(expected_endpoint=ENDPOINT)
+    assert [p.read_bytes() for p in (claude, codex)] == before
+
+
+def test_signed_out_stop_removes_relay(machine, monkeypatch, capsys):
+    from client import paths, relay, service
+
+    _record_relay()
+    _sign_in(machine)
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
+    assert setup.run_setup(disable=False) == 0
+    assert auth.logout(keep_agents=True) == 0
+    assert "drop usage until sign-in" in capsys.readouterr().err
+    service._reconcile_relay(stopping=True)
+    for name in setup.NATIVE_AGENTS:
+        assert (
+            paths.relay_endpoint() not in Path(setup.agent_targets()[name]).read_text()
+        )
+
+
+def test_setup_preserves_only_existing_opt_in_during_outage(machine, monkeypatch):
+    _sign_in(machine)
+    monkeypatch.setattr(setup, "_available_relay", lambda **kw: None)
+    setup.relay_opt_in("claude").touch()
+    assert setup.run_setup(disable=False) == 0
+    assert setup.relay_opt_in("claude").exists()
+    assert not setup.relay_opt_in("codex").exists()
+    setup.stop_untracked_agents(["codex"], ENDPOINT)
+    assert not setup.relay_opt_in("claude").exists()
+
+
+def test_finish_login_marks_only_confirmed_relay(machine, monkeypatch):
+    _record_relay()
+    relay = paths.relay_endpoint()
+    monkeypatch.setattr(setup, "_available_relay", lambda **kw: relay)
+    for name in setup.NATIVE_AGENTS:
+        target = setup.agent_targets()[name]
+        module = setup.AGENT_MODULES[name]
+        module.configure(target, "https://other.example/v1/logs", None)
+        setup.finish_login_relay([name], ENDPOINT)
+        assert not setup.relay_opt_in(name).exists()
+        module.configure(target, relay, None)
+        setup.finish_login_relay([name], ENDPOINT)
+        assert setup.relay_opt_in(name).exists()
+
+
+def test_disable_holds_wiring_lock(machine, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+
+    def disable(*args):
+        with (paths.tracker_home() / "wiring.lock").open() as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return setup.DONE
+
+    monkeypatch.setattr(setup.AGENT_MODULES["claude"], "disable", disable)
+    assert "claude" in setup.disable_agents(expected_endpoint=ENDPOINT).removed

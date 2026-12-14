@@ -1,10 +1,8 @@
 """The per-device client service.
 
-A user-level background process that owns device-local work. It is a purely
-outbound component: it never accepts connections, so it runs the same whether
-the server is on this machine or in the cloud. It records this machine's
-client/agent status on an interval and reports it to whichever server applies:
-the one this machine signed in to, or the local server component.
+A user-level background process that owns device-local work. It listens only on
+loopback for native OTLP and optional proxy traffic. It reports this machine's
+client/agent status to the server it signed in to.
 
 The OS supervises it: a systemd user unit on Linux, a launchd agent on macOS.
 ``tokenage client start|stop|restart|status`` drive that manager, and the unit
@@ -32,14 +30,26 @@ from typing import Any
 import httpx
 
 from client.auth import save_private_object
-from client.paths import client_commit, client_version, display_endpoint, tracker_home
+from client.paths import (
+    client_commit,
+    client_version,
+    display_endpoint,
+    is_relay_endpoint,
+    relay_endpoint,
+    tracker_home,
+)
 from client.setup import (
     AGENT_MODULES,
+    NATIVE_AGENTS,
     agent_path,
     agent_targets,
     agents_to_track,
+    chosen_agents,
+    codex_direct_marker,
     intended_endpoint,
     read_agent_states,
+    relay_opt_in,
+    wiring_lock,
 )
 from protocol.device_status import DeviceStatusReport
 
@@ -300,6 +310,7 @@ def stop() -> int:
     else:
         _launchd_bootout()
         _run(["launchctl", "disable", f"{_gui_domain()}/{LAUNCHD_LABEL}"])
+    _reconcile_relay(stopping=True)
     print("  stopped   client service")
     return 0
 
@@ -440,13 +451,54 @@ def _refresh_providers(agents: dict[str, dict[str, Any]]) -> None:
         if name not in tracked or agents[name].get("status") != "ready":
             continue
         try:
-            if AGENT_MODULES[name].refresh_provider(targets[name], expected):
-                logger.info("provider settings refreshed for %s", name)
+            with wiring_lock():
+                if AGENT_MODULES[name].refresh_provider(targets[name], expected):
+                    logger.info("provider settings refreshed for %s", name)
         except Exception:
             logger.exception("provider refresh failed for %s", name)
 
 
+def _reconcile_relay(*, stopping: bool = False) -> None:
+    """Repair owned endpoints on every check, including after a port change."""
+    from client.otlp_spool import _identity
+    from client.relay import live_port
+
+    identity = _identity()
+    targets = agent_targets()
+    if not identity:
+        if stopping and any(Path(targets[name]).exists() for name in NATIVE_AGENTS):
+            with wiring_lock():
+                states = read_agent_states(None)
+                for name in NATIVE_AGENTS:
+                    if is_relay_endpoint(states[name]["configured_endpoint"]):
+                        AGENT_MODULES[name].disable(targets[name], None)
+        return
+    server, token, _ = identity
+    port = None if stopping else live_port()
+    chosen = chosen_agents() if not stopping else None
+    for name in NATIVE_AGENTS:
+        if chosen is not None and name not in chosen:
+            continue
+        try:
+            with wiring_lock():
+                local = port is not None and not (
+                    name == "codex" and codex_direct_marker().exists()
+                )
+                # Direct endpoints are eligible only after setup/login opted in.
+                AGENT_MODULES[name].reconcile_endpoint(
+                    targets[name],
+                    server if local and relay_opt_in(name).exists() else None,
+                    relay_endpoint(port) if local else server,
+                    None if local else token,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Endpoint update failed for %s (%s)", name, type(exc).__name__
+            )
+
+
 def _check_once(state: dict[str, Any]) -> None:
+    _reconcile_relay()
     payload = health_payload()
     _refresh_providers(payload["agents"])
     state["last_check_at"] = payload["collected_at"]
@@ -489,7 +541,9 @@ def run_foreground() -> int:
     # Never raises: a proxy that cannot bind is recorded as failed and the
     # service keeps reporting.
     from client.proxy.runtime import start_proxy
+    from client.relay import start_relay
 
+    relay = start_relay()
     proxy = start_proxy()
 
     from client.event_spool import start_drain
@@ -524,6 +578,11 @@ def run_foreground() -> int:
         otlp_stop.set()
         if cleanup_stop is not None:
             cleanup_stop.set()
+        if relay is not None:
+            try:
+                _reconcile_relay(stopping=True)
+            finally:
+                relay.stop()
         proxy.stop()
         logger.info("client service stopped (pid %s)", os.getpid())
     return 0

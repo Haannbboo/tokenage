@@ -244,6 +244,7 @@ def login(
         AGENT_MODULES,
         agents_to_track,
         chosen_agents,
+        finish_login_relay,
         installed_agents,
         save_chosen_agents,
         stop_untracked_agents,
@@ -403,7 +404,9 @@ def login(
             )
             chosen = default
     stop_untracked_agents(chosen, endpoint)
-    wired = wire_agents(logs_endpoint=endpoint, token=token, agents=chosen)
+    wired = wire_agents(
+        logs_endpoint=endpoint, token=token, agents=chosen, start_service=False
+    )
     if wired:
         print("Wired agents: " + ", ".join(wired))
     elif not detected:
@@ -425,8 +428,13 @@ def login(
                 "warning: the client service did not start; run tokenage client start",
                 file=sys.stderr,
             )
+        else:
+            finish_login_relay(wired, endpoint)
     except Exception as exc:
-        print(f"warning: could not start the client service: {exc}", file=sys.stderr)
+        print(
+            f"warning: client service setup failed ({type(exc).__name__})",
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -565,7 +573,7 @@ def logout(*, keep_agents: bool) -> int:
             else None
         )
         print(
-            "  warning   agents still point at the last configured collector"
+            "  warning   relay-wired agents drop usage until sign-in. Direct agents still point at the last configured collector"
             + (f" ({display_endpoint(endpoint)})" if endpoint else "")
             + (
                 " and will be rejected"

@@ -125,6 +125,9 @@ def test_service_tracks_while_cleanup_waits_and_starts_no_evaluator(home, monkey
         return False
 
     monkeypatch.setattr(retirement, "cleanup_once", waiting_cleanup)
+    # Relay reconciliation would read the real HOME's agent configs; this test
+    # covers retirement cleanup only.
+    monkeypatch.setattr(service, "_reconcile_relay", lambda **kwargs: None)
     handlers = {}
     monkeypatch.setattr(service.signal, "signal", lambda n, h: handlers.update({n: h}))
     monkeypatch.setattr(service.logging, "basicConfig", lambda **kw: None)

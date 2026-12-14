@@ -11,6 +11,7 @@ from typing import Any
 from client.agents import DONE, FAILED, SKIPPED, write_private
 from client.agents import info as _info
 from client.hooks import update_session_hooks
+from client.paths import owned_endpoint
 from client.provider import report_base_url
 from protocol.provider import HOST_ATTRIBUTE, PROVIDER_ATTRIBUTE, resolve
 
@@ -79,21 +80,62 @@ def _provider_attributes(env: dict[str, Any]) -> dict[str, str]:
     return {PROVIDER_ATTRIBUTE: provider, **({HOST_ATTRIBUTE: host} if host else {})}
 
 
+def reconcile_endpoint(
+    target: str, server: str | None, endpoint: str, token: str | None
+) -> bool:
+    """Return whether the requested endpoint is in place."""
+    path = Path(target)
+    settings = load_settings(path)
+    env = settings.get("env", {})
+    current = env.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+    if not owned_endpoint(current, server):
+        return False
+    headers = env.get("OTEL_EXPORTER_OTLP_HEADERS")
+    _remove_token(env)
+    if token:
+        previous = env.get("OTEL_EXPORTER_OTLP_HEADERS")
+        env["OTEL_EXPORTER_OTLP_HEADERS"] = (
+            f"{previous}," if previous else ""
+        ) + f"x-tokenage-token={token}"
+    if current != endpoint or headers != env.get("OTEL_EXPORTER_OTLP_HEADERS"):
+        env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = endpoint
+        write_private(path, json.dumps(settings, indent=2) + "\n")
+    return True
+
+
 def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:
     """Rewrite the provider attributes when they went stale, and only while the
-    settings point at ``expected_endpoint``. True when the file was written."""
+    settings point at our server or relay. True when the file was written."""
     settings_path = Path(target).expanduser()
     settings = load_settings(settings_path)
     env = settings.get("env")
     if (
-        not expected_endpoint
-        or not isinstance(env, dict)
-        or env.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") != expected_endpoint
+        not isinstance(env, dict)
+        or not owned_endpoint(
+            env.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"), expected_endpoint
+        )
         or not _set_resource_attributes(env, _provider_attributes(env))
     ):
         return False
     write_private(settings_path, json.dumps(settings, indent=2) + "\n")
     return True
+
+
+def _remove_token(env: dict) -> bool:
+    headers = env.get("OTEL_EXPORTER_OTLP_HEADERS")
+    if isinstance(headers, str):
+        remaining = [
+            part
+            for part in headers.split(",")
+            if part.strip().partition("=")[0] != "x-tokenage-token"
+        ]
+        if len(remaining) != len(headers.split(",")):
+            if remaining:
+                env["OTEL_EXPORTER_OTLP_HEADERS"] = ",".join(remaining)
+            else:
+                del env["OTEL_EXPORTER_OTLP_HEADERS"]
+            return True
+    return False
 
 
 def _disable(settings_path: Path, expected_endpoint: str | None) -> int:
@@ -115,7 +157,7 @@ def _disable(settings_path: Path, expected_endpoint: str | None) -> int:
         changed = update_session_hooks(settings, "claude", remove=True)
     except ValueError:
         _info("Claude SessionStart hook removal skipped: unsupported hooks layout")
-    owned = bool(expected_endpoint) and current == expected_endpoint
+    owned = owned_endpoint(current, expected_endpoint)
     if not owned:
         note = (
             "collector unknown"
@@ -127,19 +169,8 @@ def _disable(settings_path: Path, expected_endpoint: str | None) -> int:
         if key in env:
             del env[key]
             changed = True
-    headers = env.get("OTEL_EXPORTER_OTLP_HEADERS")
-    if owned and isinstance(headers, str):
-        remaining = [
-            part
-            for part in headers.split(",")
-            if part.strip().partition("=")[0] != "x-tokenage-token"
-        ]
-        if len(remaining) != len(headers.split(",")):
-            if remaining:
-                env["OTEL_EXPORTER_OTLP_HEADERS"] = ",".join(remaining)
-            else:
-                del env["OTEL_EXPORTER_OTLP_HEADERS"]
-            changed = True
+    if owned and _remove_token(env):
+        changed = True
     if owned and _set_resource_attributes(env, {}):
         changed = True
     if env:
@@ -179,8 +210,7 @@ def configure(target: str | Path, logs_endpoint: str, token: str | None = None) 
             if env.get(k) != v:
                 env[k] = v
                 changed = True
-        if not token and "OTEL_EXPORTER_OTLP_HEADERS" in env:
-            del env["OTEL_EXPORTER_OTLP_HEADERS"]
+        if not token and _remove_token(env):
             changed = True
         if "OTEL_RESOURCE_ATTRIBUTES" not in env and os.environ.get(
             "OTEL_RESOURCE_ATTRIBUTES"

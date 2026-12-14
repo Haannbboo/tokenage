@@ -68,6 +68,7 @@ def no_client_daemon(monkeypatch):
     """A successful login starts the daemon; tests must never spawn processes."""
     from client import service
 
+    monkeypatch.setattr(service, "_manager", lambda: None)
     monkeypatch.setattr(service, "start", lambda: 0)
 
 
@@ -171,6 +172,9 @@ def _run_login(
 def test_login_reports_detected_agents_that_could_not_be_wired(
     monkeypatch, capsys, invalid_config
 ):
+    monkeypatch.setattr(
+        "client.service.start", lambda: pytest.fail("failed login started service")
+    )
     if invalid_config:
         path = paths.credentials_path().parent.parent / ".codex" / "config.toml"
         path.parent.mkdir()
@@ -1107,3 +1111,22 @@ def test_login_warns_without_changing_unsafe_client_config(monkeypatch, capsys):
         in output.err
     )
     assert "private-value" not in output.err
+
+
+@pytest.mark.parametrize("already_opted_in", [False, True])
+def test_login_opts_in_after_service_start(monkeypatch, already_opted_in):
+    if already_opted_in:
+        marker = setup.relay_opt_in("claude")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    started = []
+    monkeypatch.setattr("client.service.start", lambda: started.append(True) or 0)
+    monkeypatch.setattr(
+        "client.relay.live_port", lambda: paths.relay_port() if started else None
+    )
+    code, _, _ = _run_login(monkeypatch, inputs=["code"], agents=["claude"])
+    assert code == 0
+    assert setup.relay_opt_in("claude").exists()
+    env = json.loads(Path(setup.agent_targets()["claude"]).read_text())["env"]
+    assert env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] == paths.relay_endpoint()
+    assert "OTEL_EXPORTER_OTLP_HEADERS" not in env

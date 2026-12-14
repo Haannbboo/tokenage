@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from client.paths import display_endpoint
+from client.paths import display_endpoint, is_relay_endpoint, relay_port
 
 _LABEL_WIDTH = 12
 
@@ -28,7 +28,20 @@ def collect() -> dict[str, Any]:
     }
     if credentials.get("device_name"):
         account["device_name"] = credentials["device_name"]
-    return {**health_payload(), "account": account, "proxy": _proxy()}
+    from client.relay import live_port
+    from client.setup import CODEX_PROXY_NOTICE, codex_direct_marker
+
+    port = live_port()
+    relay = {"port": port or relay_port(), "state": "running" if port else "stopped"}
+    data = {**health_payload(), "account": account, "proxy": _proxy()}
+    if relay["state"] == "running" or any(
+        is_relay_endpoint(agent["configured_endpoint"])
+        for agent in data["agents"].values()
+    ):
+        data["relay"] = relay
+    if data["agents"]["codex"]["status"] == "ready" and codex_direct_marker().exists():
+        data["codex_notice"] = CODEX_PROXY_NOTICE
+    return data
 
 
 def _proxy() -> dict[str, Any] | None:
@@ -117,10 +130,13 @@ def render(data: dict[str, Any]) -> str:
     elif not ready and not unknown:
         agent_details.append("none wired")
     elif ready:
-        endpoint = ready[0].get("endpoint") or ""
-        agent_details.append(
-            ", ".join(agent["name"] for agent in ready) + f" → {endpoint}"
-        )
+        by_endpoint: dict[str, list[str]] = {}
+        for agent in ready:
+            by_endpoint.setdefault(agent.get("endpoint") or "", []).append(
+                agent["name"]
+            )
+        for endpoint, names in by_endpoint.items():
+            agent_details.append(", ".join(names) + f" → {endpoint}")
     # Configured, but this machine does not know which collector to compare
     # against — it signed in before its server published one.
     if unknown:
@@ -151,6 +167,10 @@ def render(data: dict[str, Any]) -> str:
 
     from client.proxy.runtime import proxy_line
 
+    if relay := data.get("relay"):
+        row("relay", f"{relay['state']} on 127.0.0.1:{relay['port']}")
+    if notice := data.get("codex_notice"):
+        row("codex", notice)
     if line := proxy_line(data.get("proxy")):
         row("proxy", line)
 

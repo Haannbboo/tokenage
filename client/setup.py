@@ -12,8 +12,11 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import tomllib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +34,14 @@ from client.agents import (
     plugin,
 )
 from client.mcode_hooks import ledger_supported, plugin_disabled
-from client.paths import PACKAGE_ROOT, client_config_path, display_endpoint
+from client.paths import (
+    PACKAGE_ROOT,
+    client_config_path,
+    display_endpoint,
+    is_relay_endpoint,
+    relay_endpoint,
+    tracker_home,
+)
 
 AGENT_MODULES = {
     "codex": codex,
@@ -268,27 +278,33 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
         and isinstance(claude_endpoint, str)
     )
 
-    codex_otel = _read_toml(Path(agent_targets()["codex"])).get("otel")
+    codex_config = _read_toml(Path(agent_targets()["codex"]))
+    codex_otel = codex_config.get("otel")
     codex_otel = codex_otel if isinstance(codex_otel, dict) else {}
-    codex_exporter = codex_otel.get("exporter")
-    codex_exporter = codex_exporter if isinstance(codex_exporter, dict) else {}
-    codex_http = codex_exporter.get("otlp-http")
-    codex_http = codex_http if isinstance(codex_http, dict) else {}
+    codex_http = codex._http_exporter(codex_config)
     codex_endpoint = codex_http.get("endpoint")
     codex_configured = not (
         codex_otel.get("enabled") is False or codex_http.get("enabled") is False
     ) and isinstance(codex_endpoint, str)
 
+    relay = None
+    if expected_endpoint and any(
+        is_relay_endpoint(url) for url in (claude_endpoint, codex_endpoint)
+    ):
+        from client.relay import live_port
+
+        if (port := live_port()) is not None:
+            relay = relay_endpoint(port)
     states = {
         "claude": _health(
             claude_configured,
             claude_endpoint if isinstance(claude_endpoint, str) else None,
-            expected_endpoint,
+            relay if relay and claude_endpoint == relay else expected_endpoint,
         ),
         "codex": _health(
             codex_configured,
             codex_endpoint if isinstance(codex_endpoint, str) else None,
-            expected_endpoint,
+            relay if relay and codex_endpoint == relay else expected_endpoint,
         ),
     }
     for name, path in plugin_configs().items():
@@ -323,18 +339,121 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
     return states
 
 
+NATIVE_AGENTS = ("claude", "codex")
+RELAY_WAIT_SECONDS = 5
+
+CODEX_PROXY_NOTICE = "Codex exports directly because a proxy is set. Add 127.0.0.1 to NO_PROXY and rerun tokenage setup."
+
+
+@contextmanager
+def wiring_lock():
+    """Serialize setup/login writes with the service's endpoint repairs."""
+    from client.agy_hooks import _lock
+
+    home = tracker_home()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with os.fdopen(_lock(home / "wiring.lock"), "r+"):
+        yield
+
+
+def relay_opt_in(name: str) -> Path:
+    return tracker_home() / f"relay-{name}"
+
+
+def codex_direct_marker() -> Path:
+    # The service does not inherit the shell environment used by setup.
+    return tracker_home() / "codex-proxy-direct"
+
+
+def _codex_uses_proxy() -> bool:
+    if not any(
+        os.getenv(key) for key in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    ):
+        return False
+    # The exporter connects to the numeric address, so localhost alone is insufficient.
+    # Codex's HTTP client picks NO_PROXY by presence, even when empty, and only
+    # falls back to no_proxy when NO_PROXY is unset; match that exactly.
+    for entry in os.environ.get("NO_PROXY", os.environ.get("no_proxy", "")).split(","):
+        if entry.strip() == "*":
+            return False
+        try:
+            if ip_address("127.0.0.1") in ip_network(entry.strip(), strict=False):
+                return False
+        except ValueError:
+            continue
+    return True
+
+
+def _available_relay(*, start_service: bool) -> str | None:
+    from client import service
+    from client.relay import live_port
+
+    try:
+        if (port := live_port()) is not None:
+            return relay_endpoint(port)
+        status = service.service_status()
+        if not status["running"]:
+            manager = status["manager"]
+            unit = service.unit_path() if manager == "systemd" else service.plist_path()
+            if (
+                not start_service
+                or not manager
+                or unit.exists()
+                or service.start() != 0
+            ):
+                return None
+        deadline = time.monotonic() + RELAY_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            if (port := live_port()) is not None:
+                return relay_endpoint(port)
+    except Exception:
+        pass  # A missing or unavailable service leaves direct export working.
+    return None
+
+
 def wire_agents(
-    *, logs_endpoint: str, token: str | None, agents: list[str] | None = None
+    *,
+    logs_endpoint: str,
+    token: str | None,
+    agents: list[str] | None = None,
+    start_service: bool = True,
 ) -> list[str]:
     """Point agents (by default the tracked ones) at a collector. Returns the
     agents that were wired."""
     if not logs_endpoint:
         return []
     wired: list[str] = []
-    for name in agents if agents is not None else agents_to_track():
-        code = AGENT_MODULES[name].configure(
-            agent_targets()[name], logs_endpoint, token
+    selected = agents if agents is not None else agents_to_track()
+    direct_codex = False
+    if token and "codex" in selected:
+        marker = codex_direct_marker()
+        direct_codex = _codex_uses_proxy()
+        if direct_codex:
+            marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker.touch(mode=0o600)
+            print(CODEX_PROXY_NOTICE)
+        else:
+            marker.unlink(missing_ok=True)
+    relay = (
+        _available_relay(start_service=start_service)
+        if token and any(n in NATIVE_AGENTS for n in selected)
+        else None
+    )
+    for name in selected:
+        local = (
+            relay
+            if name in NATIVE_AGENTS and not (name == "codex" and direct_codex)
+            else None
         )
+        with wiring_lock():
+            if name == "codex" and direct_codex:
+                relay_opt_in(name).unlink(missing_ok=True)
+            code = AGENT_MODULES[name].configure(
+                agent_targets()[name], local or logs_endpoint, None if local else token
+            )
+            if local and code == DONE:
+                relay_opt_in(name).touch(mode=0o600)
         if code == DONE:
             wired.append(name)
         else:
@@ -343,6 +462,24 @@ def wire_agents(
     return wired
 
 
+def finish_login_relay(wired: list[str], server: str) -> None:
+    """A first login starts the service only after successful wiring."""
+    pending = [
+        name
+        for name in wired
+        if name in NATIVE_AGENTS
+        and not (name == "codex" and codex_direct_marker().exists())
+    ]
+    if pending and (relay := _available_relay(start_service=False)):
+        with wiring_lock():
+            for name in pending:
+                if AGENT_MODULES[name].reconcile_endpoint(
+                    agent_targets()[name], server, relay, None
+                ):
+                    relay_opt_in(name).touch(mode=0o600)
+
+
+@wiring_lock()
 def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
     """Remove owned wiring from detected agents outside the pick.
 
@@ -350,6 +487,9 @@ def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
     """
     targets = agent_targets()
     stopped = []
+    for name in NATIVE_AGENTS:
+        if name not in chosen:
+            relay_opt_in(name).unlink(missing_ok=True)
     states = read_agent_states(expected_endpoint)
     detected = installed_agents()
     detected += [name for name in PLUGIN_AGENTS if name not in detected]
@@ -363,6 +503,10 @@ def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
                 and any(path.exists() or path.is_symlink() for path in plugin_targets)
             )
             or states[name]["configured_endpoint"] == expected_endpoint
+            or (
+                name in NATIVE_AGENTS
+                and is_relay_endpoint(states[name]["configured_endpoint"])
+            )
         ):
             code = AGENT_MODULES[name].disable(targets[name], expected_endpoint)
             if code == DONE:
@@ -375,11 +519,13 @@ def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
 
 @dataclass
 class DisableResult:
+    unknown_collector: bool = False
     removed: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
 
 
+@wiring_lock()
 def disable_agents(*, expected_endpoint: str | None = None) -> DisableResult:
     """Remove tokenage's telemetry settings from the agents it manages.
 
@@ -388,10 +534,19 @@ def disable_agents(*, expected_endpoint: str | None = None) -> DisableResult:
     tokenage owns are still removed.
     """
     outcome = DisableResult()
+    for name in NATIVE_AGENTS:
+        relay_opt_in(name).unlink(missing_ok=True)
     agents = installed_agents()
     if not expected_endpoint and agents:
+        states = read_agent_states(None)
+        outcome.unknown_collector = any(
+            name not in NATIVE_AGENTS
+            or not is_relay_endpoint(states[name]["configured_endpoint"])
+            for name in agents
+        )
+    if outcome.unknown_collector:
         print(
-            "warning: collector unknown; telemetry settings left unchanged",
+            "warning: collector unknown. Only relay settings and owned hooks can be removed.",
             file=sys.stderr,
         )
     agents += [name for name in PLUGIN_AGENTS if name not in agents]
@@ -444,7 +599,7 @@ def run_setup(*, disable: bool) -> int:
             print("No matching telemetry removed; agent settings left unchanged.")
         if outcome.failed:
             print("  un-wiring failed: " + ", ".join(outcome.failed), file=sys.stderr)
-        return 1 if outcome.failed or (agents and not expected) else 0
+        return 1 if outcome.failed or outcome.unknown_collector else 0
 
     # A login made before the client recorded the collector needs one lookup
     # against the server; the answer is then remembered for later commands.

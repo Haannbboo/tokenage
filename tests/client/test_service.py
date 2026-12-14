@@ -693,9 +693,16 @@ FAILED = {"state": "failed", "error": "port 4000 (from client.yaml) is in use"}
 def test_foreground_starts_proxy_and_stops_it_on_shutdown(
     device_home: Path, monkeypatch
 ) -> None:
+    from client import relay
     from client.proxy import runtime
 
     events: list[str] = []
+    monkeypatch.setattr(relay, "start_relay", lambda: Handle())
+    monkeypatch.setattr(
+        service,
+        "_reconcile_relay",
+        lambda *, stopping: events.append("fallback") if stopping else None,
+    )
 
     class Handle:
         def stop(self) -> None:
@@ -714,7 +721,7 @@ def test_foreground_starts_proxy_and_stops_it_on_shutdown(
     monkeypatch.setattr(service, "_check_once", check)
     monkeypatch.setattr(service.logging, "basicConfig", lambda **kw: None)
     assert service.run_foreground() == 0
-    assert events[0] == "start" and "check" in events and events[-1] == "stop"
+    assert events == ["start", "check", "fallback", "stop", "stop"]
 
 
 def test_service_keeps_running_when_proxy_cannot_bind(device_home: Path) -> None:

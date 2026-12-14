@@ -4,27 +4,25 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Callable, Iterator, MutableMapping
+from collections.abc import Iterator, MutableMapping
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from sqlalchemy.orm import Session
 
-from protocol.provider import (
-    CUSTOM,
-    HOST_ATTRIBUTE,
-    HOST_HEADER,
-    LOCAL,
-    PROVIDER_ATTRIBUTE,
-    PROVIDER_HEADER,
-    ip_literal,
-    is_private_host,
-    reported_private_host,
-    valid_host,
-    valid_provider,
+from protocol.otlp import (
+    CLAUDE_CUSTOM_BASE_URL,
+    CODEX_PROVIDER_NAME,
+    CODEX_SERVICE_NAMES,
+    DEFAULT_MAX_RECORDS_PER_REQUEST,
+    RETIRED_SERVICE_NAMES,
+    codex_header_attributes,
+    prepare_group,
+    sanitize_record,
 )
+from protocol.otlp import attribute as _attr
+from protocol.provider import HOST_ATTRIBUTE, PROVIDER_ATTRIBUTE, valid_provider
 from protocol.usage_report import normalize_effort
 from src.config.app import CONFIG
 
@@ -37,11 +35,7 @@ from .ingest_queue import (
     queue_full_response,
     store_unavailable_response,
 )
-from .provider_parser import (
-    CLAUDE_CUSTOM_BASE_URL,
-    CODEX_PROVIDER_NAME,
-    provider_metadata,
-)
+from .provider_parser import provider_metadata
 from .ratelimit import resolve_ingest_request_async
 from .recorder import (
     link_tool_call,
@@ -66,11 +60,9 @@ _AGY_IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@+\-]{1,128}")  # Matches the client
 MCODE_EVENT = "mcode.message_completed"
 MCODE_TOOL_DECISION_EVENT = "mcode.tool_decision"
 _MCODE_MODEL = re.compile(r"[A-Za-z0-9_.:@+/\-]{1,128}")  # Matches the client hook.
-CODEX_SERVICE_NAMES = {"codex_cli_rs", "codex_exec", "codex-app-server"}
 KILO_SERVICE_NAMES = {"kilo"}
 AGY_SERVICE_NAMES = {"agy"}
 MCODE_SERVICE_NAMES = {"mcode"}
-RETIRED_SERVICE_NAMES = {"gemini-cli"}
 
 # State cache for merging Codex events: conversation key -> {duration_ms, ttft_ms, start_ms}
 # `start_ms` comes from codex.websocket_request (the send time of a sampling
@@ -246,22 +238,6 @@ def _link_claude_request_tools(
             session=session,
         )
     return True
-
-
-def _attr(attributes: list, key: str):
-    """Extract a value from OTLP attribute list [{key, value: {stringValue|intValue|...}}]."""
-    for a in attributes:
-        if a.get("key") == key:
-            v = a.get("value", {})
-            if "intValue" in v:
-                return int(v["intValue"])
-            if "doubleValue" in v:
-                return v["doubleValue"]
-            if "stringValue" in v:
-                return v["stringValue"]
-            if "boolValue" in v:
-                return v["boolValue"]
-    return None
 
 
 def _codex_event_ts_ms(attrs: list) -> int | None:
@@ -443,10 +419,6 @@ def _flush_claude_tools(
         _claude_tool_buffer[prompt_key] = remaining
     else:
         _claude_tool_buffer.pop(prompt_key, None)
-
-
-def _resource_attr(resource: dict, key: str):
-    return _attr(resource.get("attributes", []), key)
 
 
 _PROVIDER_KEYS = (
@@ -1464,95 +1436,18 @@ async def _read_capped_json(request: Request) -> dict:
     return json.loads(body_bytes)
 
 
-# Only metadata used by the parser crosses the durable queue boundary. OTLP
-# may also carry prompt/response text, tool arguments or a log body.
-_QUEUE_ATTRIBUTES = frozenset(
-    [
-        "cache_creation_token_count",
-        "cache_creation_tokens",
-        "cache_read_tokens",
-        "cached_token_count",
-        "call_id",
-        "conversation.id",
-        "duration_ms",
-        "effort",
-        "event.kind",
-        "event.name",
-        "event.timestamp",
-        "http.response.status_code",
-        "http.status_code",
-        "input_token_count",
-        "input_tokens",
-        "message.id",
-        "model",
-        "model_reasoning_effort",
-        "output_token_count",
-        "output_tokens",
-        "prompt.id",
-        "prompt_id",
-        "prompt_length",
-        "provider",
-        CODEX_PROVIDER_NAME,
-        "reasoning_token_count",
-        "request_id",
-        "session.id",
-        "status_code",
-        "tool_name",
-        "tool_use_id",
-        "ttft_ms",
-        "variant",
-        PROVIDER_ATTRIBUTE,
-        HOST_ATTRIBUTE,
-        CLAUDE_CUSTOM_BASE_URL,
-    ]
-)
-
-
-# Client-sent provider fields: one value of an allowed kind, of that kind's
-# type, that passes the check; else dropped here, so a private host never
-# reaches the queue and a check never sees an unexpected type. With a private
-# host dropped, a `custom` provider is stored as `local`, as new clients send.
-_KIND_TYPES = {"stringValue": str, "boolValue": bool}
-_PROVIDER_FIELDS: dict[str, tuple[tuple[str, ...], Callable[[Any], bool]]] = {
-    PROVIDER_ATTRIBUTE: (("stringValue",), valid_provider),
-    HOST_ATTRIBUTE: (
-        ("stringValue",),
-        lambda v: valid_host(v) and not is_private_host(v),
-    ),
-    "provider_name": (("stringValue",), lambda v: len(v) <= 128),
-    "anthropic.custom_base_url": (
-        ("boolValue", "stringValue"),
-        lambda v: isinstance(v, bool) or v.lower() in ("true", "false"),
-    ),
-}
-
-
 def _queue_record(record: dict, service_name: str = "") -> dict | None:
     """The record's known attributes, or None for an mcode record with a
     malformed token count: dropped whole, never stored as a zero."""
+    clean = sanitize_record(record)
+    if (
+        service_name not in AGY_SERVICE_NAMES
+        and service_name not in MCODE_SERVICE_NAMES
+    ):
+        return clean
     attributes = []
-    private_host = False
-    for attr in record.get("attributes", []):
-        if attr.get("key") not in _QUEUE_ATTRIBUTES:
-            continue
-        raw_value = attr.get("value", {})
-        value = {
-            kind: raw_value[kind]
-            for kind in ("stringValue", "intValue", "doubleValue", "boolValue")
-            if kind in raw_value
-            and isinstance(raw_value[kind], (str, int, float, bool))
-        }
-        if attr["key"] in _PROVIDER_FIELDS:
-            kinds, check = _PROVIDER_FIELDS[attr["key"]]
-            [(kind, field)] = value.items() if len(value) == 1 else [("", None)]
-            if attr["key"] == HOST_ATTRIBUTE and reported_private_host(field):
-                private_host = True
-            if (
-                kind not in kinds
-                or not isinstance(field, _KIND_TYPES[kind])
-                or not check(field)
-            ):
-                continue
+    for attr in clean["attributes"]:
+        value = attr["value"]
         if (
             service_name in AGY_SERVICE_NAMES
             and attr["key"] in {"model", "tool_name"}
@@ -1577,71 +1472,20 @@ def _queue_record(record: dict, service_name: str = "") -> dict | None:
                     )
                     return None  # Its buffered tools expire unattached.
                 continue
-        attributes.append({"key": attr["key"], "value": value})
-    if private_host:
-        for attr in attributes:
-            if attr["key"] in (PROVIDER_ATTRIBUTE, "provider") and attr["value"] == {
-                "stringValue": CUSTOM
-            }:
-                attr["value"] = {"stringValue": LOCAL}
-    return {
-        "timeUnixNano": record.get("timeUnixNano", "0"),
-        "observedTimeUnixNano": record.get("observedTimeUnixNano", "0"),
-        "attributes": attributes,
-    }
+        attributes.append(attr)
+    clean["attributes"] = attributes
+    return clean
 
 
-# Provider values that may arrive on the resource (Claude's
-# OTEL_RESOURCE_ATTRIBUTES) instead of on each record.
-_RESOURCE_PROVIDER_KEYS = (PROVIDER_ATTRIBUTE, HOST_ATTRIBUTE, CLAUDE_CUSTOM_BASE_URL)
-
-
-def _with_missing_attributes(record: dict, extra: list) -> dict:
-    """The record with each of *extra*'s attributes it does not carry itself."""
-    attributes = record.get("attributes", [])
-    present = {attr.get("key") for attr in attributes}
-    missing = [attr for attr in extra if attr["key"] not in present]
-    return {**record, "attributes": [*attributes, *missing]} if missing else record
-
-
-def _codex_header_attributes(request: Request) -> list:
-    """Codex's provider headers as attributes; untrusted, so invalid ones drop.
-    An IP-literal host passes so ``_queue_record`` stores ``custom`` as ``local``."""
-    attributes = []
-    for header, key, valid in (
-        (PROVIDER_HEADER, PROVIDER_ATTRIBUTE, valid_provider),
-        (HOST_HEADER, HOST_ATTRIBUTE, lambda v: valid_host(v) or ip_literal(v)),
-    ):
-        value = request.headers.get(header)
-        if valid(value):
-            attributes.append({"key": key, "value": {"stringValue": value}})
-    return attributes
-
-
-def _iter_log_records(body: dict) -> Iterator[tuple[dict, str, str]]:
+def _iter_log_records(
+    body: dict, codex_extra: list | None = None
+) -> Iterator[tuple[dict, str, str]]:
     """Yield (record, service_name, session_id) for each ingestable record."""
-    for resource_log in body.get("resourceLogs", []):
-        resource = resource_log.get("resource", {})
-        service_name = _resource_attr(resource, "service.name") or ""
-        if service_name in RETIRED_SERVICE_NAMES:
-            continue
-        session_id = _resource_attr(resource, "session.id") or ""
-        # At most one attribute per provider key (the first, as _attr reads):
-        # duplicates would otherwise be copied into every record below.
-        resource_extra = []
-        seen_extra: set = set()
-        for attr in resource.get("attributes", []):
-            key = attr.get("key")
-            if key in _RESOURCE_PROVIDER_KEYS and key not in seen_extra:
-                seen_extra.add(key)
-                resource_extra.append(attr)
-        for scope_log in resource_log.get("scopeLogs", []):
-            for record in scope_log.get("logRecords", []):
-                yield (
-                    _with_missing_attributes(record, resource_extra),
-                    service_name,
-                    session_id,
-                )
+    for group in body.get("resourceLogs", []):
+        service, session, records = prepare_group(group, codex_extra or [])
+        if service not in RETIRED_SERVICE_NAMES:
+            for record in records:
+                yield record, service, session
 
 
 @app.post("/v1/logs")
@@ -1655,8 +1499,10 @@ async def receive_logs(request: Request):
         # JSON and UTF-8 errors are ValueErrors; deep nesting recurses.
         raise HTTPException(status_code=400, detail="invalid JSON") from None
 
-    max_records = CONFIG.get("otlp", {}).get("max_records_per_request", 1_000)
-    records = list(_iter_log_records(body))
+    max_records = CONFIG.get("otlp", {}).get(
+        "max_records_per_request", DEFAULT_MAX_RECORDS_PER_REQUEST
+    )
+    records = list(_iter_log_records(body, codex_header_attributes(request.headers)))
     rejected = 0
     if len(records) > max_records:
         rejected = len(records) - max_records
@@ -1667,19 +1513,10 @@ async def receive_logs(request: Request):
         )
         records = records[:max_records]
 
-    codex_extra = _codex_header_attributes(request)
     queued = [
         {"kind": "otlp", "device_id": device_id, "record": (q, service, session)}
         for record, service, session in records
-        if (
-            q := _queue_record(
-                _with_missing_attributes(record, codex_extra)
-                if service in CODEX_SERVICE_NAMES
-                else record,
-                service,
-            )
-        )
-        is not None
+        if (q := _queue_record(record, service)) is not None
     ]
     if queued:
         await asyncio.to_thread(publish, user_id, queued)

@@ -83,7 +83,7 @@ def test_relay_queue_parity(
     assert len(direct) == 3
     queue.clear()
     assert (
-        TestClient(relay.app, base_url="http://localhost:19437")
+        TestClient(relay.create_app(), base_url="http://localhost:19437")
         .post("/v1/logs", json=body, headers=headers)
         .status_code
         == 200

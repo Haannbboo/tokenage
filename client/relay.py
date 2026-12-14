@@ -33,6 +33,8 @@ from protocol.otlp import (
 
 HOST = "127.0.0.1"
 MAX_BODY = 16_000_000
+SLOT_TIMEOUT = 30
+BODY_TIMEOUT = 30
 logger = logging.getLogger(__name__)
 # One body parsed, stripped and spooled at a time: a 16 MB body expands to a few
 # hundred MB, and any local process could otherwise exhaust the service's memory
@@ -126,18 +128,34 @@ async def receive(request: Request) -> JSONResponse:
         != "application/json"
     ):
         return JSONResponse({}, 415)
-    bound = await asyncio.to_thread(spool.binding)
-    if not bound:
+    slots = request.app.state.body_slots
+    try:
+        async with asyncio.timeout(SLOT_TIMEOUT):
+            await slots.acquire()
+    except TimeoutError:
         return JSONResponse({}, 503)
-    data = bytearray()
-    async for chunk in request.stream():
-        if len(data) + len(chunk) > MAX_BODY:
-            return JSONResponse({}, 413)
-        data.extend(chunk)
-    return await asyncio.to_thread(_export, data, request.headers, bound)
+    try:
+        bound = await asyncio.to_thread(spool.binding)
+        if not bound:
+            return JSONResponse({}, 503)
+        data = bytearray()
+        try:
+            async with asyncio.timeout(BODY_TIMEOUT):
+                async for chunk in request.stream():
+                    if len(data) + len(chunk) > MAX_BODY:
+                        return JSONResponse({}, 413)
+                    data.extend(chunk)
+        except TimeoutError:
+            return JSONResponse({}, 408, headers={"Connection": "close"})
+        return await asyncio.to_thread(_export, data, request.headers, bound)
+    finally:
+        slots.release()
 
 
-app = Starlette(routes=[Route("/v1/logs", receive, methods=["POST", "OPTIONS"])])
+def create_app() -> Starlette:
+    app = Starlette(routes=[Route("/v1/logs", receive, methods=["POST", "OPTIONS"])])
+    app.state.body_slots = asyncio.Semaphore(4)
+    return app
 
 
 def answers(port: int) -> bool:
@@ -190,13 +208,14 @@ def start_relay() -> RelayHandle | None:
         port = sock.getsockname()[1]
         server = uvicorn.Server(
             uvicorn.Config(
-                app,
+                create_app(),
+                # Each agent session keeps about one idle connection open.
+                # Leave ample room for sessions while limiting sockets and
+                # uvicorn's per-connection buffering for queued requests.
+                limit_concurrency=64,
                 access_log=False,
                 log_config=None,
                 ws="none",
-                # Bound queued connections: an unbounded local client could
-                # otherwise exhaust the service's memory with stalled bodies.
-                limit_concurrency=4,
             )
         )
         thread = threading.Thread(

@@ -1,6 +1,10 @@
 import json
 import socket
+import threading
+import time
+from http.client import HTTPConnection
 
+import pytest
 from starlette.testclient import TestClient
 
 from client import agy_hooks, paths, relay, service, setup, status
@@ -8,7 +12,7 @@ from client import agy_hooks, paths, relay, service, setup, status
 
 def test_split_and_refusal(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
-    client = TestClient(relay.app, base_url="http://127.0.0.1:19437")
+    client = TestClient(relay.create_app(), base_url="http://127.0.0.1:19437")
     record = {"attributes": [{"key": "model", "value": {"stringValue": "a" * 34000}}]}
     batch = {"resourceLogs": [{"scopeLogs": [{"logRecords": [record, record]}]}]}
     assert client.post("/v1/logs", json=batch).status_code == 503
@@ -38,9 +42,6 @@ def test_split_and_refusal(tmp_path, monkeypatch):
 
 
 def test_export_parses_one_body_at_a_time(tmp_path, monkeypatch):
-    import threading
-    import time
-
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
     active = peak = 0
     guard = threading.Lock()
@@ -67,6 +68,99 @@ def test_export_parses_one_body_at_a_time(tmp_path, monkeypatch):
     for thread in threads:
         thread.join()
     assert peak == 1
+
+
+@pytest.fixture
+def running_relay(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
+    monkeypatch.setattr(relay, "relay_port", lambda: 0)
+    paths.credentials_path().write_text(
+        json.dumps({"server_url": "https://example.org", "ingest_token": "test"})
+    )
+    handle = relay.start_relay()
+    assert handle
+    try:
+        yield paths.relay_port()
+    finally:
+        handle.stop()
+
+
+def test_exports_with_six_keep_alive_connections(running_relay):
+    connections = [
+        HTTPConnection(relay.HOST, running_relay, timeout=5) for _ in range(6)
+    ]
+    try:
+        for conn in connections:
+            conn.connect()
+        for conn in connections:
+            conn.request(
+                "POST",
+                "/v1/logs",
+                b'{"resourceLogs":[]}',
+                {"Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            response.read()
+            assert response.status == 200
+            assert not response.will_close
+    finally:
+        for conn in connections:
+            conn.close()
+
+
+def test_concurrent_exports_queue_after_four_bodies(running_relay, monkeypatch):
+    active = peak = 0
+    guard = threading.Lock()
+    export = relay._export
+
+    def slow_export(*args):
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.1)
+            return export(*args)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(relay, "_export", slow_export)
+    connections = [
+        HTTPConnection(relay.HOST, running_relay, timeout=5) for _ in range(6)
+    ]
+    try:
+        for conn in connections:
+            conn.request(
+                "POST", "/v1/logs", b"{}", {"Content-Type": "application/json"}
+            )
+        for conn in connections:
+            response = conn.getresponse()
+            response.read()
+            assert response.status == 200
+        assert peak == 4
+    finally:
+        for conn in connections:
+            conn.close()
+
+
+def test_stalled_body_times_out_and_releases_slot(running_relay, monkeypatch):
+    monkeypatch.setattr(relay, "BODY_TIMEOUT", 0.05)
+    headers = {"Content-Type": "application/json"}
+    # Exhaust all four slots if any timeout path consistently leaks its slot.
+    for _ in range(4):
+        conn = HTTPConnection(relay.HOST, running_relay, timeout=5)
+        try:
+            conn.request("POST", "/v1/logs", b"{", {**headers, "Content-Length": "2"})
+            assert conn.getresponse().status == 408
+        finally:
+            conn.close()
+    conn = HTTPConnection(relay.HOST, running_relay, timeout=5)
+    try:
+        conn.request("POST", "/v1/logs", b"{}", headers)
+        assert conn.getresponse().status == 200
+    finally:
+        conn.close()
 
 
 def test_taken_port_retargets_and_reuses(tmp_path, monkeypatch):
@@ -107,7 +201,7 @@ def test_taken_port_retargets_and_reuses(tmp_path, monkeypatch):
 
 
 def test_host_and_route():
-    client = TestClient(relay.app, base_url="http://localhost:19437")
+    client = TestClient(relay.create_app(), base_url="http://localhost:19437")
     for host in ("foreign.example:19437", "127.0.0.1:19438"):
         assert (
             client.post("/v1/logs", headers={"host": host}, json={}).status_code == 421
@@ -119,12 +213,10 @@ def test_host_and_route():
 def test_split_failure_leaves_no_prefix(tmp_path, monkeypatch):
     import asyncio
 
-    import pytest
-
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
     monkeypatch.setattr(agy_hooks, "binding", lambda: "bound")
     monkeypatch.setattr(agy_hooks, "OTLP_MAX_RECORDS", 1)
-    client = TestClient(relay.app, base_url="http://localhost:19437")
+    client = TestClient(relay.create_app(), base_url="http://localhost:19437")
     batch = {"resourceLogs": [{"scopeLogs": [{"logRecords": [{}, {}]}]}]}
     write = agy_hooks._write_atomic
     writes = []
@@ -148,7 +240,7 @@ def test_split_failure_leaves_no_prefix(tmp_path, monkeypatch):
 def test_oversized_record_does_not_drop_neighbors(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
     monkeypatch.setattr(agy_hooks, "binding", lambda: "bound")
-    client = TestClient(relay.app, base_url="http://localhost:19437")
+    client = TestClient(relay.create_app(), base_url="http://localhost:19437")
     big = {"attributes": [{"key": "model", "value": {"stringValue": "界" * 66000}}]}
     batch = {"resourceLogs": [{"scopeLogs": [{"logRecords": [{}, big, {}]}]}]}
     response = client.post("/v1/logs", json=batch)
@@ -187,7 +279,7 @@ def test_retry_preferred_port_and_log_failure(tmp_path, monkeypatch, caplog):
 def test_large_body_and_request_limit_across_groups(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
     monkeypatch.setattr(agy_hooks, "binding", lambda: "bound")
-    client = TestClient(relay.app, base_url="http://localhost:19437")
+    client = TestClient(relay.create_app(), base_url="http://localhost:19437")
     groups = [{"scopeLogs": [{"logRecords": [{}] * 501}]} for _ in range(2)]
     groups[0]["scopeLogs"][0]["logRecords"][0] = {
         "body": {"stringValue": "x" * 2_000_001}

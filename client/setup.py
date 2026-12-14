@@ -32,6 +32,7 @@ from client.agents import (
     mcode,
     opencode,
     plugin,
+    traex,
 )
 from client.mcode_hooks import ledger_supported, plugin_disabled
 from client.paths import (
@@ -45,6 +46,7 @@ from client.paths import (
 
 AGENT_MODULES = {
     "codex": codex,
+    "traex": traex,
     "claude": claude,
     "opencode": opencode,
     "kilo": kilo,
@@ -67,6 +69,7 @@ def agent_targets() -> dict[str, str]:
     home = Path.home()
     return {
         "codex": str(home / ".codex" / "config.toml"),
+        "traex": str(home / ".trae" / "traecli.toml"),
         "claude": str(home / ".claude" / "settings.json"),
         "opencode": str(PACKAGE_ROOT),
         "kilo": str(PACKAGE_ROOT),
@@ -84,8 +87,14 @@ def plugin_configs() -> dict[str, Path]:
 
 
 def agent_path(name: str) -> str | None:
-    """Where the agent's command lives, or None when it is not installed."""
+    """Path to the agent's command, or None when it is not installed."""
     path = shutil.which(name)
+    if path is None and name == "traex":
+        for command in ("trae-cli", "traecli"):
+            if executable := shutil.which(command):
+                return executable
+        # The Trae IDE also installs a launcher named trae.
+        return shutil.which("trae") if Path(agent_targets()[name]).is_file() else None
     if path is None and name == "kilo":
         # Kilo's installer only adds ~/.kilo/bin to PATH via the shell rc file,
         # which a background service never sources.
@@ -278,34 +287,33 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
         and isinstance(claude_endpoint, str)
     )
 
-    codex_config = _read_toml(Path(agent_targets()["codex"]))
-    codex_otel = codex_config.get("otel")
-    codex_otel = codex_otel if isinstance(codex_otel, dict) else {}
-    codex_http = codex._http_exporter(codex_config)
-    codex_endpoint = codex_http.get("endpoint")
-    codex_configured = not (
-        codex_otel.get("enabled") is False or codex_http.get("enabled") is False
-    ) and isinstance(codex_endpoint, str)
+    native = {"claude": (claude_configured, claude_endpoint)}
+    for name in CODEX_AGENTS:
+        config = _read_toml(Path(agent_targets()[name]))
+        otel = config.get("otel")
+        http = codex._http_exporter(config)
+        endpoint = http.get("endpoint")
+        configured = (
+            isinstance(endpoint, str)
+            and isinstance(otel, dict)
+            and otel.get("enabled") is not False
+            and http.get("enabled") is not False
+        )
+        native[name] = (configured, endpoint)
 
     relay = None
-    if expected_endpoint and any(
-        is_relay_endpoint(url) for url in (claude_endpoint, codex_endpoint)
-    ):
+    if expected_endpoint and any(is_relay_endpoint(url) for _, url in native.values()):
         from client.relay import live_port
 
         if (port := live_port()) is not None:
             relay = relay_endpoint(port)
     states = {
-        "claude": _health(
-            claude_configured,
-            claude_endpoint if isinstance(claude_endpoint, str) else None,
-            relay if relay and claude_endpoint == relay else expected_endpoint,
-        ),
-        "codex": _health(
-            codex_configured,
-            codex_endpoint if isinstance(codex_endpoint, str) else None,
-            relay if relay and codex_endpoint == relay else expected_endpoint,
-        ),
+        name: _health(
+            configured,
+            endpoint if isinstance(endpoint, str) else None,
+            relay if relay and endpoint == relay else expected_endpoint,
+        )
+        for name, (configured, endpoint) in native.items()
     }
     for name, path in plugin_configs().items():
         endpoint = _plugin_endpoint(_read_json(path), PLUGIN_SUFFIX[name])
@@ -339,11 +347,14 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
     return states
 
 
-NATIVE_AGENTS = ("claude", "codex")
+CODEX_AGENTS = ("codex", "traex")
+NATIVE_AGENTS = ("claude", *CODEX_AGENTS)
 # ponytail: Allow for service launch and slow imports on managed machines.
 RELAY_WAIT_SECONDS = 30
 
-CODEX_PROXY_NOTICE = "Codex exports directly because a proxy is set. Add 127.0.0.1 to NO_PROXY and rerun tokenage setup."
+
+def proxy_notice(name: str) -> str:
+    return f"{AGENT_MODULES[name].LABEL} exports directly because a proxy is set. Add 127.0.0.1 to NO_PROXY and rerun tokenage setup."
 
 
 @contextmanager
@@ -361,15 +372,14 @@ def relay_opt_in(name: str) -> Path:
     return tracker_home() / f"relay-{name}"
 
 
-def codex_direct_marker() -> Path:
+def codex_direct_marker(name: str) -> Path:
     # The service does not inherit the shell environment used by setup.
-    return tracker_home() / "codex-proxy-direct"
+    return tracker_home() / f"{name}-proxy-direct"
 
 
 def _codex_uses_proxy() -> bool:
-    if not any(
-        os.getenv(key) for key in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
-    ):
+    keys: tuple[str, ...] = ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    if not any(os.getenv(key) for key in keys):
         return False
     # The exporter connects to the numeric address, so localhost alone is insufficient.
     # Codex's HTTP client picks NO_PROXY by presence, even when empty, and only
@@ -438,20 +448,15 @@ def wire_agents(
         return []
     wired: list[str] = []
     selected = agents if agents is not None else agents_to_track()
-    direct_codex = False
-    if token and "codex" in selected:
-        marker = codex_direct_marker()
-        direct_codex = _codex_uses_proxy()
-        if direct_codex:
-            marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            marker.touch(mode=0o600)
-            print(CODEX_PROXY_NOTICE)
-        else:
-            marker.unlink(missing_ok=True)
+    direct = (
+        set(selected).intersection(CODEX_AGENTS)
+        if token and _codex_uses_proxy()
+        else set()
+    )
     eligible = {
         name
         for name in selected
-        if token and name in NATIVE_AGENTS and not (name == "codex" and direct_codex)
+        if token and name in NATIVE_AGENTS and name not in direct
     }
     # Login waits only after starting the service in finish_login_relay.
     relay = (
@@ -462,11 +467,17 @@ def wire_agents(
     for name in selected:
         local = relay if name in eligible else None
         with wiring_lock():
-            if name == "codex" and direct_codex:
-                relay_opt_in(name).unlink(missing_ok=True)
             code = AGENT_MODULES[name].configure(
                 agent_targets()[name], local or logs_endpoint, None if local else token
             )
+            if code == DONE and name in CODEX_AGENTS and token:
+                marker = codex_direct_marker(name)
+                if name in direct:
+                    relay_opt_in(name).unlink(missing_ok=True)
+                    marker.touch(mode=0o600)
+                    print(proxy_notice(name))
+                else:
+                    marker.unlink(missing_ok=True)
             # Let the service upgrade a temporary direct endpoint on its next check.
             if name in eligible and code == DONE:
                 relay_opt_in(name).touch(mode=0o600)
@@ -484,7 +495,7 @@ def finish_login_relay(wired: list[str], server: str) -> None:
         name
         for name in wired
         if name in NATIVE_AGENTS
-        and not (name == "codex" and codex_direct_marker().exists())
+        and not (name in CODEX_AGENTS and codex_direct_marker(name).exists())
     ]
     if pending and (relay := _available_relay(start_service=False)):
         with wiring_lock():
@@ -506,6 +517,8 @@ def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
     for name in NATIVE_AGENTS:
         if name not in chosen:
             relay_opt_in(name).unlink(missing_ok=True)
+            if name in CODEX_AGENTS:
+                codex_direct_marker(name).unlink(missing_ok=True)
     states = read_agent_states(expected_endpoint)
     detected = installed_agents()
     detected += [name for name in PLUGIN_AGENTS if name not in detected]
@@ -552,6 +565,8 @@ def disable_agents(*, expected_endpoint: str | None = None) -> DisableResult:
     outcome = DisableResult()
     for name in NATIVE_AGENTS:
         relay_opt_in(name).unlink(missing_ok=True)
+        if name in CODEX_AGENTS:
+            codex_direct_marker(name).unlink(missing_ok=True)
     agents = installed_agents()
     if not expected_endpoint and agents:
         states = read_agent_states(None)

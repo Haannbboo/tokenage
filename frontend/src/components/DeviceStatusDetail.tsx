@@ -1,6 +1,6 @@
 import type { CSSProperties } from 'react'
 import { t } from '../i18n/index.ts'
-import { getAgentDisplayName, getSetupAgentKey } from '../utils'
+import { getAgentDisplayName, getSetupAgentKey, getSourceIcon } from '../utils'
 import { agentVerdict, type AgentRow } from '../agent-state.ts'
 import type { SetupAgentHealth } from '../types'
 
@@ -64,6 +64,7 @@ export function DeviceStatusDetail({ status }: Props) {
         return (
           <div key={row.key} style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              {getSourceIcon(row.key)}
               <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>{row.label}</span>
               <span className={`badge ${state.tone}`} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                 <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: 'currentColor' }} />

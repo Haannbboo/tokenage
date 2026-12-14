@@ -5,6 +5,7 @@ import re
 import sys
 import tomllib
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 
 from client.agents import (
@@ -27,6 +28,7 @@ from protocol.provider import (
     HOST_HEADER,
     LOCAL,
     PROVIDER_HEADER,
+    SOURCE_HEADER,
     base_url_host,
     ip_literal,
     is_private_host,
@@ -38,10 +40,22 @@ from protocol.provider import (
 LABEL = "Codex"
 
 
-def resolve_provider(parsed: dict, report: bool) -> tuple[str, str | None]:
+@dataclass(frozen=True)
+class Agent:
+    name: str
+    label: str
+    default_provider: str
+
+
+_CODEX = Agent("codex", LABEL, "openai")
+
+
+def resolve_provider(
+    parsed: dict, report: bool, *, agent: Agent = _CODEX
+) -> tuple[str, str | None]:
     """(provider, host) of the active ``model_provider``; never another
-    provider's ``base_url``. With no declared provider (absent, not a
-    string, blank, or exactly ``openai``) the host rule applies to
+    provider's ``base_url``. With no declared provider use the agent default.
+    For the OpenAI provider the host rule applies to
     ``openai_base_url``. Otherwise the provider is the declared name
     (built-ins such as oss/ollama included), whatever the base URL; a
     name that is itself an IP literal or ends in a private suffix is
@@ -57,7 +71,9 @@ def resolve_provider(parsed: dict, report: bool) -> tuple[str, str | None]:
     )
     if isinstance(profile, dict) and "model_provider" in profile:
         active = profile["model_provider"]  # The selected profile wins.
-    if not isinstance(active, str) or not active.strip() or active == "openai":
+    if not isinstance(active, str) or not active.strip():
+        active = agent.default_provider
+    if active == "openai":
         url = parsed.get("openai_base_url")
         return resolve("openai", url if isinstance(url, str) else None, report)
     declared = active.strip().lower()
@@ -73,13 +89,22 @@ def resolve_provider(parsed: dict, report: bool) -> tuple[str, str | None]:
     return provider, None
 
 
-def _provider_headers(parsed: dict, report: bool) -> dict[str, str]:
-    provider, host = resolve_provider(parsed, report)
-    return {PROVIDER_HEADER: provider, **({HOST_HEADER: host} if host else {})}
+def _provider_headers(parsed: dict, report: bool, agent: Agent) -> dict[str, str]:
+    provider, host = resolve_provider(parsed, report, agent=agent)
+    return {
+        PROVIDER_HEADER: provider,
+        **({HOST_HEADER: host} if host else {}),
+        **({SOURCE_HEADER: agent.name} if agent != _CODEX else {}),
+    }
 
 
 def update_existing_otel_config(
-    content: str, endpoint: str, token: str | None = None, *, report: bool = True
+    content: str,
+    endpoint: str,
+    token: str | None = None,
+    *,
+    report: bool = True,
+    agent: Agent = _CODEX,
 ) -> str:
     """Configure only the logs HTTP exporter, preserving other OTEL settings.
 
@@ -89,12 +114,16 @@ def update_existing_otel_config(
     parsed = tomllib.loads(content)
     otel = parsed.get("otel", {})
     if not isinstance(otel, dict):
-        raise ValueError("unsupported Codex HTTP exporter layout; left unchanged")
+        raise ValueError(
+            f"unsupported {agent.label} HTTP exporter layout; left unchanged"
+        )
     exporter = otel.get("exporter", {})
     if exporter == "none":
         exporter = {}
     if not isinstance(exporter, dict):
-        raise ValueError("unsupported Codex HTTP exporter layout; left unchanged")
+        raise ValueError(
+            f"unsupported {agent.label} HTTP exporter layout; left unchanged"
+        )
     http = exporter.get("otlp-http", {})
     http = deepcopy(http) if isinstance(http, dict) else {}
     http.update(endpoint=endpoint, protocol="json")
@@ -105,7 +134,8 @@ def update_existing_otel_config(
     else:
         headers.pop("x-tokenage-token", None)
     headers.pop(HOST_HEADER, None)
-    headers.update(_provider_headers(parsed, report))
+    headers.pop(SOURCE_HEADER, None)
+    headers.update(_provider_headers(parsed, report, agent))
     if headers:
         http["headers"] = headers
     else:
@@ -116,14 +146,14 @@ def update_existing_otel_config(
     desired_exporter = deepcopy(exporter)
     desired_exporter["otlp-http"] = http
     desired_otel["exporter"] = desired_exporter
-    new_content = _edit_otel_config(content, parsed, exporter, http)
+    new_content = _edit_otel_config(content, parsed, exporter, http, agent)
     # Validate both syntax and preservation before the caller writes anything.
     try:
         if tomllib.loads(new_content) != desired:
             raise ValueError("configuration values changed unexpectedly")
     except ValueError as exc:
         raise ValueError(
-            "unsupported Codex HTTP exporter layout; left unchanged"
+            f"unsupported {agent.label} HTTP exporter layout; left unchanged"
         ) from exc
     return new_content
 
@@ -140,7 +170,9 @@ _EXPORTER_TABLE = _table_path("otel", "exporter")
 _HTTP_TABLE = _table_path("otel", "exporter", "otlp-http")
 
 
-def _edit_otel_config(content: str, parsed: dict, exporter: dict, http: dict) -> str:
+def _edit_otel_config(
+    content: str, parsed: dict, exporter: dict, http: dict, agent: Agent
+) -> str:
     if "otel" not in parsed:
         return content.rstrip() + (
             '\n\n[otel]\nenvironment = "dev"\nexporter = '
@@ -148,10 +180,10 @@ def _edit_otel_config(content: str, parsed: dict, exporter: dict, http: dict) ->
             + "\n"
         )
     if re.search(rf"(?m)^\[[ \t]*{_HTTP_TABLE}[ \t]*\]", content):
-        return _write_http_keys(content, http)
+        return _write_http_keys(content, http, agent)
     section = _OTEL_SECTION.search(content)
     if section and re.search(r"(?m)^\s*exporter\s*=", section.group(1)):
-        return _write_http_keys(content, http)
+        return _write_http_keys(content, http, agent)
     if not exporter and section:
         body = (
             section.group(1).rstrip()
@@ -185,7 +217,7 @@ def _inline_toml(value) -> str:
     return value.isoformat()
 
 
-def _write_http_keys(content: str, http: dict) -> str:
+def _write_http_keys(content: str, http: dict, agent: Agent) -> str:
     """Edit only the HTTP exporter in the two shapes emitted by this script."""
     # The parsed headers are rendered inline below. Remove their old table so
     # TOML does not declare the same headers twice.
@@ -227,14 +259,16 @@ def _write_http_keys(content: str, http: dict) -> str:
             count=1,
         )
         return content[: section.start(1)] + body + content[section.end(1) :]
-    raise ValueError("unsupported Codex HTTP exporter layout; left unchanged")
+    raise ValueError(f"unsupported {agent.label} HTTP exporter layout; left unchanged")
 
 
-def update_session_hook(content: str, *, remove: bool = False) -> str:
+def update_session_hook(
+    content: str, *, remove: bool = False, agent: Agent = _CODEX
+) -> str:
     """Merge one owned command, preserving all other hook/config values."""
     parsed = tomllib.loads(content)
     desired = deepcopy(parsed)
-    if not update_session_hooks(desired, "codex", remove=remove):
+    if not update_session_hooks(desired, agent.name, remove=remove):
         return content
     hooks = desired.get("hooks", {})
     # Rewrite only the hooks table; the parse comparison below guards every
@@ -304,20 +338,24 @@ def _remove_http_exporter(content: str, exporter) -> str:
     return cleaned
 
 
-def _disable(config_path: Path, expected_endpoint: str | None) -> int:
+def _disable(config_path: Path, expected_endpoint: str | None, agent: Agent) -> int:
     if not config_path.exists():
-        _info(f"No Codex config at {config_path}")
+        _info(f"No {agent.label} config at {config_path}")
         return SKIPPED
     content = config_path.read_text(encoding="utf-8")
     try:
         parsed = tomllib.loads(content)
     except tomllib.TOMLDecodeError:
-        print("invalid Codex TOML configuration; left unchanged", file=sys.stderr)
+        print(
+            f"invalid {agent.label} TOML configuration; left unchanged", file=sys.stderr
+        )
         return FAILED
     try:
-        unhooked = update_session_hook(content, remove=True)
+        unhooked = update_session_hook(content, remove=True, agent=agent)
     except (ValueError, TypeError, AttributeError):
-        _info("Codex SessionStart hook removal skipped: unsupported hooks layout")
+        _info(
+            f"{agent.label} SessionStart hook removal skipped: unsupported hooks layout"
+        )
         unhooked = content
     if unhooked != content:
         _write_private(config_path, unhooked)
@@ -336,7 +374,7 @@ def _disable(config_path: Path, expected_endpoint: str | None) -> int:
             if not expected_endpoint
             else "points at another collector; left alone"
         )
-        print(f"Codex telemetry: {note}", file=sys.stderr)
+        print(f"{agent.label} telemetry: {note}", file=sys.stderr)
         return DONE if hook_removed else SKIPPED
     desired = deepcopy(parsed)
     remaining = desired["otel"]["exporter"]
@@ -347,20 +385,28 @@ def _disable(config_path: Path, expected_endpoint: str | None) -> int:
         new_content = _remove_http_exporter(content, desired["otel"]["exporter"])
         # Refuse a text edit that changes any unrelated TOML value.
         if tomllib.loads(new_content) != desired:
-            raise ValueError("unsupported Codex HTTP exporter layout; left unchanged")
+            raise ValueError(
+                f"unsupported {agent.label} HTTP exporter layout; left unchanged"
+            )
     except (ValueError, TypeError, AttributeError) as exc:
         print(str(exc), file=sys.stderr)
         return FAILED
     _write_private(config_path, new_content)
-    _info(f"Codex OTLP telemetry removed from {config_path}")
+    _info(f"{agent.label} OTLP telemetry removed from {config_path}")
     return DONE
 
 
-def configure(target: str | Path, logs_endpoint: str, token: str | None = None) -> int:
+def configure(
+    target: str | Path,
+    logs_endpoint: str,
+    token: str | None = None,
+    *,
+    agent: Agent = _CODEX,
+) -> int:
     config_path = Path(target).expanduser()
     if not config_path.parent.exists():
         print(
-            f"WARNING: {config_path.parent} does not exist; skipping Codex configuration",
+            f"WARNING: {config_path.parent} does not exist; skipping {agent.label} configuration",
             file=sys.stderr,
         )
         return SKIPPED
@@ -370,31 +416,34 @@ def configure(target: str | Path, logs_endpoint: str, token: str | None = None) 
         )
         try:
             new_content = update_existing_otel_config(
-                content, logs_endpoint, token, report=report_base_url()
+                content, logs_endpoint, token, report=report_base_url(), agent=agent
             )
         except (ValueError, TypeError, AttributeError):
             print(
-                "unsupported Codex HTTP exporter layout; left unchanged",
+                f"unsupported {agent.label} HTTP exporter layout; left unchanged",
                 file=sys.stderr,
             )
             return FAILED
         hook_installed = True
         try:
-            new_content = update_session_hook(new_content)
+            new_content = update_session_hook(new_content, agent=agent)
         except (ValueError, TypeError, AttributeError):
             hook_installed = False
-            _info("Codex SessionStart hook skipped: unsupported hooks layout")
+            _info(f"{agent.label} SessionStart hook skipped: unsupported hooks layout")
         if new_content != content:
             _write_private(config_path, new_content)
-            _info(f"Codex OTLP telemetry updated in {config_path}")
+            _info(f"{agent.label} OTLP telemetry updated in {config_path}")
         else:
-            _info(f"Codex OTLP telemetry already up-to-date in {config_path}")
+            _info(f"{agent.label} OTLP telemetry already up-to-date in {config_path}")
     except (OSError, UnicodeError):
-        print("cannot update Codex configuration; left unchanged", file=sys.stderr)
+        print(
+            f"cannot update {agent.label} configuration; left unchanged",
+            file=sys.stderr,
+        )
         return FAILED
     if hook_installed:
         _info(
-            "Codex: open /hooks and review/trust the tokenage SessionStart hook once."
+            f"{agent.label}: open /hooks and review/trust the tokenage SessionStart hook once."
         )
     return DONE
 
@@ -407,7 +456,12 @@ def _http_exporter(parsed: dict) -> dict:
 
 
 def reconcile_endpoint(
-    target: str, server: str | None, endpoint: str, token: str | None
+    target: str,
+    server: str | None,
+    endpoint: str,
+    token: str | None,
+    *,
+    agent: Agent = _CODEX,
 ) -> bool:
     """Return whether the requested endpoint is in place."""
     path = Path(target)
@@ -419,16 +473,24 @@ def reconcile_endpoint(
     if not owned_endpoint(current, server):
         return False
     headers = http.get("headers") or {}
-    if current == endpoint and headers.get("x-tokenage-token") == token:
+    if (
+        current == endpoint
+        and headers.get("x-tokenage-token") == token
+        and headers.get(SOURCE_HEADER) == (None if agent == _CODEX else agent.name)
+    ):
         return True
     _write_private(
         path,
-        update_existing_otel_config(content, endpoint, token, report=report_base_url()),
+        update_existing_otel_config(
+            content, endpoint, token, report=report_base_url(), agent=agent
+        ),
     )
     return True
 
 
-def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:
+def refresh_provider(
+    target: str | Path, expected_endpoint: str | None, *, agent: Agent = _CODEX
+) -> bool:
     """Rewrite the provider headers when they went stale, and only while the
     HTTP exporter points at our server or relay. True when the file was written."""
     config_path = Path(target).expanduser()
@@ -440,9 +502,10 @@ def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:
     headers = http.get("headers")
     headers = headers if isinstance(headers, dict) else {}
     report = report_base_url()
-    desired = _provider_headers(parsed, report)
+    desired = _provider_headers(parsed, report, agent)
     if all(
-        headers.get(key) == desired.get(key) for key in (PROVIDER_HEADER, HOST_HEADER)
+        headers.get(key) == desired.get(key)
+        for key in (PROVIDER_HEADER, HOST_HEADER, SOURCE_HEADER)
     ):
         return False
     token = headers.get("x-tokenage-token")
@@ -451,6 +514,7 @@ def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:
         http["endpoint"],
         token if isinstance(token, str) else None,
         report=report,
+        agent=agent,
     )
     if new_content == content:
         return False
@@ -458,9 +522,14 @@ def refresh_provider(target: str | Path, expected_endpoint: str | None) -> bool:
     return True
 
 
-def disable(target: str | Path, expected_endpoint: str | None) -> int:
+def disable(
+    target: str | Path, expected_endpoint: str | None, *, agent: Agent = _CODEX
+) -> int:
     try:
-        return _disable(Path(target).expanduser(), expected_endpoint)
+        return _disable(Path(target).expanduser(), expected_endpoint, agent)
     except (OSError, UnicodeError):
-        print("cannot update Codex configuration; left unchanged", file=sys.stderr)
+        print(
+            f"cannot update {agent.label} configuration; left unchanged",
+            file=sys.stderr,
+        )
         return FAILED

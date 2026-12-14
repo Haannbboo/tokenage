@@ -10,6 +10,7 @@ import json
 from typing import Any
 
 from client.paths import display_endpoint, is_relay_endpoint, relay_port
+from client.setup import CODEX_AGENTS, codex_direct_marker, proxy_notice
 
 _LABEL_WIDTH = 12
 
@@ -29,7 +30,6 @@ def collect() -> dict[str, Any]:
     if credentials.get("device_name"):
         account["device_name"] = credentials["device_name"]
     from client.relay import live_port
-    from client.setup import CODEX_PROXY_NOTICE, codex_direct_marker
 
     port = live_port()
     relay = {"port": port or relay_port(), "state": "running" if port else "stopped"}
@@ -39,8 +39,14 @@ def collect() -> dict[str, Any]:
         for agent in data["agents"].values()
     ):
         data["relay"] = relay
-    if data["agents"]["codex"]["status"] == "ready" and codex_direct_marker().exists():
-        data["codex_notice"] = CODEX_PROXY_NOTICE
+    for name in CODEX_AGENTS:
+        if (
+            data["detected"][name]["found"]
+            and data["agents"][name]["status"] == "ready"
+            and not is_relay_endpoint(data["agents"][name]["configured_endpoint"])
+            and codex_direct_marker(name).exists()
+        ):
+            data[f"{name}_notice"] = proxy_notice(name)
     return data
 
 
@@ -169,8 +175,9 @@ def render(data: dict[str, Any]) -> str:
 
     if relay := data.get("relay"):
         row("relay", f"{relay['state']} on 127.0.0.1:{relay['port']}")
-    if notice := data.get("codex_notice"):
-        row("codex", notice)
+    for name in CODEX_AGENTS:
+        if notice := data.get(f"{name}_notice"):
+            row(name, notice)
     if line := proxy_line(data.get("proxy")):
         row("proxy", line)
 

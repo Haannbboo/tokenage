@@ -8,6 +8,7 @@ server deliberately does not do this any more.
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 
 import httpx
@@ -40,6 +41,8 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(auth, "_revoke_logout_device", lambda credentials: False)
     monkeypatch.setattr("client.service._manager", lambda: None)
     for key in (
+        "HTTPS_PROXY",
+        "https_proxy",
         "HTTP_PROXY",
         "http_proxy",
         "ALL_PROXY",
@@ -49,6 +52,69 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     ):
         monkeypatch.delenv(key, raising=False)
     return home
+
+
+@pytest.fixture
+def trae_config(machine, monkeypatch):
+    which = setup.shutil.which
+    monkeypatch.setattr(
+        setup.shutil,
+        "which",
+        lambda name: "/bin/trae" if name == "trae" else which(name),
+    )
+    target = machine / ".trae" / "traecli.toml"
+    target.parent.mkdir()
+    target.touch()
+    return target
+
+
+@pytest.mark.parametrize("command", ["traex", "trae-cli", "traecli"])
+def test_traex_command_detection(machine, monkeypatch, command):
+    monkeypatch.setattr(
+        setup.shutil, "which", lambda name: "/bin/" + name if name == command else None
+    )
+    assert setup.installed_agents() == ["traex"]
+    assert setup.agent_path("traex") == "/bin/" + command
+
+
+def test_trae_ide_alone_is_ignored(machine, monkeypatch):
+    from client import status
+
+    (machine / ".trae").mkdir()
+    monkeypatch.setattr(
+        setup.shutil, "which", lambda name: "/bin/trae" if name == "trae" else None
+    )
+    _sign_in(machine)
+    assert setup.installed_agents() == setup.agents_to_track() == []
+    assert setup.run_setup(disable=False) == 0
+    assert not (machine / ".trae" / "traecli.toml").exists()
+    assert not status.collect()["detected"]["traex"]["found"]
+
+
+def test_traex_config_alone_is_ignored(trae_config, monkeypatch):
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    assert setup.agent_path("traex") is None
+
+
+def test_traex_config_detection_and_wiring(trae_config, monkeypatch, capsys):
+    from client import hooks
+
+    assert setup.agent_targets()["traex"] == str(trae_config)
+    assert setup.agent_path("traex") == "/bin/trae"
+    monkeypatch.setattr(setup, "_available_relay", lambda **kw: None)
+    assert setup.wire_agents(
+        logs_endpoint=ENDPOINT, token="secret", agents=["traex"]
+    ) == ["traex"]
+    assert "Trae CLI: open /hooks and review/trust" in capsys.readouterr().out
+
+    config = tomllib.loads(trae_config.read_text())
+    assert config["otel"]["exporter"]["otlp-http"]["headers"] == {
+        "x-tokenage-source": "traex",
+        "x-tokenage-provider": "traex",
+        "x-tokenage-token": "secret",
+    }
+    hook = config["hooks"]["SessionStart"][0]["hooks"][0]
+    assert hook["command"] == hooks.hook_command("traex")
 
 
 def _record_relay():
@@ -606,7 +672,9 @@ def test_stop_untracked_agents_is_quiet_without_our_endpoint(machine, capsys, en
 
 
 @pytest.mark.parametrize("starts,answers", [(False, True), (True, False), (True, True)])
-def test_setup_checks_service_and_relay(machine, monkeypatch, starts, answers):
+def test_setup_checks_service_and_relay(
+    machine, trae_config, monkeypatch, starts, answers
+):
     from client import relay, service
     from client.paths import relay_endpoint
 
@@ -689,7 +757,9 @@ def test_setup_waits_for_new_port_and_respects_stopped_unit(
     assert "tokenage client restart" in output.err
 
 
-def test_service_leaves_direct_endpoints_alone_without_opt_in(machine, monkeypatch):
+def test_service_leaves_direct_endpoints_alone_without_opt_in(
+    machine, trae_config, monkeypatch
+):
     from client import relay, service
 
     _record_relay()
@@ -705,7 +775,9 @@ def test_service_leaves_direct_endpoints_alone_without_opt_in(machine, monkeypat
         assert states[name]["configured_endpoint"] == ENDPOINT
 
 
-def test_service_repairs_wiring_and_restores_direct_after_stop(machine, monkeypatch):
+def test_service_repairs_wiring_and_restores_direct_after_stop(
+    machine, trae_config, monkeypatch
+):
     from subprocess import CompletedProcess
 
     from client import paths, relay, service, status
@@ -753,9 +825,17 @@ def test_service_repairs_wiring_and_restores_direct_after_stop(machine, monkeypa
     assert all(paths.relay_endpoint() in p.read_text() for p in targets)
 
 
-@pytest.mark.parametrize("proxy", ["HTTP_PROXY", "all_proxy"])
+@pytest.mark.parametrize(
+    "agent,proxy",
+    [
+        ("codex", "HTTP_PROXY"),
+        ("codex", "all_proxy"),
+        ("traex", "HTTP_PROXY"),
+        ("traex", "all_proxy"),
+    ],
+)
 def test_codex_proxy_choice_survives_service_environment(
-    machine, monkeypatch, capsys, proxy
+    machine, trae_config, monkeypatch, capsys, proxy, agent
 ):
     from client import paths, relay, service, status
 
@@ -763,15 +843,15 @@ def test_codex_proxy_choice_survives_service_environment(
     _sign_in(machine)
     monkeypatch.setattr(relay, "live_port", paths.relay_port)
     monkeypatch.setenv(proxy, "http://proxy.invalid")
-    setup.relay_opt_in("codex").touch()
+    setup.relay_opt_in(agent).touch()
     assert setup.run_setup(disable=False) == 0
-    assert not setup.relay_opt_in("codex").exists()
+    assert not setup.relay_opt_in(agent).exists()
     assert "NO_PROXY" in capsys.readouterr().out
     monkeypatch.delenv(proxy)
     service._reconcile_relay()
     data = status.collect()
-    assert "NO_PROXY" in status.render(data)
-    assert data["agents"]["codex"]["configured_endpoint"] == ENDPOINT
+    assert setup.proxy_notice(agent) in status.render(data)
+    assert data["agents"][agent]["configured_endpoint"] == ENDPOINT
     assert data["agents"]["claude"]["configured_endpoint"] == paths.relay_endpoint()
     monkeypatch.setenv(proxy, "http://proxy.invalid")
     monkeypatch.setenv("NO_PROXY", "")
@@ -779,11 +859,70 @@ def test_codex_proxy_choice_survives_service_environment(
     assert setup.run_setup(disable=False) == 0
     # Codex reads NO_PROXY by presence, so an empty NO_PROXY hides no_proxy and
     # its unstripped export would go through the proxy: keep it direct.
-    assert setup.codex_direct_marker().exists()
-    assert status.collect()["agents"]["codex"]["configured_endpoint"] == ENDPOINT
+    assert setup.codex_direct_marker(agent).exists()
+    assert status.collect()["agents"][agent]["configured_endpoint"] == ENDPOINT
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    assert setup.run_setup(disable=False) == 0
+    assert not setup.codex_direct_marker(agent).exists()
+    assert setup.relay_opt_in(agent).exists()
 
 
-def test_disable_stale_relay_when_signed_out(machine, capsys):
+def test_https_proxy_keeps_relay_and_hides_stale_notices(
+    machine, trae_config, monkeypatch
+):
+    from client import relay, status
+
+    _record_relay()
+    _sign_in(machine)
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid")
+    assert setup.run_setup(disable=False) == 0
+    for name in setup.CODEX_AGENTS:
+        assert setup.relay_opt_in(name).exists()
+        setup.codex_direct_marker(name).touch()
+    data = status.collect()
+    for name in setup.CODEX_AGENTS:
+        assert data["agents"][name]["status"] == "ready"
+        assert data["agents"][name]["configured_endpoint"] == paths.relay_endpoint()
+        assert f"{name}_notice" not in data
+
+
+@pytest.mark.parametrize("disable", [True, False])
+def test_proxy_direct_markers_follow_successful_wiring(
+    trae_config, monkeypatch, disable
+):
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid")
+    monkeypatch.setattr(
+        setup, "_available_relay", lambda **kw: pytest.fail("unexpected relay lookup")
+    )
+    trae_config.write_text("[invalid")
+    agents = list(setup.CODEX_AGENTS)
+    assert setup.wire_agents(logs_endpoint=ENDPOINT, token="secret", agents=agents) == [
+        "codex"
+    ]
+    assert not setup.codex_direct_marker("traex").exists()
+    trae_config.write_text("")
+    assert (
+        setup.wire_agents(logs_endpoint=ENDPOINT, token="secret", agents=agents)
+        == agents
+    )
+    assert all(setup.codex_direct_marker(name).exists() for name in agents)
+    wired_config = trae_config.read_text()
+    trae_config.write_text("[invalid")
+    assert (
+        setup.wire_agents(logs_endpoint=ENDPOINT, token="secret", agents=["traex"])
+        == []
+    )
+    assert setup.codex_direct_marker("traex").exists()
+    trae_config.write_text(wired_config)
+    if disable:
+        setup.disable_agents(expected_endpoint=ENDPOINT)
+    else:
+        setup.stop_untracked_agents([], ENDPOINT)
+    assert not any(setup.codex_direct_marker(name).exists() for name in agents)
+
+
+def test_disable_stale_relay_when_signed_out(machine, trae_config, capsys):
     from client.paths import relay_endpoint, relay_state_path
 
     auth.save_private_object(relay_state_path(), {"port": 12346, "history": [12345]})
@@ -797,7 +936,9 @@ def test_disable_stale_relay_when_signed_out(machine, capsys):
 
 
 @pytest.mark.parametrize("port", [4318, paths.DEFAULT_RELAY_PORT])
-def test_user_loopback_collector_survives_maintenance(machine, monkeypatch, port):
+def test_user_loopback_collector_survives_maintenance(
+    machine, trae_config, monkeypatch, port
+):
     from client import relay, service
 
     _sign_in(machine)
@@ -818,7 +959,8 @@ def test_user_loopback_collector_survives_maintenance(machine, monkeypatch, port
     codex.write_text(
         f'[otel.exporter.otlp-http]\nendpoint = "{endpoint}"\nheaders = {{auth = "private"}}\n'
     )
-    before = [p.read_bytes() for p in (claude, codex)]
+    trae_config.write_bytes(codex.read_bytes())
+    before = [p.read_bytes() for p in (claude, codex, trae_config)]
     monkeypatch.setattr(relay, "live_port", paths.relay_port)
     service._reconcile_relay()
     service._reconcile_relay(stopping=True)
@@ -828,10 +970,10 @@ def test_user_loopback_collector_survives_maintenance(machine, monkeypatch, port
         )
     setup.stop_untracked_agents([], ENDPOINT)
     setup.disable_agents(expected_endpoint=ENDPOINT)
-    assert [p.read_bytes() for p in (claude, codex)] == before
+    assert [p.read_bytes() for p in (claude, codex, trae_config)] == before
 
 
-def test_signed_out_stop_removes_relay(machine, monkeypatch, capsys):
+def test_signed_out_stop_removes_relay(machine, trae_config, monkeypatch, capsys):
     from client import paths, relay, service
 
     _record_relay()
@@ -847,18 +989,19 @@ def test_signed_out_stop_removes_relay(machine, monkeypatch, capsys):
         )
 
 
-def test_setup_opts_in_during_outage(machine, monkeypatch):
+def test_setup_opts_in_during_outage(machine, trae_config, monkeypatch):
     _sign_in(machine)
     monkeypatch.setattr(setup, "_available_relay", lambda **kw: None)
     setup.relay_opt_in("claude").touch()
     assert setup.run_setup(disable=False) == 0
     assert setup.relay_opt_in("claude").exists()
     assert setup.relay_opt_in("codex").exists()
+    assert setup.relay_opt_in("traex").exists()
     setup.stop_untracked_agents(["codex"], ENDPOINT)
     assert not setup.relay_opt_in("claude").exists()
 
 
-def test_finish_login_marks_only_confirmed_relay(machine, monkeypatch):
+def test_finish_login_marks_only_confirmed_relay(machine, trae_config, monkeypatch):
     _record_relay()
     relay = paths.relay_endpoint()
     monkeypatch.setattr(setup, "_available_relay", lambda **kw: relay)

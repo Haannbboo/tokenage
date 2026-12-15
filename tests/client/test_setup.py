@@ -686,6 +686,7 @@ def test_setup_waits_for_new_port_and_respects_stopped_unit(
     output = capsys.readouterr()
     assert "Waiting for the local OTLP relay" not in output.out
     assert "Agents export directly" in output.err
+    assert "tokenage client restart" in output.err
 
 
 def test_service_leaves_direct_endpoints_alone_without_opt_in(machine, monkeypatch):

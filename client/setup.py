@@ -415,8 +415,9 @@ def _available_relay(*, start_service: bool, wait: bool = True) -> str | None:
             if (port := live_port()) is not None:
                 return relay_endpoint(port)
         print(
-            "Local OTLP relay is not ready yet. Agents export directly until "
-            "the tokenage service switches them to the relay.",
+            "Local OTLP relay is not ready yet. Agents export directly for "
+            "now; the service switches them to the relay once it is running, "
+            "and if it does not, running `tokenage client restart` retries it.",
             file=sys.stderr,
         )
     except Exception:

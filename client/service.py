@@ -543,8 +543,8 @@ def run_foreground() -> int:
     from client.proxy.runtime import start_proxy
     from client.relay import start_relay
 
-    relay = start_relay()
     proxy = start_proxy()
+    relay = start_relay()
 
     from client.event_spool import start_drain
 

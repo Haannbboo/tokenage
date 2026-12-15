@@ -697,7 +697,9 @@ def test_foreground_starts_proxy_and_stops_it_on_shutdown(
     from client.proxy import runtime
 
     events: list[str] = []
-    monkeypatch.setattr(relay, "start_relay", lambda: Handle())
+    monkeypatch.setattr(
+        relay, "start_relay", lambda: events.append("relay") or Handle()
+    )
     monkeypatch.setattr(
         service,
         "_reconcile_relay",
@@ -721,7 +723,7 @@ def test_foreground_starts_proxy_and_stops_it_on_shutdown(
     monkeypatch.setattr(service, "_check_once", check)
     monkeypatch.setattr(service.logging, "basicConfig", lambda **kw: None)
     assert service.run_foreground() == 0
-    assert events == ["start", "check", "fallback", "stop", "stop"]
+    assert events == ["start", "relay", "check", "fallback", "stop", "stop"]
 
 
 def test_service_keeps_running_when_proxy_cannot_bind(device_home: Path) -> None:

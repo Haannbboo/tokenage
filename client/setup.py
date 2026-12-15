@@ -340,7 +340,8 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
 
 
 NATIVE_AGENTS = ("claude", "codex")
-RELAY_WAIT_SECONDS = 5
+# ponytail: Allow for service launch and slow imports on managed machines.
+RELAY_WAIT_SECONDS = 30
 
 CODEX_PROXY_NOTICE = "Codex exports directly because a proxy is set. Add 127.0.0.1 to NO_PROXY and rerun tokenage setup."
 
@@ -384,13 +385,15 @@ def _codex_uses_proxy() -> bool:
     return True
 
 
-def _available_relay(*, start_service: bool) -> str | None:
+def _available_relay(*, start_service: bool, wait: bool = True) -> str | None:
     from client import service
     from client.relay import live_port
 
     try:
         if (port := live_port()) is not None:
             return relay_endpoint(port)
+        if not wait:
+            return None
         status = service.service_status()
         if not status["running"]:
             manager = status["manager"]
@@ -402,11 +405,21 @@ def _available_relay(*, start_service: bool) -> str | None:
                 or service.start() != 0
             ):
                 return None
+        waiting = False
         deadline = time.monotonic() + RELAY_WAIT_SECONDS
         while time.monotonic() < deadline:
+            if not waiting:
+                print("  Waiting for the local OTLP relay...", flush=True)
+                waiting = True
             time.sleep(0.1)
             if (port := live_port()) is not None:
                 return relay_endpoint(port)
+        print(
+            "Local OTLP relay is not ready yet. Agents export directly for "
+            "now; the service switches them to the relay once it is running, "
+            "and if it does not, running `tokenage client restart` retries it.",
+            file=sys.stderr,
+        )
     except Exception:
         pass  # A missing or unavailable service leaves direct export working.
     return None
@@ -435,24 +448,27 @@ def wire_agents(
             print(CODEX_PROXY_NOTICE)
         else:
             marker.unlink(missing_ok=True)
+    eligible = {
+        name
+        for name in selected
+        if token and name in NATIVE_AGENTS and not (name == "codex" and direct_codex)
+    }
+    # Login waits only after starting the service in finish_login_relay.
     relay = (
-        _available_relay(start_service=start_service)
-        if token and any(n in NATIVE_AGENTS for n in selected)
+        _available_relay(start_service=start_service, wait=start_service)
+        if eligible
         else None
     )
     for name in selected:
-        local = (
-            relay
-            if name in NATIVE_AGENTS and not (name == "codex" and direct_codex)
-            else None
-        )
+        local = relay if name in eligible else None
         with wiring_lock():
             if name == "codex" and direct_codex:
                 relay_opt_in(name).unlink(missing_ok=True)
             code = AGENT_MODULES[name].configure(
                 agent_targets()[name], local or logs_endpoint, None if local else token
             )
-            if local and code == DONE:
+            # Let the service upgrade a temporary direct endpoint on its next check.
+            if name in eligible and code == DONE:
                 relay_opt_in(name).touch(mode=0o600)
         if code == DONE:
             wired.append(name)

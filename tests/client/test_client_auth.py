@@ -1130,3 +1130,32 @@ def test_login_opts_in_after_service_start(monkeypatch, already_opted_in):
     env = json.loads(Path(setup.agent_targets()["claude"]).read_text())["env"]
     assert env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] == paths.relay_endpoint()
     assert "OTEL_EXPORTER_OTLP_HEADERS" not in env
+
+
+def test_login_waits_once_after_start_when_running_relay_is_unavailable(
+    monkeypatch, capsys
+):
+    from unittest.mock import Mock
+
+    from client import relay, service
+
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 0, 30]
+    monkeypatch.setattr(setup, "time", clock)
+    monkeypatch.setattr(service, "service_status", lambda: {"running": True})
+    probe = Mock(return_value=None)
+    monkeypatch.setattr(relay, "live_port", probe)
+
+    def start():
+        probe.assert_called_once_with()
+        clock.sleep.assert_not_called()
+        return 0
+
+    monkeypatch.setattr(service, "start", start)
+    code, _, _ = _run_login(monkeypatch, inputs=["code"], agents=["claude"])
+    assert code == 0
+    clock.sleep.assert_called_once_with(0.1)
+    output = capsys.readouterr()
+    assert output.out.count("Waiting for the local OTLP relay") == 1
+    assert output.err.count("Agents export directly") == 1
+    assert setup.relay_opt_in("claude").exists()

@@ -653,7 +653,11 @@ def test_setup_checks_service_and_relay(machine, monkeypatch, starts, answers):
         assert expected not in Path(targets[name]).read_text()
 
 
-def test_setup_waits_for_new_port_and_respects_stopped_unit(machine, monkeypatch):
+def test_setup_waits_for_new_port_and_respects_stopped_unit(
+    machine, monkeypatch, capsys
+):
+    from unittest.mock import Mock
+
     from client import paths, relay, service
 
     _sign_in(machine)
@@ -666,9 +670,39 @@ def test_setup_waits_for_new_port_and_respects_stopped_unit(machine, monkeypatch
     )
     assert setup._available_relay(start_service=True) is None
     monkeypatch.setattr(service, "_manager_active", lambda manager: True)
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 0, 29.9]
+    monkeypatch.setattr(setup, "time", clock)
     ports = iter([None, None, 19438])
     monkeypatch.setattr(relay, "live_port", lambda: next(ports))
     assert setup._available_relay(start_service=True) == paths.relay_endpoint(19438)
+    assert capsys.readouterr().out.count("Waiting for the local OTLP relay") == 1
+
+    clock.monotonic.side_effect = [0, 30]
+    monkeypatch.setattr(relay, "live_port", lambda: None)
+    clock.sleep.reset_mock()
+    assert setup._available_relay(start_service=True) is None
+    clock.sleep.assert_not_called()
+    output = capsys.readouterr()
+    assert "Waiting for the local OTLP relay" not in output.out
+    assert "Agents export directly" in output.err
+    assert "tokenage client restart" in output.err
+
+
+def test_service_leaves_direct_endpoints_alone_without_opt_in(machine, monkeypatch):
+    from client import relay, service
+
+    _record_relay()
+    _sign_in(machine)
+    for name in setup.NATIVE_AGENTS:
+        setup.AGENT_MODULES[name].configure(
+            setup.agent_targets()[name], ENDPOINT, "old-token"
+        )
+    monkeypatch.setattr(relay, "live_port", paths.relay_port)
+    service._reconcile_relay()
+    states = setup.read_agent_states(ENDPOINT)
+    for name in setup.NATIVE_AGENTS:
+        assert states[name]["configured_endpoint"] == ENDPOINT
 
 
 def test_service_repairs_wiring_and_restores_direct_after_stop(machine, monkeypatch):
@@ -691,8 +725,6 @@ def test_service_repairs_wiring_and_restores_direct_after_stop(machine, monkeypa
     direct()
     monkeypatch.setattr(relay, "live_port", paths.relay_port)
     service._check_once({})
-    direct()  # An upgrade alone must not opt in.
-    assert setup.run_setup(disable=False) == 0
     for path in targets:
         assert (
             paths.relay_endpoint() in path.read_text()
@@ -815,13 +847,13 @@ def test_signed_out_stop_removes_relay(machine, monkeypatch, capsys):
         )
 
 
-def test_setup_preserves_only_existing_opt_in_during_outage(machine, monkeypatch):
+def test_setup_opts_in_during_outage(machine, monkeypatch):
     _sign_in(machine)
     monkeypatch.setattr(setup, "_available_relay", lambda **kw: None)
     setup.relay_opt_in("claude").touch()
     assert setup.run_setup(disable=False) == 0
     assert setup.relay_opt_in("claude").exists()
-    assert not setup.relay_opt_in("codex").exists()
+    assert setup.relay_opt_in("codex").exists()
     setup.stop_untracked_agents(["codex"], ENDPOINT)
     assert not setup.relay_opt_in("claude").exists()
 

@@ -407,9 +407,12 @@ def migrate_database(db_path: str | None = None) -> list[str]:
         applied.append("usage.drop_client_ip")
         insp = inspect(engine)
 
-    # Stop other app nodes before migrating. Old prepared statements expect int4
-    # and session updates fail with "cached plan must not change result type"
-    # until restart. The migrating node reloads immediately afterwards.
+    # Migrate with no app process running on any node, this one included:
+    # `tokenage server stop` then `start` (which migrates first), not `restart`
+    # or `update`, which migrate while this node's workers still run. Old
+    # prepared statements expect int4, so their session updates fail with
+    # "cached plan must not change result type" and stay lost. Clients spool
+    # and retry, so a short stop loses nothing.
     if engine.dialect.name == "postgresql":
         # Release each table lock before taking the next to avoid ingest deadlocks.
         hourly_changed = _widen_rollup_counters(engine, UsageHourly)

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from sqlalchemy import inspect, text
+import logging
+
+from sqlalchemy import INTEGER, BigInteger, inspect, text
 from sqlalchemy.exc import DBAPIError
 
 from .database import get_engine, init_db
-from .database.models import metadata
+from .database.models import SessionRecord, UsageHourly, metadata
 
 TENANT_TABLES = ("usage", "usage_hourly", "sessions", "tool_calls")
 DEVICE_ID_TABLES = ("usage", "usage_hourly")
@@ -176,6 +178,130 @@ def _drop_evaluator_schema(engine) -> list[str]:
     return applied
 
 
+# Start at half the int4 limit because the increment that overflowed was lost.
+_SESSION_REPAIR_THRESHOLD = 2**30
+
+_SESSION_REPAIR_CANDIDATES = """
+    SELECT s.session_id, s.user_id
+    FROM sessions AS s
+    WHERE GREATEST(
+        s.request_count, s.successful_requests, s.failed_requests,
+        s.total_tokens, s.prompt_tokens, s.completion_tokens,
+        s.cached_tokens, s.cache_creation_tokens, s.latency_sum_ms
+    ) >= :threshold
+    AND s.request_count < (
+        SELECT COUNT(*) FROM usage
+        WHERE session_id = s.session_id AND user_id = s.user_id
+    )
+    ORDER BY s.session_id
+"""
+
+# ponytail: Per-model/provider cost maps can lag repaired total_cost_usd.
+# Use rebuild_sessions for an exact rebuild.
+_REPAIR_LARGE_SESSION = """
+    UPDATE sessions AS s SET
+        request_count = totals.requests,
+        successful_requests = totals.successes,
+        failed_requests = totals.requests - totals.successes,
+        total_tokens = totals.total_tokens,
+        prompt_tokens = totals.prompt_tokens,
+        completion_tokens = totals.completion_tokens,
+        cached_tokens = totals.cached_tokens,
+        cache_creation_tokens = totals.cache_creation_tokens,
+        latency_sum_ms = totals.latency_sum_ms,
+        total_cost_usd = totals.total_cost_usd,
+        avg_latency_ms = totals.avg_latency_ms,
+        avg_ttft_ms = totals.avg_ttft_ms,
+        ended = GREATEST(s.ended, totals.ended)
+    FROM (
+        SELECT COUNT(*) AS requests,
+            COUNT(*) FILTER (WHERE status IS NULL OR status < 400) AS successes,
+            COALESCE(SUM(total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+            COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+            COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+            COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+            COALESCE(SUM(latency_ms), 0) AS latency_sum_ms,
+            COALESCE(SUM(total_cost_usd), 0) AS total_cost_usd,
+            AVG(COALESCE(latency_ms, 0)) AS avg_latency_ms,
+            AVG(COALESCE(ttft_ms, 0)) AS avg_ttft_ms,
+            MAX(ts) AS ended
+        FROM usage
+        WHERE session_id = :sid AND user_id = :uid
+    ) AS totals
+    WHERE s.session_id = :sid AND s.user_id = :uid
+    AND s.request_count < totals.requests
+"""
+
+
+def _repair_large_sessions(engine) -> bool:
+    with engine.connect() as connection:
+        candidates = connection.execute(
+            text(_SESSION_REPAIR_CANDIDATES), {"threshold": _SESSION_REPAIR_THRESHOLD}
+        ).all()
+
+    repaired = 0
+    for sid, uid in candidates:
+        params = {"sid": sid, "uid": uid}
+        try:
+            with engine.begin() as connection:
+                connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+                # Read usage in a separate statement after locking so its snapshot
+                # includes any ingest that committed while we waited.
+                locked = connection.scalar(
+                    text(
+                        "SELECT 1 FROM sessions WHERE session_id = :sid "
+                        "AND user_id = :uid FOR UPDATE"
+                    ),
+                    params,
+                )
+                if not locked:
+                    continue
+                result = connection.execute(text(_REPAIR_LARGE_SESSION), params)
+            repaired += result.rowcount
+        except DBAPIError as exc:
+            if not _is_lock_timeout(exc):
+                raise
+            logging.getLogger(__name__).warning(
+                "Session repair hit the 5s lock timeout. "
+                "Skipping one session until the next migration."
+            )
+    return repaired > 0
+
+
+def _widen_rollup_counters(engine, model) -> bool:
+    table = model.__tablename__
+    counters = {
+        c.name for c in model.__table__.columns if isinstance(c.type, BigInteger)
+    }
+    try:
+        with engine.begin() as connection:
+            # Wait for a migrating peer before starting the table lock timeout.
+            connection.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock(hashtext('tokenage.rollup_counters'))"
+                )
+            )
+            connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+            clauses = [
+                f"ALTER COLUMN {col['name']} TYPE BIGINT"
+                for col in inspect(connection).get_columns(table)
+                if col["name"] in counters and isinstance(col["type"], INTEGER)
+            ]
+            if not clauses:
+                return False
+            connection.execute(text(f"ALTER TABLE {table} " + ", ".join(clauses)))
+            return True
+    except DBAPIError as exc:
+        if _is_lock_timeout(exc):
+            raise RuntimeError(
+                f"Widening {table} hit the PostgreSQL lock timeout (5s). "
+                "A long transaction or another node migrating blocked it. "
+                f"Nothing committed for {table}. Please retry the migration."
+            ) from exc
+        raise
+
+
 def migrate_database(db_path: str | None = None) -> list[str]:
     """Bring a database up to the models: create missing indexes, replace the
     daily rollup with the hourly one, and make user_id NOT NULL (Postgres).
@@ -280,6 +406,25 @@ def migrate_database(db_path: str | None = None) -> list[str]:
             connection.execute(text("ALTER TABLE usage DROP COLUMN client_ip"))
         applied.append("usage.drop_client_ip")
         insp = inspect(engine)
+
+    # Migrate with no app process running on any node, this one included:
+    # `tokenage server stop` then `start` (which migrates first), not `restart`
+    # or `update`, which migrate while this node's workers still run. Old
+    # prepared statements expect int4, so their session updates fail with
+    # "cached plan must not change result type" and stay lost. Clients spool
+    # and retry, so a short stop loses nothing.
+    if engine.dialect.name == "postgresql":
+        # Release each table lock before taking the next to avoid ingest deadlocks.
+        hourly_changed = _widen_rollup_counters(engine, UsageHourly)
+        sessions_changed = _widen_rollup_counters(engine, SessionRecord)
+        if hourly_changed or sessions_changed:
+            applied.append("rollup_counters.bigint")
+            insp = inspect(engine)
+        # Also recover interrupted upgrades and manually widened installations.
+        # ponytail: Each PG migrate counts usage for every session at or above
+        # 2^30 (~3s per 2M such rows). Gate on a cheaper probe if restarts slow down.
+        if _repair_large_sessions(engine):
+            applied.append("sessions.repair_counters")
 
     # usage_daily → usage_hourly, once: the old table's presence is the marker.
     if insp.has_table("usage_daily"):

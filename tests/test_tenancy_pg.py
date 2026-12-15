@@ -7,8 +7,11 @@ dedicated scratch database. The CI "Postgres" job sets it.
 from __future__ import annotations
 
 import threading
+import time
 
-from sqlalchemy import inspect, text
+import pytest
+from sqlalchemy import INTEGER, BigInteger, inspect, select, text
+from sqlalchemy.orm import Session
 
 TS_2026_04_17_10 = 1776420000000000
 
@@ -233,3 +236,226 @@ def _upsert_hourly(usage, db_path=None):
     with Session(get_engine(db_path)) as session:
         upsert_hourly_aggregate(session, usage)
         session.commit()
+
+
+def _rollup_counters():
+    from src.database.models import SessionRecord, UsageHourly
+
+    return {
+        model.__tablename__: [
+            c.name
+            for c in model.__table__.columns
+            if isinstance(c.type, BigInteger) and c.server_default is not None
+        ]
+        for model in (UsageHourly, SessionRecord)
+    }
+
+
+def _set_rollup_types(engine, sql_type, *, partial=False):
+    with engine.begin() as connection:
+        for table, names in _rollup_counters().items():
+            if partial:
+                names = ["total_tokens"]
+            clauses = ", ".join(
+                f"ALTER COLUMN {name} TYPE {sql_type}" for name in names
+            )
+            connection.execute(text(f"ALTER TABLE {table} {clauses}"))
+
+
+def _assert_rollups_widened(engine):
+    for table, names in _rollup_counters().items():
+        columns = {c["name"]: c["type"] for c in inspect(engine).get_columns(table)}
+        assert all(isinstance(columns[name], BigInteger) for name in names)
+        if table == "usage_hourly":
+            assert isinstance(columns["id"], INTEGER)
+
+
+def _assert_session_totals(session, record, expected_count):
+    from src.database.models import Usage
+    from src.database.sessions import _session_record_kwargs
+
+    usages = list(
+        session.scalars(
+            select(Usage)
+            .where(
+                Usage.session_id == record.session_id, Usage.user_id == record.user_id
+            )
+            .order_by(Usage.ts, Usage.id)
+        )
+    )
+    rebuilt = _session_record_kwargs(
+        record.session_id, usages, now="", missing_ttft_as_zero=True
+    )
+    assert len(usages) == expected_count
+    for name in [
+        *_rollup_counters()["sessions"],
+        "total_cost_usd",
+        "avg_latency_ms",
+        "avg_ttft_ms",
+        "ended",
+    ]:
+        assert getattr(record, name) == rebuilt[name], name
+
+
+@pytest.mark.parametrize("counter", ["total_tokens", "latency_sum_ms"])
+def test_migrate_widens_rollups_and_repairs_overflow(pg_db, pg_engine, counter):
+    from src.database.models import SessionRecord
+    from src.database.usage import log_usage
+    from src.schema_migrations import migrate_database
+
+    _seed_users(pg_engine, "u0", "other")
+    _set_rollup_types(pg_engine, "INTEGER")
+
+    near_limit = 2**31 - 100
+    field = "latency_ms" if counter == "latency_sum_ms" else counter
+    with Session(pg_engine) as session, session.begin():
+        log_usage(_make_usage(status=None, **{field: near_limit}), session)
+        record = session.get(SessionRecord, "sess-1")
+        record.project_name = "keep"
+        record.tool_calls_json = '{"read": 2}'
+        record.client_source = "original"
+        record.started -= 1
+        record.models_json = '{"original": 1}'
+        # The next hour fits its own bucket but overflows the session savepoint.
+        log_usage(
+            _make_usage(
+                ts=TS_2026_04_17_10 + 3_600_000_000,
+                status=400,
+                ttft_ms=None,
+                cached_tokens=15,
+                cache_creation_tokens=5,
+            ),
+            session,
+        )
+        session.add(_make_usage(user_id="other"))
+    with Session(pg_engine) as session:
+        assert getattr(session.get(SessionRecord, "sess-1"), counter) == near_limit
+
+    expected = ["sessions.repair_counters"]
+    if counter == "latency_sum_ms":
+        # Simulate a manual upgrade that skipped the repair.
+        _set_rollup_types(pg_engine, "BIGINT")
+    else:
+        expected.insert(0, "rollup_counters.bigint")
+    assert migrate_database(pg_db) == expected
+    _assert_rollups_widened(pg_engine)
+    with Session(pg_engine) as session:
+        record = session.get(SessionRecord, "sess-1")
+        _assert_session_totals(session, record, 2)
+        assert record.project_name == "keep"
+        assert record.tool_calls_json == '{"read": 2}'
+        assert record.client_source == "original"
+        assert record.models_json == '{"original": 1}'
+        assert record.started == TS_2026_04_17_10 - 1
+    assert migrate_database(pg_db) == []
+
+
+def test_repair_waits_for_ingest_before_reading_usage(pg_db, pg_engine):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.database.models import SessionRecord
+    from src.database.usage import log_usage
+    from src.schema_migrations import migrate_database
+
+    _seed_users(pg_engine, "u0", "other")
+    with Session(pg_engine) as session, session.begin():
+        log_usage(_make_usage(total_tokens=2**30), session)
+        # Two missed increments keep the old UPDATE guard true after ingest.
+        session.add_all([_make_usage(), _make_usage(), _make_usage(user_id="other")])
+
+    with ThreadPoolExecutor(max_workers=1) as pool, Session(pg_engine) as ingest:
+        log_usage(_make_usage(total_tokens=500), ingest)
+        repair = pool.submit(migrate_database, pg_db)
+        deadline = time.monotonic() + 10
+        while not ingest.scalar(
+            text(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+        ):
+            assert not repair.done() and time.monotonic() < deadline
+            time.sleep(0.01)
+        ingest.commit()
+        assert repair.result(timeout=10) == ["sessions.repair_counters"]
+
+    with Session(pg_engine) as session:
+        record = session.get(SessionRecord, "sess-1")
+        _assert_session_totals(session, record, 4)
+
+
+def test_repair_empty_and_null_usage(pg_db, pg_engine):
+    from src.database.models import SessionRecord
+    from src.schema_migrations import migrate_database
+
+    _seed_users(pg_engine, "u0")
+    with Session(pg_engine) as session, session.begin():
+        for sid in ("empty", "sess-1"):
+            session.add(
+                SessionRecord(
+                    session_id=sid,
+                    user_id="u0",
+                    started=1,
+                    ended=1,
+                    updated_at="",
+                    request_count=1,
+                    total_tokens=2**30,
+                    latency_sum_ms=100,
+                )
+            )
+        session.add_all(
+            [_make_usage(latency_ms=None, total_tokens=None) for _ in range(2)]
+        )
+
+    assert migrate_database(pg_db) == ["sessions.repair_counters"]
+    with Session(pg_engine) as session:
+        empty = session.get(SessionRecord, "empty")
+        assert (empty.request_count, empty.total_tokens) == (1, 2**30)
+        record = session.get(SessionRecord, "sess-1")
+        assert (record.request_count, record.total_tokens) == (2, 0)
+        assert record.latency_sum_ms == record.avg_latency_ms == 0
+
+
+def test_bigint_rollup_sums_are_integers(pg_db, pg_engine):
+    from src.database.sessions import SessionFilters, aggregate_session_distribution
+    from src.database.usage import _rollup, log_usage
+
+    _seed_users(pg_engine, "u0")
+    with Session(pg_engine) as session, session.begin():
+        log_usage(_make_usage(total_tokens=2**31 - 100), session)
+        log_usage(_make_usage(), session)
+    (hourly,) = _rollup(user_id="u0", db_path=pg_db)
+    distribution = aggregate_session_distribution(
+        filters=SessionFilters(user_id="u0"), db_path=pg_db
+    )
+    (agent,) = distribution["by_agent"]
+    for row, count in [(hourly, "requests"), (agent, "session_count")]:
+        assert row["total_tokens"] == 2**31 + 50
+        assert isinstance(row["total_tokens"], int)
+        assert isinstance(row[count], int)
+
+
+def test_rollup_lock_timeout_only_rolls_back_blocked_table(pg_db, pg_engine):
+    from src.schema_migrations import migrate_database
+
+    _set_rollup_types(pg_engine, "INTEGER", partial=True)
+    with pg_engine.connect() as blocker:
+        blocker.execute(text("SELECT * FROM sessions"))
+        with pytest.raises(RuntimeError, match="sessions.*lock timeout.*5s.*retry"):
+            migrate_database(pg_db)
+    for table, expected in [("usage_hourly", BigInteger), ("sessions", INTEGER)]:
+        columns = {c["name"]: c["type"] for c in inspect(pg_engine).get_columns(table)}
+        assert isinstance(columns["total_tokens"], expected)
+
+
+def test_concurrent_rollup_migrations(pg_db, pg_engine):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.schema_migrations import migrate_database
+
+    _set_rollup_types(pg_engine, "INTEGER", partial=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(migrate_database, [pg_db, pg_db]))
+    assert all(result in ([], ["rollup_counters.bigint"]) for result in results)
+    assert any(results)
+    _assert_rollups_widened(pg_engine)
+    assert migrate_database(pg_db) == []

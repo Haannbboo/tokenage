@@ -39,6 +39,7 @@ from ..utils import (
     normalize_tool_name,
     secs_to_micros,
 )
+from .aggregates import rollup_sum
 from .engine import get_engine
 from .errors import TRANSIENT_DB_ERRORS
 from .model_prices import load_model_price_overrides
@@ -1206,13 +1207,13 @@ def _rollup(
     The one query behind every dashboard summary and chart; rows get the
     derived averages and throughput. Default order is total tokens, desc.
     """
-    total_tokens = func.sum(UsageHourly.total_tokens)
+    total_tokens = rollup_sum(UsageHourly.total_tokens)
     query = (
         select(
             *group_cols,
-            func.sum(UsageHourly.request_count).label("requests"),
+            rollup_sum(UsageHourly.request_count).label("requests"),
             *(
-                func.sum(getattr(UsageHourly, field)).label(field)
+                rollup_sum(getattr(UsageHourly, field)).label(field)
                 for field in ROLLUP_SUM_FIELDS
             ),
         )
@@ -1554,7 +1555,7 @@ def count_usage(
             client_source=client_source,
             device_id=device_id,
         )
-        query = select(func.sum(UsageHourly.request_count)).where(and_(*filters))
+        query = select(rollup_sum(UsageHourly.request_count)).where(and_(*filters))
     with get_engine(db_path).connect() as connection:
         return int(connection.execute(query).scalar_one() or 0)
 

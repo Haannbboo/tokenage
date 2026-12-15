@@ -34,6 +34,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, aliased
 
 from ..utils import secs_to_micros
+from .aggregates import rollup_sum
 from .engine import get_engine
 from .models import (
     SessionRecord,
@@ -726,10 +727,10 @@ def summarize_sessions(
 
     query = select(
         func.count().label("session_count"),
-        func.sum(SessionRecord.total_tokens).label("total_tokens"),
+        rollup_sum(SessionRecord.total_tokens).label("total_tokens"),
         func.sum(SessionRecord.total_cost_usd).label("total_cost_usd"),
         func.avg(SessionRecord.avg_latency_ms).label("avg_latency_ms"),
-        func.sum(SessionRecord.latency_sum_ms).label("latency_sum_ms"),
+        rollup_sum(SessionRecord.latency_sum_ms).label("latency_sum_ms"),
         func.avg(_duration_s_expr()).label("avg_duration_s"),
     )
     if filters:
@@ -789,7 +790,7 @@ def aggregate_session_distribution(
             query = (
                 select(
                     dimension.label("key"),
-                    func.sum(SessionRecord.total_tokens).label("total_tokens"),
+                    rollup_sum(SessionRecord.total_tokens).label("total_tokens"),
                     func.count().label("session_count"),
                     func.sum(SessionRecord.total_cost_usd).label("total_cost_usd"),
                 )
@@ -933,7 +934,7 @@ def aggregate_session_projects(
     """Project lifetime totals from session rows in the overlapping window."""
     conditions = [*_session_filters(filters), SessionRecord.project_name.is_not(None)]
     totals = [
-        func.sum(getattr(SessionRecord, key)).label(key) for key in _PROJECT_TOTALS
+        rollup_sum(getattr(SessionRecord, key)).label(key) for key in _PROJECT_TOTALS
     ]
     agent = func.coalesce(SessionRecord.client_source, "")
     with get_engine(db_path).connect() as connection:
@@ -1034,8 +1035,8 @@ def session_project_detail(
         totals = connection.execute(
             select(
                 func.count().label("session_count"),
-                func.sum(SessionRecord.failed_requests).label("failed_requests"),
-                func.sum(SessionRecord.latency_sum_ms).label("latency_sum_ms"),
+                rollup_sum(SessionRecord.failed_requests).label("failed_requests"),
+                rollup_sum(SessionRecord.latency_sum_ms).label("latency_sum_ms"),
                 func.min(SessionRecord.started).label("first_started"),
             ).where(*conditions)
         ).one()

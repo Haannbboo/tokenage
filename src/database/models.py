@@ -218,31 +218,31 @@ class UsageHourly(Base):
         String, ForeignKey("devices.id", ondelete="SET NULL"), nullable=True, index=True
     )
     request_count: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     prompt_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     completion_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     reasoning_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     cached_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     total_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     tool_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     cache_creation_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     prompt_length: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     input_cost_usd: Mapped[Decimal] = mapped_column(
         Numeric(18, 8), nullable=False, server_default=text("0")
@@ -254,25 +254,25 @@ class UsageHourly(Base):
         Numeric(18, 8), nullable=False, server_default=text("0")
     )
     successful_requests: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     failed_requests: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     latency_sum_ms: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     status_429: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     status_4xx: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     status_5xx: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     status_unknown: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
 
 
@@ -300,34 +300,34 @@ class SessionRecord(Base):
     started: Mapped[int] = mapped_column(BigInteger, nullable=False)
     ended: Mapped[int] = mapped_column(BigInteger, nullable=False)
     request_count: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     successful_requests: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     failed_requests: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     total_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     prompt_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     completion_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     cached_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     cache_creation_tokens: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     total_cost_usd: Mapped[Decimal] = mapped_column(
         Numeric(18, 8), nullable=False, server_default=text("0")
     )
     latency_sum_ms: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
+        BigInteger, nullable=False, server_default=text("0")
     )
     avg_latency_ms: Mapped[float | None] = mapped_column(Numeric(18, 4), nullable=True)
     avg_ttft_ms: Mapped[float | None] = mapped_column(Numeric(18, 4), nullable=True)

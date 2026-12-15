@@ -2178,7 +2178,7 @@ def test_drain_delivery(tmp_path, monkeypatch, capsys, status, retained):
     path = spool_one(tmp_path, monkeypatch, capsys)
     body = path.read_bytes()
 
-    def post(url, **kwargs):
+    def post(self, url, **kwargs):
         assert url == "https://collector.example/otlp/v1/logs"
         assert kwargs["headers"]["x-tokenage-token"] == "fake-ingest"
         assert kwargs["content"] == body
@@ -2186,7 +2186,7 @@ def test_drain_delivery(tmp_path, monkeypatch, capsys, status, retained):
             raise httpx.ConnectError("offline")
         return httpx.Response(status)
 
-    monkeypatch.setattr(otlp_spool.httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", post)
     assert otlp_spool.drain_once() is not retained
     assert path.exists() is retained
 
@@ -2209,11 +2209,11 @@ def test_drain_uses_one_snapshot_of_the_credentials(tmp_path, monkeypatch, capsy
     )
     posted = []
 
-    def post(url, **kwargs):
+    def post(self, url, **kwargs):
         posted.append((url, kwargs["headers"]["x-tokenage-token"], kwargs["content"]))
         return httpx.Response(200)
 
-    monkeypatch.setattr(otlp_spool.httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", post)
     assert otlp_spool.drain_once()
     assert posted == [("https://collector.example/otlp/v1/logs", "fake-ingest", body)]
     assert reads == [1]
@@ -2231,7 +2231,7 @@ def test_spooled_usage_survives_a_long_weekend(tmp_path, monkeypatch, capsys):
     path = spool_one(tmp_path, monkeypatch, capsys)
     age = path.stat().st_mtime - 6 * 86400
     os.utime(path, (age, age))
-    monkeypatch.setattr(otlp_spool.httpx, "post", lambda *a, **kw: httpx.Response(503))
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **kw: httpx.Response(503))
     assert otlp_spool.drain_once() is False and path.exists()
     assert otlp_spool.RETENTION_SECONDS == 7 * 86400
     age -= 2 * 86400
@@ -2249,13 +2249,16 @@ def test_drain_posts_to_the_recorded_collector_oldest_first(
     os.utime(first, (first.stat().st_mtime - 50, first.stat().st_mtime - 50))
     assert spool()
     posted = []
+    clients = []
 
-    def post(url, **kwargs):
+    def post(self, url, **kwargs):
+        clients.append(self)
         posted.append((url, kwargs["content"]))
         return httpx.Response(500 if len(posted) == 2 else 200)
 
-    monkeypatch.setattr(otlp_spool.httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", post)
     assert otlp_spool.drain_once() is False  # The second file asks for backoff.
+    assert clients[0] is clients[1] and clients[0].is_closed
     assert [url for url, _ in posted] == ["https://ingest.example/otlp/v1/logs"] * 2
     assert posted[0][1] != b'{"resourceLogs":[]}' and not first.exists()
     assert len(list(otlp_spool.spool_dir().glob("*.json"))) == 1
@@ -2284,7 +2287,7 @@ def test_drain_reads_only_attempted_files_in_metadata_order(monkeypatch, retry):
         return httpx.Response(503 if retry else 200)
 
     monkeypatch.setattr(otlp_spool, "_read_payload", read_payload)
-    monkeypatch.setattr(otlp_spool.httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", post)
     monkeypatch.setattr(otlp_spool, "BATCH_SIZE", 2)
     assert otlp_spool.drain_once() is (not retry)
     assert actions == (["a", "post"] if retry else ["a", "post", "b", "post"])
@@ -2312,7 +2315,7 @@ def test_drain_drops_expired_and_current_logins_invalid_files(
     expired.write_text('{"resourceLogs":[]}')
     os.utime(expired, (0, 0))
     monkeypatch.setattr(
-        otlp_spool.httpx, "post", lambda *a, **kw: pytest.fail("must not upload")
+        httpx.Client, "post", lambda *a, **kw: pytest.fail("must not upload")
     )
     assert otlp_spool.drain_once()
     assert list(directory.iterdir()) == []

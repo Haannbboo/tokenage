@@ -33,6 +33,9 @@ from protocol.otlp import (
 )
 
 HOST = "127.0.0.1"
+# ponytail: Bound slow uvicorn startup and probes during spool drains separately.
+RELAY_START_TIMEOUT_SECONDS = 30
+RELAY_PROBE_TIMEOUT_SECONDS = 2
 MAX_BODY = 2_000_000
 logger = logging.getLogger(__name__)
 
@@ -148,7 +151,7 @@ def live_port() -> int | None:
             return None
         os.kill(pid, 0)
         # Always use loopback directly, even when HTTP_PROXY is configured.
-        conn = HTTPConnection(HOST, port, timeout=0.5)
+        conn = HTTPConnection(HOST, port, timeout=RELAY_PROBE_TIMEOUT_SECONDS)
         try:
             conn.request("OPTIONS", "/v1/logs")
             return port if conn.getresponse().status == 200 else None
@@ -201,7 +204,7 @@ def start_relay() -> RelayHandle | None:
         )
         thread.start()
         handle = RelayHandle(server, thread)
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + RELAY_START_TIMEOUT_SECONDS
         while not server.started and thread.is_alive() and time.monotonic() < deadline:
             time.sleep(0.02)
         if not server.started:

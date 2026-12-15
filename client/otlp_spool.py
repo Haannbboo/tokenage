@@ -105,38 +105,41 @@ def drain_once() -> bool:
                 candidates.append((modified, path.name, path))
         except OSError:
             path.unlink(missing_ok=True)
+    if not candidates:
+        return True
     remaining = BATCH_SIZE
-    for _, _, path in sorted(candidates):
-        try:
-            body = _read_payload(path)
-        except (OSError, ValueError):
+    with httpx.Client() as client:
+        for _, _, path in sorted(candidates):
+            try:
+                body = _read_payload(path)
+            except (OSError, ValueError):
+                path.unlink(missing_ok=True)
+                continue
+            try:
+                response = client.post(
+                    endpoint,
+                    headers={
+                        "x-tokenage-token": token,
+                        "content-type": "application/json",
+                    },
+                    content=body,
+                    timeout=5.0,
+                )
+            except httpx.HTTPError:
+                return False
+            # Auth, timeouts, rate limits and unavailable service remain retryable.
+            if not (
+                200 <= response.status_code < 300
+                or (
+                    400 <= response.status_code < 500
+                    and response.status_code not in {401, 403, 408, 429}
+                )
+            ):
+                return False
             path.unlink(missing_ok=True)
-            continue
-        try:
-            response = httpx.post(
-                endpoint,
-                headers={
-                    "x-tokenage-token": token,
-                    "content-type": "application/json",
-                },
-                content=body,
-                timeout=5.0,
-            )
-        except httpx.HTTPError:
-            return False
-        # Auth, timeouts, rate limits and unavailable service remain retryable.
-        if not (
-            200 <= response.status_code < 300
-            or (
-                400 <= response.status_code < 500
-                and response.status_code not in {401, 403, 408, 429}
-            )
-        ):
-            return False
-        path.unlink(missing_ok=True)
-        remaining -= 1
-        if remaining == 0:
-            break
+            remaining -= 1
+            if remaining == 0:
+                break
     return True
 
 

@@ -171,6 +171,38 @@ def test_oversized_record_does_not_drop_neighbors(tmp_path, monkeypatch):
     assert _spooled_record_count() == 2
 
 
+def test_relay_start_timeout(tmp_path, monkeypatch):
+    from unittest.mock import Mock, patch
+
+    monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 6, 29.9, 30]
+    monkeypatch.setattr(relay, "time", clock)
+    with (
+        patch.object(socket, "create_server"),
+        patch.object(relay.uvicorn, "Server") as server,
+        patch.object(relay.threading, "Thread"),
+    ):
+        server.return_value.started = False
+        assert relay.start_relay() is None
+        assert clock.sleep.call_count == 2
+        assert server.return_value.should_exit is True
+
+
+def test_live_port_probe_timeout(monkeypatch):
+    import os
+    from unittest.mock import patch
+
+    monkeypatch.setattr(
+        relay, "read_object", lambda path: {"pid": os.getpid(), "port": 19438}
+    )
+    with patch.object(relay, "HTTPConnection") as connection:
+        connection.return_value.getresponse.side_effect = TimeoutError
+        assert relay.live_port() is None
+        connection.assert_called_once_with(relay.HOST, 19438, timeout=2)
+        connection.return_value.close.assert_called_once()
+
+
 def test_retry_preferred_port_and_log_failure(tmp_path, monkeypatch, caplog):
     import errno
 

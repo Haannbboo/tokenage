@@ -415,6 +415,17 @@ def configure(
             config_path.read_text(encoding="utf-8") if config_path.exists() else ""
         )
         try:
+            parsed = tomllib.loads(content)
+            for section, settings in (
+                ("otel", parsed.get("otel")),
+                ("otel.exporter.otlp-http", _http_exporter(parsed)),
+            ):
+                if isinstance(settings, dict) and settings.get("enabled") is False:
+                    print(
+                        f"{agent.label}: remove {section}.enabled or set it to true in {config_path}",
+                        file=sys.stderr,
+                    )
+                    return SKIPPED
             new_content = update_existing_otel_config(
                 content, logs_endpoint, token, report=report_base_url(), agent=agent
             )

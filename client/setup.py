@@ -500,6 +500,8 @@ def finish_login_relay(wired: list[str], server: str) -> None:
     if pending and (relay := _available_relay(start_service=False)):
         with wiring_lock():
             for name in pending:
+                if name in CODEX_AGENTS and codex_direct_marker(name).exists():
+                    continue
                 if AGENT_MODULES[name].reconcile_endpoint(
                     agent_targets()[name], server, relay, None
                 ):

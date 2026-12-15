@@ -19,7 +19,7 @@ from unittest import mock
 
 import pytest
 
-from client.agents import claude, codex, kilo, opencode, traex
+from client.agents import DONE, SKIPPED, claude, codex, kilo, opencode, traex
 
 ENDPOINT = "https://api.example.com:4005/v1/logs"
 AGENTS = {
@@ -142,6 +142,25 @@ def test_codex_missing_config_dir_announces_the_skip(tmp_path):
     assert result.returncode == 2, result.stderr
     assert "skipping" in result.stderr
     assert not config.exists()
+
+
+@pytest.mark.parametrize("agent", ["codex", "traex"])
+@pytest.mark.parametrize("section", ["otel", "otel.exporter.otlp-http"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_codex_format_telemetry_flag(tmp_path, agent, section, enabled):
+    config = tmp_path / "config.toml"
+    content = f"[{section}]\nenabled = {str(enabled).lower()}\n"
+    config.write_text(content)
+    result = _run(agent, [str(config), ENDPOINT])
+    if enabled:
+        assert result.returncode == DONE
+        assert ENDPOINT in config.read_text()
+    else:
+        assert result.returncode == SKIPPED
+        assert config.read_text() == content
+        assert result.stderr.splitlines() == [
+            f"{AGENTS[agent].LABEL}: remove {section}.enabled or set it to true in {config}"
+        ]
 
 
 @pytest.mark.parametrize("agent", ["codex", "traex"])

@@ -64,7 +64,7 @@ export function EmptyGuide({ verificationResult, onViewLogs, onDone }: {
         <div className="empty-guide-label">{t('2 · Use an agent as usual')}</div>
         <div className="empty-guide-agents">
           {AGENTS.map(command => (
-            <span key={command} className="empty-guide-agent">{getSourceIcon(command)}{getAgentDisplayName(command)} <code>{command}</code></span>
+            <span key={command} className="empty-guide-agent">{getSourceIcon(command)}{getAgentDisplayName(command)}{command !== 'traex' && <> <code>{command}</code></>}</span>
           ))}
         </div>
         <p className="empty-guide-hint">{t('No wrapper needed. Every request is tracked in the background.')}</p>

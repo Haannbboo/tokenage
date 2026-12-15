@@ -1001,6 +1001,26 @@ def test_setup_opts_in_during_outage(machine, trae_config, monkeypatch):
     assert not setup.relay_opt_in("claude").exists()
 
 
+@pytest.mark.parametrize("name", ["codex", "traex"])
+def test_finish_login_respects_direct_setup_during_relay_wait(
+    machine, trae_config, monkeypatch, name
+):
+    _record_relay()
+    target = Path(setup.agent_targets()[name])
+    setup.AGENT_MODULES[name].configure(target, ENDPOINT, "secret")
+    direct = target.read_text()
+
+    def available_relay(*, start_service):
+        setup.codex_direct_marker(name).touch()
+        return paths.relay_endpoint()
+
+    monkeypatch.setattr(setup, "_available_relay", available_relay)
+    setup.finish_login_relay([name], ENDPOINT)
+    assert setup.codex_direct_marker(name).exists()
+    assert target.read_text() == direct
+    assert not setup.relay_opt_in(name).exists()
+
+
 def test_finish_login_marks_only_confirmed_relay(machine, trae_config, monkeypatch):
     _record_relay()
     relay = paths.relay_endpoint()

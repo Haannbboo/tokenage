@@ -15,6 +15,11 @@ def test_normalize_model_name():
         "vendor/model:batch": "vendor/model:batch",
         "claude-sonnet-4-5-20250929": "claude-sonnet-4-5-20250929",
         "openrouter/vendor/custom-model": "openrouter/vendor/custom-model",
+        "gpt-5.6-sol__max__dev": "gpt-5.6-sol",
+        " DeepSeek-V4.1-Flash__MAX ": "deepseek-v4.1-flash",
+        "some_model_name": "some_model_name",
+        "__MAX": "__max",
+        " Space-Bunny-Free__Max ": "stealth/space-bunny-alpha",
         "": "",
         " \t\n": "",
     }

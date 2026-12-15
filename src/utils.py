@@ -9,10 +9,11 @@ _MODEL_NAME_ALIASES = {
 def normalize_model_name(model_name: str) -> str:
     """Normalize casing/whitespace and resolve confirmed model aliases.
 
-    Unknown names keep their provider prefixes, versions, and variant suffixes.
+    Unknown names keep provider prefixes/versions; "__variant" suffixes are stripped.
     """
     name = model_name.strip().lower()
-    return _MODEL_NAME_ALIASES.get(name, name)
+    stripped = name.split("__", 1)[0] or name
+    return _MODEL_NAME_ALIASES.get(stripped, stripped)
 
 
 def normalize_provider_name(provider_name: str) -> str:

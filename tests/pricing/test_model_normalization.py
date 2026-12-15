@@ -80,6 +80,15 @@ def test_unmapped_free_name_has_no_cost():
     )["total_cost_usd"] == Decimal("0")
 
 
+def test_variant_suffix_prices_like_base_name():
+    from src.pricing.costs import resolve_cost_match
+    from src.pricing.models import ModelCost
+
+    costs = {"deepseek-v4.1-flash": ModelCost(input=1, output=2, cache_read=0)}
+    match = resolve_cost_match("deepseek-v4.1-flash__max", costs)
+    assert match is not None and match.key == "deepseek-v4.1-flash"
+
+
 def test_snapshot_enrichment_resolves_alias(fresh_db):
     from src.pricing.models import ModelCost
     from src.pricing.snapshots import enrich_rows, ensure_price_snapshot

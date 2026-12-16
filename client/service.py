@@ -40,6 +40,7 @@ from client.paths import (
 )
 from client.setup import (
     AGENT_MODULES,
+    CODEX_AGENTS,
     NATIVE_AGENTS,
     agent_path,
     agent_targets,
@@ -57,7 +58,7 @@ CHECK_INTERVAL_SECONDS = 60.0
 REPORT_TIMEOUT_SECONDS = 10.0
 PROXY_WAIT_SECONDS = 10.0
 # Agents whose provider lives in their own settings (the hooks resolve theirs).
-PROVIDER_CARRIERS = ("claude", "codex", "opencode", "kilo")
+PROVIDER_CARRIERS = (*NATIVE_AGENTS, "opencode", "kilo")
 
 UNIT_NAME = "tokenage-client.service"
 LAUNCHD_LABEL = "ai.tokenage.client"
@@ -482,7 +483,7 @@ def _reconcile_relay(*, stopping: bool = False) -> None:
         try:
             with wiring_lock():
                 local = port is not None and not (
-                    name == "codex" and codex_direct_marker().exists()
+                    name in CODEX_AGENTS and codex_direct_marker(name).exists()
                 )
                 # Direct endpoints are eligible only after setup/login opted in.
                 AGENT_MODULES[name].reconcile_endpoint(

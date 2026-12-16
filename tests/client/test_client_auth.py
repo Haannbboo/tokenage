@@ -1003,7 +1003,7 @@ def test_login_wires_only_the_agents_picked(monkeypatch, capsys, tty, keys, expe
     ):
         pipe.send_text(keys)
         code, _, _ = _run_login(
-            monkeypatch, inputs=["code"], agents=["codex", "claude"]
+            monkeypatch, inputs=["code"], agents=["codex", "claude", "trae"]
         )
     assert code == 0
     assert wired == [expected]

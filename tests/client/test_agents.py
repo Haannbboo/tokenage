@@ -19,10 +19,16 @@ from unittest import mock
 
 import pytest
 
-from client.agents import claude, codex, kilo, opencode
+from client.agents import DONE, SKIPPED, claude, codex, kilo, opencode, traex
 
 ENDPOINT = "https://api.example.com:4005/v1/logs"
-AGENTS = {"claude": claude, "codex": codex, "opencode": opencode, "kilo": kilo}
+AGENTS = {
+    "claude": claude,
+    "codex": codex,
+    "traex": traex,
+    "opencode": opencode,
+    "kilo": kilo,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -138,6 +144,26 @@ def test_codex_missing_config_dir_announces_the_skip(tmp_path):
     assert not config.exists()
 
 
+@pytest.mark.parametrize("agent", ["codex", "traex"])
+@pytest.mark.parametrize("section", ["otel", "otel.exporter.otlp-http"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_codex_format_telemetry_flag(tmp_path, agent, section, enabled):
+    config = tmp_path / "config.toml"
+    content = f"[{section}]\nenabled = {str(enabled).lower()}\n"
+    config.write_text(content)
+    result = _run(agent, [str(config), ENDPOINT])
+    if enabled:
+        assert result.returncode == DONE
+        assert ENDPOINT in config.read_text()
+    else:
+        assert result.returncode == SKIPPED
+        assert config.read_text() == content
+        assert result.stderr.splitlines() == [
+            f"{AGENTS[agent].LABEL}: remove {section}.enabled or set it to true in {config}"
+        ]
+
+
+@pytest.mark.parametrize("agent", ["codex", "traex"])
 @pytest.mark.parametrize("token", ["", "ingest-secret"])
 @pytest.mark.parametrize(
     "table",
@@ -148,7 +174,7 @@ def test_codex_missing_config_dir_announces_the_skip(tmp_path):
         """'otel'."exporter".'otlp-http'""",
     ],
 )
-def test_codex_configure_preserves_nested_headers(tmp_path, token, table):
+def test_codex_configure_preserves_nested_headers(tmp_path, token, table, agent):
     config = tmp_path / "config.toml"
     config.write_text(f"""model = "test"
 [ "otel" ]
@@ -171,10 +197,12 @@ endpoint = "https://traces.example"
         http["headers"]["x-tokenage-token"] = token
     else:
         http["headers"].pop("x-tokenage-token")
-    http["headers"]["x-tokenage-provider"] = "openai"
+    http["headers"]["x-tokenage-provider"] = "openai" if agent == "codex" else "traex"
+    if agent == "traex":
+        http["headers"]["x-tokenage-source"] = "traex"
 
     result = _run(
-        "codex",
+        agent,
         [str(config), ENDPOINT, token],
         tmp_path,
     )
@@ -184,10 +212,37 @@ endpoint = "https://traces.example"
         k: v for k, v in tomllib.loads(config.read_text()).items() if k != "hooks"
     } == expected
 
-    result = _run("codex", [str(config), "--disable", ENDPOINT], tmp_path)
+    result = _run(agent, [str(config), "--disable", ENDPOINT], tmp_path)
     assert result.returncode == 0, result.stderr
     expected["otel"]["exporter"] = "none"
     assert tomllib.loads(config.read_text()) == expected
+
+
+@pytest.mark.parametrize("agent", ["codex", "traex"])
+@pytest.mark.parametrize(
+    "operation", ["configure", "reconcile_endpoint", "refresh_provider"]
+)
+def test_codex_repairs_stale_source(tmp_path, agent, operation):
+    module = AGENTS[agent]
+    target = tmp_path / "config.toml"
+    target.write_text(f"""[otel.exporter.otlp-http]
+endpoint = "{ENDPOINT}"
+protocol = "json"
+[otel.exporter.otlp-http.headers]
+x-tokenage-provider = "{"openai" if agent == "codex" else "traex"}"
+x-tokenage-source = "stale"
+""")
+    if operation == "configure":
+        assert module.configure(str(target), ENDPOINT, None) == 0
+    elif operation == "reconcile_endpoint":
+        assert module.reconcile_endpoint(str(target), ENDPOINT, ENDPOINT, None)
+    else:
+        assert module.refresh_provider(target, ENDPOINT)
+    headers = tomllib.loads(target.read_text())["otel"]["exporter"]["otlp-http"][
+        "headers"
+    ]
+    assert headers.get("x-tokenage-source") == ("traex" if agent == "traex" else None)
+    assert not module.refresh_provider(target, ENDPOINT)
 
 
 def test_codex_configure_without_final_newline_preserves_options(tmp_path):

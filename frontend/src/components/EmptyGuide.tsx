@@ -1,12 +1,12 @@
 import { CopyButton } from './CopyButton'
 import { useVersion } from '../hooks/useVersion'
 import { t } from '../i18n'
-import { formatCost, formatLatency, formatNumber, getAgentDisplayName, value } from '../utils'
+import { formatCost, formatLatency, formatNumber, getAgentDisplayName, getSourceIcon, value } from '../utils'
 import type { UsageRow } from '../types'
 
 const GITHUB_INSTALL = 'curl -fsSL https://raw.githubusercontent.com/Haannbboo/tokenage/main/install.sh | sh'
 const DOCKER_README = 'https://github.com/Haannbboo/tokenage/blob/main/docker/README.md'
-const AGENTS = ['claude', 'codex', 'opencode', 'kilo', 'agy', 'mcode']
+const AGENTS = ['claude', 'codex', 'traex', 'opencode', 'kilo', 'agy', 'mcode']
 
 function parseServerUrl(serverUrl: string) {
   try {
@@ -64,7 +64,7 @@ export function EmptyGuide({ verificationResult, onViewLogs, onDone }: {
         <div className="empty-guide-label">{t('2 · Use an agent as usual')}</div>
         <div className="empty-guide-agents">
           {AGENTS.map(command => (
-            <span key={command} className="empty-guide-agent">{getAgentDisplayName(command)} <code>{command}</code></span>
+            <span key={command} className="empty-guide-agent">{getSourceIcon(command)}{getAgentDisplayName(command)}{command !== 'traex' && <> <code>{command}</code></>}</span>
           ))}
         </div>
         <p className="empty-guide-hint">{t('No wrapper needed. Every request is tracked in the background.')}</p>

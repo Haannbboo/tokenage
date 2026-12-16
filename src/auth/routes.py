@@ -381,7 +381,11 @@ async def auth_google_login(request: Request):
     redirect_uri = _google_redirect_uri()
     origin = _request_frontend_origin(request)
     try:
-        url = await auth_google.build_authorize_url(redirect_uri, state, nonce)
+        # Always show Google's account chooser so signing out and back in
+        # can pick a different account.
+        url = await auth_google.build_authorize_url(
+            redirect_uri, state, nonce, prompt="select_account"
+        )
     except auth_google.OAuthFlowError:
         logger.exception("Failed to build Google authorize URL")
         raise HTTPException(status_code=503, detail="google oauth not configured")

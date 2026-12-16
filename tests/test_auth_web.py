@@ -98,9 +98,8 @@ def _start_login(api_module, monkeypatch, client):
     location = response.headers["location"]
     assert location.startswith("https://accounts.google.com/o/oauth2/v2/auth")
     query = parse_qs(urlparse(location).query)
-    # Web login sends no prompt (only the CLI Google flow asks for
-    # prompt=select_account).
-    assert "prompt" not in query
+    # Web login always shows the Google account chooser.
+    assert query["prompt"] == ["select_account"]
     return query["state"][0]
 
 

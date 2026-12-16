@@ -76,14 +76,12 @@ MCODE_SERVICE_NAMES = {"mcode"}
 # request's own duration. response.completed turns whichever is present into a
 # per-request latency.
 codex_state = SharedMapping("otlp:codex")
-# Codex's own provider_name from codex.conversation_starts, per conversation:
-# the cross-check for a stale x-tokenage-provider header.
-# ponytail: a fixed 6 h TTL, capped; a longer conversation, or one evicted by
-# the cap, loses the cross-check (the header is trusted). Refresh on
-# response.completed if that matters.
-_codex_provider_names = SharedMapping(
-    "otlp:codex-provider-name", ttl=6 * 3600, cap=100_000
-)
+# codex.conversation_starts supplies a provider_name to cross-check a stale
+# x-tokenage-provider header and a fallback effort for Codex-family clients.
+# ponytail: eviction at 7 days or the cap loses both the cross-check (the header
+# is trusted) and the effort fallback. If sessions outlive the TTL, refresh
+# on response.completed.
+_codex_starts = SharedMapping("otlp:codex-start", ttl=7 * 86400, cap=100_000)
 
 # Tool-name buffers: keyed by correlation ID, values are lists of {tool_name, tool_use_id, ts}
 _claude_tool_buffer = SharedMapping("otlp:claude-tools")
@@ -1041,6 +1039,9 @@ def _extract_codex_fields(
     source = _codex_source(attrs)
     model = _attr(attrs, "model") or f"{source}-unknown"
 
+    start = _codex_starts.get(state_key, {}) if state_key else {}
+    effort = _attr(attrs, "model_reasoning_effort")
+
     # Pop buffered tool calls for this conversation.id
     conv_id = _attr(attrs, "conversation.id")
     tool_info: list[dict] = []
@@ -1053,7 +1054,7 @@ def _extract_codex_fields(
         **_provider_fields(
             source,
             attrs,
-            provider_name=_codex_provider_names.get(state_key) if state_key else None,
+            provider_name=start.get("provider_name"),
         ),
         "model": model,
         "client_source": source,
@@ -1073,8 +1074,10 @@ def _extract_codex_fields(
         "ttft_ms": ttft_ms,
         "cache_creation_tokens": None,
         "status": status,
-        # Absent on the startup prewarm response: NULL, not "default".
-        "effort": normalize_effort(_attr(attrs, "model_reasoning_effort")),
+        # Codex's startup prewarm also runs under the session's configured effort.
+        "effort": normalize_effort(effort)
+        if effort is not None
+        else start.get("effort"),
         "user_id": user_id,
         "_tool_info": tool_info,
     }
@@ -1363,8 +1366,16 @@ def _parse_log_record(
     ):
         conv_id = _attr(attrs, "conversation.id")
         provider_name = _attr(attrs, CODEX_PROVIDER_NAME)
-        if conv_id and isinstance(provider_name, str):
-            _codex_provider_names[scoped_id(conv_id, user_id)] = provider_name
+        if conv_id:
+            key = scoped_id(conv_id, user_id)
+            start = _codex_starts.get(key, {})
+            if not isinstance(provider_name, str):
+                provider_name = start.get("provider_name")
+            effort = normalize_effort(_attr(attrs, "reasoning_effort"))
+            if effort is None:
+                effort = start.get("effort")
+            if provider_name is not None or effort is not None:
+                _codex_starts[key] = {"provider_name": provider_name, "effort": effort}
     elif (
         event_name == "codex.websocket_request" and service_name in CODEX_SERVICE_NAMES
     ):

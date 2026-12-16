@@ -46,14 +46,16 @@ def codex_record(conversation="conv-1", **attributes):
     }
 
 
-def codex_start(provider_name, conversation="conv-1"):
+def codex_start(provider_name=None, conversation="conv-1", **attributes):
+    if provider_name is not None:
+        attributes["provider_name"] = provider_name
     return {
         "timeUnixNano": TS,
         "attributes": _attrs(
             {
                 "event.name": "codex.conversation_starts",
                 "conversation.id": conversation,
-                "provider_name": provider_name,
+                **attributes,
             }
         ),
     }
@@ -420,6 +422,68 @@ def test_codex_cross_check(
         headers=headers,
     )
     assert stored(fresh_db) == [expected]
+
+
+def test_codex_prewarm_uses_session_effort(otlp_module, fresh_db):
+    from src.database.models import Usage
+
+    post(
+        _authed_client(otlp_module, fresh_db),
+        "codex_cli_rs",
+        codex_start("OpenAI", reasoning_effort="medium"),
+        codex_record(),
+    )
+    with Session(fresh_db.database_module.get_engine()) as db:
+        assert db.scalars(select(Usage.effort)).one() == "medium"
+
+
+@pytest.mark.parametrize(
+    "resume,expected", [({}, "high"), ({"reasoning_effort": "low"}, "low")]
+)
+def test_codex_repeated_start_preserves_provider_and_effort(
+    otlp_module, fresh_db, resume, expected
+):
+    from src.database.models import Usage
+
+    post(
+        _authed_client(otlp_module, fresh_db),
+        "codex_cli_rs",
+        codex_start("P", reasoning_effort="high"),
+        codex_start(**resume),
+        codex_record(),
+        headers={"x-tokenage-provider": "openai"},
+    )
+    with Session(fresh_db.database_module.get_engine()) as db:
+        assert db.execute(select(Usage.provider, Usage.effort)).one() == (
+            "custom",
+            expected,
+        )
+
+
+@pytest.mark.parametrize(
+    "completion,expected",
+    [
+        ({}, "high"),
+        ({"model_reasoning_effort": "low"}, "low"),
+        ({"model_reasoning_effort": "unknown"}, None),
+    ],
+)
+def test_codex_start_effort(otlp_module, fresh_db, completion, expected):
+    from src.database.models import Usage
+
+    post(
+        _authed_client(otlp_module, fresh_db),
+        "codex_cli_rs",
+        codex_start("OpenAI", reasoning_effort=" HIGH "),
+        codex_record(**completion),
+        codex_record(conversation="without-start"),
+        headers={"x-tokenage-source": "traex"},
+    )
+    with Session(fresh_db.database_module.get_engine()) as db:
+        assert {row.session_id: row.effort for row in db.scalars(select(Usage))} == {
+            "conv-1": expected,
+            "without-start": None,
+        }
 
 
 @pytest.mark.parametrize(

@@ -76,7 +76,11 @@ def _export_batch(
                     rejected += 1
                     continue
                 remaining -= 1
-                accepted.append(record)
+                clean = sanitize_record(record)
+                if clean is None:
+                    rejected += 1
+                    continue
+                accepted.append(clean)
             resource = {
                 "attributes": [
                     {"key": key, "value": {"stringValue": value}}
@@ -87,9 +91,7 @@ def _export_batch(
                     if isinstance(value, str) and value
                 ]
             }
-            for batch in batched(
-                map(sanitize_record, accepted), spool.OTLP_MAX_RECORDS
-            ):
+            for batch in batched(accepted, spool.OTLP_MAX_RECORDS):
                 rejected += _encode(resource, batch, files)
     except (
         ValueError,

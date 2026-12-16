@@ -2736,12 +2736,47 @@ def test_allowlist_drops_unused_events(otlp_module, service, name, kind):
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
-def test_nonfinite_attributes_are_dropped(otlp_module, value):
-    attrs = _attrs({"event.name": "api_request", "duration_ms": 1})
-    bad = [
-        {"key": "model", "value": {kind: value}}
-        for kind in ("doubleValue", "intValue", "stringValue", "boolValue")
+def test_nonfinite_attributes_reject_record(otlp_module, value):
+    from protocol.otlp import sanitize_record
+
+    for kind in ("doubleValue", "intValue", "stringValue", "boolValue"):
+        attr = {"key": "model", "value": {kind: value}}
+        assert otlp_module._queue_record({"attributes": [attr]}, "claude-code") is None
+        # A non-finite value in an attribute tokenage drops anyway keeps the record.
+        model = {"key": "model", "value": {"stringValue": "m"}}
+        unused = {"key": "unused", "value": {kind: value}}
+        clean = sanitize_record({"attributes": [model, unused]})
+        assert clean is not None and clean["attributes"] == [model]
+
+
+def test_codex_nan_count_rejects_only_bad_completion(
+    otlp_module, monkeypatch, fresh_db
+):
+    queued = []
+    monkeypatch.setattr(
+        otlp_module, "publish", lambda user, batch: queued.extend(batch)
+    )
+    body = _minimal_otlp_body("codex_cli_rs")
+    attrs = _attrs(
+        {"event.name": "codex.sse_event", "event.kind": "response.completed"}
+    )
+    records = [
+        {
+            "attributes": [
+                *attrs,
+                {"key": "input_token_count", "value": {"doubleValue": count}},
+            ]
+        }
+        for count in (1, float("nan"), 3)
     ]
-    clean = otlp_module._queue_record({"attributes": attrs + bad}, "claude-code")
-    assert clean["attributes"] == attrs
-    json.dumps(clean, allow_nan=False)
+    body["resourceLogs"][0]["scopeLogs"][0]["logRecords"] = records
+    response = _authed_client(otlp_module, fresh_db).post(
+        "/v1/logs",
+        content=json.dumps(body),
+        headers={"content-type": "application/json"},
+    )
+    assert response.json() == {"partialSuccess": {"rejectedLogRecords": 1}}
+    assert [item["record"][0]["attributes"] for item in queued] == [
+        records[0]["attributes"],
+        records[2]["attributes"],
+    ]

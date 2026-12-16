@@ -168,7 +168,14 @@ def test_mcode_queue_keeps_only_valid_usage_metadata(otlp_module):
 
 
 @pytest.mark.parametrize(
-    "value", [{"intValue": "abc"}, {"intValue": "-1"}, {"stringValue": "5"}, {}]
+    "value",
+    [
+        {"intValue": "abc"},
+        {"intValue": "-1"},
+        {"stringValue": "5"},
+        {},
+        {"doubleValue": float("inf")},
+    ],
 )
 def test_mcode_a_malformed_token_count_drops_the_completion(
     otlp_module, fresh_db, value
@@ -182,7 +189,13 @@ def test_mcode_a_malformed_token_count_drops_the_completion(
     ]  # The completion comes after its tool.
     count["value"] = value
     client = _authed_client(otlp_module, fresh_db)
-    assert client.post("/v1/logs", json=payload).status_code == 200
+    response = client.post(
+        "/v1/logs",
+        content=json.dumps(payload),
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"partialSuccess": {"rejectedLogRecords": 1}}
     drain()
     with Session(fresh_db.database_module.get_engine()) as db:
         assert db.scalars(select(Usage)).all() == []

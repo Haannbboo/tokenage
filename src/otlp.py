@@ -1463,7 +1463,7 @@ async def _read_capped_json(request: Request) -> dict:
 def _queue_record(record: dict, service_name: str) -> dict | None:
     """Sanitize an accepted event and drop malformed mcode counts."""
     clean = sanitize_record(record)
-    if (
+    if clean is None or (
         service_name not in AGY_SERVICE_NAMES
         and service_name not in MCODE_SERVICE_NAMES
     ):
@@ -1526,7 +1526,7 @@ async def receive_logs(request: Request):
         "max_records_per_request", DEFAULT_MAX_RECORDS_PER_REQUEST
     )
     queued = []
-    accepted = rejected = 0
+    accepted = over_limit = malformed = 0
     try:
         for record, service, session in _iter_log_records(
             body, codex_header_attributes(request.headers)
@@ -1534,18 +1534,20 @@ async def receive_logs(request: Request):
             if not accepts_record(service, record):
                 continue
             if accepted >= max_records:
-                rejected += 1
+                over_limit += 1
                 continue
             accepted += 1
             clean = _queue_record(record, service)
-            if clean is not None:
-                queued.append(
-                    {
-                        "kind": "otlp",
-                        "device_id": device_id,
-                        "record": (clean, service, session),
-                    }
-                )
+            if clean is None:
+                malformed += 1
+                continue
+            queued.append(
+                {
+                    "kind": "otlp",
+                    "device_id": device_id,
+                    "record": (clean, service, session),
+                }
+            )
     except (
         ValueError,
         TypeError,
@@ -1558,20 +1560,19 @@ async def receive_logs(request: Request):
 
     if queued:
         await asyncio.to_thread(publish, user_id, queued)
-    if rejected:
+    if over_limit:
         log.warning(
             "Rejected %d OTLP records past otlp.max_records_per_request=%d",
-            rejected,
+            over_limit,
             max_records,
         )
-        # OTLP partial success: still 200 so the exporter does not retry the same
-        # oversized batch forever, but the dropped count is reported, not hidden.
-        return {
-            "partialSuccess": {
-                "rejectedLogRecords": rejected,
-                "errorMessage": "record count exceeds otlp.max_records_per_request",
-            }
-        }
+    if over_limit or malformed:
+        partial: dict = {"rejectedLogRecords": over_limit + malformed}
+        if over_limit:
+            partial["errorMessage"] = (
+                "record count exceeds otlp.max_records_per_request"
+            )
+        return {"partialSuccess": partial}
     return {}
 
 

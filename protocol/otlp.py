@@ -162,22 +162,25 @@ def _timestamp(value: object) -> int | str:
     return "0"
 
 
-def sanitize_record(record: dict) -> dict:
-    """Keep only scalar usage metadata and validated provider fields."""
+def sanitize_record(record: dict) -> dict | None:
+    """Keep allowlisted scalar metadata; a non-finite kept value rejects the record
+    so a malformed count is never stored as missing."""
     attributes = []
     private_host = False
     for attr in record.get("attributes", []):
         if attr.get("key") not in _QUEUE_ATTRIBUTES:
             continue
         raw_value = attr.get("value", {})
+        if isinstance(raw_value, dict) and any(
+            isinstance(v, float) and not math.isfinite(v) for v in raw_value.values()
+        ):
+            return None
         value = {
             kind: raw_value[kind]
             for kind in ("stringValue", "intValue", "doubleValue", "boolValue")
             if kind in raw_value
             and isinstance(raw_value[kind], (str, int, float, bool))
         }
-        if any(isinstance(v, float) and not math.isfinite(v) for v in value.values()):
-            continue
         if attr["key"] in _EFFORT_ATTRIBUTES:
             level = normalize_effort(value.get("stringValue"))
             if level is None or len(value) != 1:

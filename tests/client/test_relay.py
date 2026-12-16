@@ -277,7 +277,6 @@ def test_unused_events_are_accepted_without_spooling_or_using_limit(
     client = TestClient(relay.create_app(), base_url="http://localhost:19437")
     records = [{}, _record(event="codex.tool_result"), _record(event="unused")]
     valid = _record(
-        {"key": "duration_ms", "value": {"doubleValue": float("inf")}},
         {"key": "effort", "value": {"stringValue": "custom"}},
     )
     valid.update(timeUnixNano=float("nan"), observedTimeUnixNano=float("inf"))
@@ -296,3 +295,31 @@ def test_unused_events_are_accepted_without_spooling_or_using_limit(
     ][0]
     assert saved["attributes"] == _record()["attributes"]
     assert saved["timeUnixNano"] == saved["observedTimeUnixNano"] == "0"
+
+
+def test_mcode_nonfinite_count_rejects_only_completion_then_accepts_resend(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
+    monkeypatch.setattr(agy_hooks, "binding", lambda: "bound")
+    client = TestClient(relay.create_app(), base_url="http://localhost:19437")
+    count = {"key": "input_tokens", "value": {"doubleValue": float("inf")}}
+    completion = _record(
+        count,
+        {"key": "output_tokens", "value": {"intValue": 4}},
+        event="mcode.message_completed",
+    )
+    group = _group(_record(event="mcode.tool_decision"), completion)
+    group["resource"]["attributes"][0]["value"]["stringValue"] = "mcode"
+    batch = {"resourceLogs": [group]}
+    response = client.post(
+        "/v1/logs",
+        content=json.dumps(batch),
+        headers={"content-type": "application/json"},
+    )
+    assert response.json() == {"partialSuccess": {"rejectedLogRecords": 1}}
+    assert _spooled_record_count() == 1
+    count["value"] = {"intValue": 101}
+    group["scopeLogs"][0]["logRecords"] = [completion]
+    assert client.post("/v1/logs", json=batch).json() == {}
+    assert _spooled_record_count() == 2

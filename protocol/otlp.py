@@ -55,6 +55,7 @@ _QUEUE_ATTRIBUTES = frozenset(
         "prompt_length",
         "provider",
         CODEX_PROVIDER_NAME,
+        "reasoning_effort",
         "reasoning_token_count",
         "request_id",
         "session.id",

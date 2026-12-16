@@ -51,7 +51,7 @@ def test_extractors_read_effort(otlp_module):
         user_id="u",
     )
     assert codex["effort"] == "minimal"
-    # The startup prewarm response carries tokens but no effort.
+    # With no conversation start cached, a completion without effort stays NULL.
     prewarm = otlp_module._extract_codex_fields(
         {}, _attrs(codex_attrs), "codex_cli_rs", user_id="u"
     )
@@ -74,7 +74,7 @@ def test_opencode_variant_becomes_effort(otlp_module, client_source, variant, ex
 
 
 def test_effort_attributes_cross_the_queue(otlp_module):
-    keys = ("effort", "model_reasoning_effort", "variant")
+    keys = ("effort", "model_reasoning_effort", "reasoning_effort", "variant")
     record = otlp_module._queue_record(
         {"attributes": _attrs({key: "high" for key in (*keys, "speed")})}
     )

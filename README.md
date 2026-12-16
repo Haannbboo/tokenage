@@ -91,11 +91,11 @@ Dashboard: https://app.tokenage.dev/
 | Tool calls and duration | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Failed requests | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ |
 | Real-time updates | ✅ | ✅ | ✅ | ✅ | After each turn | During the turn (best-effort), rest after each turn |
-| **🔒 Prompts, responses, transcripts, code** | | | **Never leave your machine** | | | |
+| **🔒 Prompts, responses, transcripts, code** | | | **Not stored by tokenage** | | | |
 
 <sub>➖ The agent doesn't report it. Captured through each agent's built-in OpenTelemetry export (Claude Code, Codex, Trae CLI) or the tokenage plugin (OpenCode, Kilo, Antigravity, MiniMax Code); `tokenage login` sets it up.</sub>
 
-<sub>🔒 Holds as long as the agents' own content logging stays off, which is their default and what `tokenage login` expects. If you've turned any of it on yourself (in Claude Code, for example, `OTEL_LOG_USER_PROMPTS`, `OTEL_LOG_TOOL_DETAILS`, `OTEL_LOG_RAW_API_BODIES` or response logging; in Codex and Trae CLI, `log_user_prompt`), the agent also sends that content: prompts, responses, tool arguments or request bodies. tokenage keeps only usage fields and drops the rest on arrival, but turn those settings off to keep that content on your machine.</sub>
+<sub>🔒 Claude Code, Codex and Trae CLI can include content such as tool arguments and results in OTLP logs. The local relay strips content on your machine. For direct exports, the server strips it on arrival and never stores it. Agents may export directly if the relay was off during setup, the client service is stopped, or you use an older client. Codex and Trae CLI may also export directly behind an HTTP proxy.</sub>
 
 <sub>🌐 Each request also carries its provider and, when you point an agent at a public custom API endpoint and host reporting is on, that endpoint's host (for example `openrouter.ai`), so the dashboard can tell gateways apart. Never its path, keys or credentials, and never an IP address or a local or private name as a host, nor an IP address or private-suffix name as a declared provider name — those show as `local`. `report_base_url: false` in `~/.tokenage/client.yaml` sends no host at all; it controls only the host, never a provider name you declared in OpenCode, Codex or Trae CLI. The change reaches every agent's new sessions; a Claude Code, Codex, Trae CLI, OpenCode or Kilo session that is already running keeps its setting until it is restarted.</sub>
 
@@ -103,11 +103,11 @@ Dashboard: https://app.tokenage.dev/
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.svg">
-  <img src="docs/assets/how-it-works-light.svg" alt="Your agents send usage numbers only (tokens, cost, timing, tools) to tokenage, on your server or app.tokenage.dev, and your dashboard updates within seconds. Prompts, responses, transcripts and code stay on your machine.">
+  <img src="docs/assets/how-it-works-light.svg" alt="Agents report usage to tokenage. The local relay strips content on your machine. For direct exports, the server strips content on arrival. Content is never stored. Your dashboard updates within seconds.">
 </picture>
 
-1. **Your agents report usage.** `tokenage login` turns on each agent's usage reporting. Content logging stays off.
-2. **Only numbers travel.** Tokens, cost, timing and tool names go to your tokenage server. Prompts, responses and code don't.
+1. **Your agents report usage.** `tokenage login` enables reporting for tokens, cost, timing and tool names.
+2. **Content is never stored.** The local relay strips it on your machine. If an agent exports directly, the server strips it on arrival.
 3. **The dashboard updates live.** Each request shows up within seconds, by session, project, model and device.
 
 ## Self-host

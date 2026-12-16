@@ -465,7 +465,7 @@ def test_codex_repeated_start_preserves_provider_and_effort(
     [
         ({}, "high"),
         ({"model_reasoning_effort": "low"}, "low"),
-        ({"model_reasoning_effort": "unknown"}, None),
+        ({"model_reasoning_effort": "unknown"}, "high"),  # Invalid levels are absent.
     ],
 )
 def test_codex_start_effort(otlp_module, fresh_db, completion, expected):
@@ -498,7 +498,7 @@ def test_codex_start_effort(otlp_module, fresh_db, completion, expected):
 )
 def test_queue_keeps_only_well_typed_provider_name(otlp_module, value, kept):
     record = {"attributes": [{"key": "provider_name", "value": value}]}
-    assert bool(otlp_module._queue_record(record)["attributes"]) is kept
+    assert bool(otlp_module.sanitize_record(record)["attributes"]) is kept
 
 
 @pytest.mark.parametrize(
@@ -514,7 +514,7 @@ def test_queue_keeps_only_well_typed_provider_name(otlp_module, value, kept):
 )
 def test_queue_keeps_only_a_real_custom_base_url_flag(otlp_module, value, kept):
     record = {"attributes": [{"key": "anthropic.custom_base_url", "value": value}]}
-    assert bool(otlp_module._queue_record(record)["attributes"]) is kept
+    assert bool(otlp_module.sanitize_record(record)["attributes"]) is kept
 
 
 @pytest.mark.parametrize(

@@ -7,6 +7,7 @@ from starlette.testclient import TestClient
 
 from client import agy_hooks, relay
 from client.paths import credentials_path
+from protocol.otlp import prepare_group, sanitize_record
 from protocol.provider import HOST_HEADER, PROVIDER_HEADER
 from tests.test_otlp import _attrs, _authed_client
 from tests.test_otlp_provider import claude_record, codex_record
@@ -60,10 +61,20 @@ def test_relay_queue_parity(
     record["attributes"].append(
         {"key": "model", "value": {"arrayValue": {"values": ["private"]}}}
     )
+    event = "api_request" if service == "claude-code" else "codex.api_request"
     records = [
         record,
-        {"timeUnixNano": "1.0", "attributes": _attrs({"tokenage.provider": "openai"})},
-        {"attributes": _attrs({"tokenage.provider": "invalid provider"})},
+        {},
+        {"attributes": _attrs({"event.name": "unused"})},
+        {
+            "timeUnixNano": "1.0",
+            "attributes": _attrs({"event.name": event, "tokenage.provider": "openai"}),
+        },
+        {
+            "attributes": _attrs(
+                {"event.name": event, "tokenage.provider": "invalid provider"}
+            )
+        },
     ]
     body = {
         "resourceLogs": [
@@ -166,3 +177,21 @@ def test_codex_source(
         assert usage.client_source == call.client_source == expected
         assert usage.provider == ("traex" if expected == "traex" else "openai")
         assert call.duration_ms == 42
+
+
+@pytest.mark.parametrize(
+    "value", [0, 123, "1", "9" * 20, "", "9" * 21, "１", "-1", True, None, [], {}, 1.5]
+)
+def test_record_timestamps(value):
+    record = sanitize_record({"timeUnixNano": value, "observedTimeUnixNano": value})
+    expected = value if value in (0, 123, "1", "9" * 20) else "0"
+    assert record["timeUnixNano"] == record["observedTimeUnixNano"] == expected
+
+
+@pytest.mark.parametrize(
+    "session", ["a_B.:9-", "a" * 256, "a" * 257, "bad id", "id\n", 123, ["id"]]
+)
+def test_resource_session_id(session):
+    attrs = [{"key": "session.id", "value": {"stringValue": session}}]
+    _, actual, _ = prepare_group({"resource": {"attributes": attrs}}, [])
+    assert actual == (session if session in ("a_B.:9-", "a" * 256) else "")

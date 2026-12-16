@@ -13,7 +13,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
-from itertools import batched, islice
+from itertools import batched
 
 import uvicorn
 from starlette.applications import Starlette
@@ -27,6 +27,7 @@ from client.paths import read_object, relay_port, relay_ports, relay_state_path
 from protocol.otlp import (
     DEFAULT_MAX_RECORDS_PER_REQUEST,
     RETIRED_SERVICE_NAMES,
+    accepts_record,
     codex_header_attributes,
     prepare_group,
     sanitize_record,
@@ -67,14 +68,19 @@ def _export_batch(
             service, session, records = prepare_group(group, codex)
             if service in RETIRED_SERVICE_NAMES:
                 continue
-            count = sum(
-                len(scope.get("logRecords", [])) for scope in group.get("scopeLogs", [])
-            )
-            accepted = min(count, remaining)
-            remaining -= accepted
-            rejected += count - accepted
-            if not accepted:
-                continue
+            accepted = []
+            for record in records:
+                if not accepts_record(service, record):
+                    continue
+                if not remaining:
+                    rejected += 1
+                    continue
+                remaining -= 1
+                clean = sanitize_record(record)
+                if clean is None:
+                    rejected += 1
+                    continue
+                accepted.append(clean)
             resource = {
                 "attributes": [
                     {"key": key, "value": {"stringValue": value}}
@@ -85,9 +91,7 @@ def _export_batch(
                     if isinstance(value, str) and value
                 ]
             }
-            for batch in batched(
-                map(sanitize_record, islice(records, accepted)), spool.OTLP_MAX_RECORDS
-            ):
+            for batch in batched(accepted, spool.OTLP_MAX_RECORDS):
                 rejected += _encode(resource, batch, files)
     except (
         ValueError,

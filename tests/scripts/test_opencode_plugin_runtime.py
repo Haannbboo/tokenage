@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import textwrap
@@ -8,8 +9,17 @@ from pathlib import Path
 
 import pytest
 
+from protocol.usage_report import EFFORT_LEVELS
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_DIR = REPO_ROOT / "plugins" / "opencode"
+
+
+def test_plugin_effort_levels_match_protocol():
+    source = (REPO_ROOT / "plugins/shared/src/otlp.ts").read_text()
+    match = re.search(r"const effortLevels\s*=\s*new Set\((\[[^\]]*\])\)", source)
+    assert match
+    assert set(json.loads(match[1])) == EFFORT_LEVELS
 
 
 def _copy_clean_plugin_workspace(tmp_path: Path) -> Path:
@@ -268,7 +278,7 @@ def test_opencode_plugin_emits_status_for_failed_assistant_messages(tmp_path):
     assert payloads[0]["event.name"] == "opencode.message_completed"
     assert payloads[0]["http.response.status_code"] == 429
     assert payloads[0]["status_code"] == 429
-    assert payloads[0]["error.type"] == "APIError"
+    assert "error.type" not in payloads[0]
     assert "input_token_count" not in payloads[0]
     assert "output_token_count" not in payloads[0]
 
@@ -276,7 +286,7 @@ def test_opencode_plugin_emits_status_for_failed_assistant_messages(tmp_path):
     assert payloads[1]["event.name"] == "opencode.message_completed"
     assert payloads[1]["http.response.status_code"] == 500
     assert payloads[1]["status_code"] == 500
-    assert payloads[1]["error.type"] == "UnknownError"
+    assert "error.type" not in payloads[1]
 
     assert records[2]["severityNumber"] == 9
     assert payloads[2]["provider"] == "anthropic"
@@ -487,7 +497,7 @@ def test_opencode_plugin_v2_tracks_usage_tools_and_failures(tmp_path):
     assert "ttft_ms" not in attrs[2]
 
     assert attrs[3]["status_code"] == 429
-    assert attrs[3]["error.type"] == "provider.rate-limit"
+    assert "error.type" not in attrs[3]
     assert attrs[3]["duration_ms"] == 500
     assert attrs[4]["status_code"] == 500
-    assert attrs[4]["error.type"] == "provider.unknown"
+    assert "error.type" not in attrs[4]

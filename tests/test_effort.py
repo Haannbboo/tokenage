@@ -73,13 +73,17 @@ def test_opencode_variant_becomes_effort(otlp_module, client_source, variant, ex
     assert fields["effort"] == expected
 
 
-def test_effort_attributes_cross_the_queue(otlp_module):
-    keys = ("effort", "model_reasoning_effort", "reasoning_effort", "variant")
-    record = otlp_module._queue_record(
-        {"attributes": _attrs({key: "high" for key in (*keys, "speed")})}
-    )
-    # Speed/tier are deliberately not kept.
-    assert [a["key"] for a in record["attributes"]] == list(keys)
+@pytest.mark.parametrize(
+    "key", ["effort", "model_reasoning_effort", "reasoning_effort", "variant"]
+)
+def test_effort_attributes_cross_the_queue(otlp_module, key):
+    event = {"event.name": "api_request"}
+    for value, expected in [(" HIGH ", {key: "high"}), ("custom", {}), (42, {})]:
+        record = otlp_module._queue_record(
+            {"attributes": _attrs({**event, key: value, "speed": "high"})},
+            "claude-code",
+        )
+        assert record["attributes"] == _attrs({**event, **expected})
 
 
 def _usage_rows(fresh_db):

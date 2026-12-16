@@ -957,6 +957,7 @@ def test_per_event_rollback_preserves_only_successful_usage(
 def test_queue_full_has_distinct_error_kind(measured_app, fresh_db, monkeypatch, route):
     from src.auth.tokens import mint_token
     from src.shared_state import QueueFull
+    from tests.test_otlp import _minimal_otlp_body
     from tests.test_usage_ingest import _report
 
     app, metrics = measured_app
@@ -970,22 +971,7 @@ def test_queue_full_has_distinct_error_kind(measured_app, fresh_db, monkeypatch,
     monkeypatch.setattr(
         "src.ingest_queue.get_shared_state", lambda: SimpleNamespace(publish=fail)
     )
-    payload = (
-        _report()
-        if route == "/ingest/v1/usage"
-        else {
-            "resourceLogs": [
-                {
-                    "scopeLogs": [
-                        {
-                            "scope": {"name": "claude-code"},
-                            "logRecords": [{"body": {"stringValue": "test"}}],
-                        }
-                    ]
-                }
-            ]
-        }
-    )
+    payload = _report() if route == "/ingest/v1/usage" else _minimal_otlp_body()
     response = TestClient(LocalPort(app, 4001)).post(
         route, json=payload, headers={"x-tokenage-token": token}
     )

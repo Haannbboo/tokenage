@@ -8,6 +8,23 @@ from starlette.testclient import TestClient
 from client import agy_hooks, paths, relay, service, setup, status
 
 
+def _group(*records):
+    return {
+        "resource": {
+            "attributes": [
+                {"key": "service.name", "value": {"stringValue": "claude-code"}}
+            ]
+        },
+        "scopeLogs": [{"logRecords": list(records)}],
+    }
+
+
+def _record(*attrs, event="api_request"):
+    return {
+        "attributes": [{"key": "event.name", "value": {"stringValue": event}}, *attrs]
+    }
+
+
 def _spooled_record_count():
     return sum(
         len(scope["logRecords"])
@@ -20,8 +37,8 @@ def _spooled_record_count():
 def test_split_and_refusal(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
     client = TestClient(relay.create_app(), base_url="http://127.0.0.1:19437")
-    record = {"attributes": [{"key": "model", "value": {"stringValue": "a" * 34000}}]}
-    batch = {"resourceLogs": [{"scopeLogs": [{"logRecords": [record, record]}]}]}
+    record = _record({"key": "model", "value": {"stringValue": "a" * 34000}})
+    batch = {"resourceLogs": [_group(record, record)]}
     assert client.post("/v1/logs", json=batch).status_code == 503
     paths.credentials_path().write_text(
         json.dumps({"server_url": "https://example.org", "ingest_token": "test"})
@@ -140,7 +157,7 @@ def test_split_failure_leaves_no_prefix(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_hooks, "binding", lambda: "bound")
     monkeypatch.setattr(agy_hooks, "OTLP_MAX_RECORDS", 1)
     client = TestClient(relay.create_app(), base_url="http://localhost:19437")
-    batch = {"resourceLogs": [{"scopeLogs": [{"logRecords": [{}, {}]}]}]}
+    batch = {"resourceLogs": [_group(_record(), _record())]}
     write = agy_hooks._write_atomic
     writes = []
 
@@ -164,8 +181,8 @@ def test_oversized_record_does_not_drop_neighbors(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
     monkeypatch.setattr(agy_hooks, "binding", lambda: "bound")
     client = TestClient(relay.create_app(), base_url="http://localhost:19437")
-    big = {"attributes": [{"key": "model", "value": {"stringValue": "界" * 66000}}]}
-    batch = {"resourceLogs": [{"scopeLogs": [{"logRecords": [{}, big, {}]}]}]}
+    big = _record({"key": "model", "value": {"stringValue": "界" * 66000}})
+    batch = {"resourceLogs": [_group(_record(), big, _record())]}
     response = client.post("/v1/logs", json=batch)
     assert response.json() == {"partialSuccess": {"rejectedLogRecords": 1}}
     assert _spooled_record_count() == 2
@@ -225,9 +242,10 @@ def test_large_body_and_request_limit_across_groups(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
     monkeypatch.setattr(agy_hooks, "binding", lambda: "bound")
     client = TestClient(relay.create_app(), base_url="http://localhost:19437")
-    groups = [{"scopeLogs": [{"logRecords": [{}] * 501}]} for _ in range(2)]
+    groups = [_group(*[_record()] * 501) for _ in range(2)]
     groups[0]["scopeLogs"][0]["logRecords"][0] = {
-        "body": {"stringValue": "x" * 1_900_000}
+        **_record(),
+        "body": {"stringValue": "x" * 1_900_000},
     }
     retired = {
         "resource": {
@@ -248,3 +266,33 @@ def test_large_body_and_request_limit_across_groups(tmp_path, monkeypatch):
         ).status_code
         == 413
     )
+
+
+def test_unused_events_are_accepted_without_spooling_or_using_limit(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
+    monkeypatch.setattr(agy_hooks, "binding", lambda: "bound")
+    monkeypatch.setattr(relay, "DEFAULT_MAX_RECORDS_PER_REQUEST", 1)
+    client = TestClient(relay.create_app(), base_url="http://localhost:19437")
+    records = [{}, _record(event="codex.tool_result"), _record(event="unused")]
+    valid = _record(
+        {"key": "duration_ms", "value": {"doubleValue": float("inf")}},
+        {"key": "effort", "value": {"stringValue": "custom"}},
+    )
+    valid.update(timeUnixNano=float("nan"), observedTimeUnixNano=float("inf"))
+    batch = {"resourceLogs": [_group(*records, valid, *records)]}
+    response = client.post(
+        "/v1/logs",
+        content=json.dumps(batch),
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {}
+    assert _spooled_record_count() == 1
+    (path,) = agy_hooks.otlp_dir().glob("*.json")
+    saved = json.loads(path.read_text())["resourceLogs"][0]["scopeLogs"][0][
+        "logRecords"
+    ][0]
+    assert saved["attributes"] == _record()["attributes"]
+    assert saved["timeUnixNano"] == saved["observedTimeUnixNano"] == "0"

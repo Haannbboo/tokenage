@@ -18,10 +18,15 @@ const base = {
   totalTokens: 2, durationMs: null, ttftMs: null, statusCode: null, errorName: null, timestampMs: 1,
 }
 
-test("variant is sent trimmed and capped, and omitted when missing", () => {
-  assert.equal(variantOf(buildOtlpPayload({ ...base, variant: " max " }, "opencode")), "max")
-  assert.equal(variantOf(buildOtlpPayload({ ...base, variant: "x".repeat(500) }, "opencode")).length, 64)
-  for (const variant of [undefined, null, "", "  ", 3, { name: "high" }]) {
+test("error names affect severity but stay local", () => {
+  const payload = buildOtlpPayload({ ...base, errorName: "custom" }, "kilo")
+  assert.equal(payload.resourceLogs[0].scopeLogs[0].logRecords[0].severityNumber, 17)
+  assert.equal(attributesOf(payload).some(a => a.key === "error.type"), false)
+})
+
+test("only known effort levels are sent", () => {
+  assert.equal(variantOf(buildOtlpPayload({ ...base, variant: " MAX " }, "opencode")), "max")
+  for (const variant of [undefined, null, "", "  ", "custom", 3, { name: "high" }]) {
     assert.equal(variantOf(buildOtlpPayload({ ...base, variant }, "opencode")), undefined)
   }
 })

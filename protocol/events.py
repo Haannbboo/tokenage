@@ -25,8 +25,9 @@ def sanitize_project(value: str) -> str:
 
 ProjectName = Annotated[str, AfterValidator(sanitize_project)]
 Agent = Literal["claude", "codex", "traex", "opencode", "kilo", "agy", "mcode"]
+SESSION_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,256}$"
 SessionId = Annotated[
-    str, Field(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_.:-]+$")
+    str, Field(min_length=1, max_length=256, pattern=SESSION_ID_PATTERN)
 ]
 
 

@@ -596,7 +596,7 @@ def test_codex_replay_matches_legacy_tool_tokens(otlp_module, fresh_db):
 
     ingest_write(
         otlp_module._parse_log_record,
-        otlp_module._queue_record(record),
+        otlp_module._queue_record(record, "codex_cli_rs"),
         "codex_cli_rs",
         "",
         user_id="test-user",
@@ -2315,6 +2315,46 @@ def test_invalid_json_returns_400(otlp_module, monkeypatch, fresh_db, body):
     assert response.status_code == 400
 
 
+def test_dropped_deltas_do_not_count_toward_cap(otlp_module, monkeypatch, fresh_db):
+    monkeypatch.setitem(otlp_module.CONFIG["auth"], "provider", "local")
+    monkeypatch.setitem(otlp_module.CONFIG["otlp"], "max_records_per_request", 2)
+    queued = []
+    monkeypatch.setattr(
+        otlp_module, "publish", lambda user, batch: queued.extend(batch)
+    )
+    body = _minimal_otlp_body("codex_cli_rs")
+    scope = body["resourceLogs"][0]["scopeLogs"][0]
+    scope["logRecords"] = [
+        {"attributes": _attrs({"event.name": "codex.sse_event", "event.kind": kind})}
+        for kind in ["response.output_text.delta"] * 3 + ["response.completed"]
+    ]
+    response = _authed_client(otlp_module, fresh_db).post("/v1/logs", json=body)
+    assert response.status_code == 200
+    assert response.json() == {}
+    (item,) = queued
+    assert item["record"][0]["attributes"] == scope["logRecords"][-1]["attributes"]
+
+
+@pytest.mark.parametrize("invalid", ["group", "record", "attribute", "service"])
+def test_malformed_logs_return_400(otlp_module, monkeypatch, fresh_db, invalid):
+    monkeypatch.setitem(otlp_module.CONFIG["auth"], "provider", "local")
+    body = _minimal_otlp_body()
+    group = body["resourceLogs"][0]
+    records = group["scopeLogs"][0]["logRecords"]
+    if invalid == "group":
+        body["resourceLogs"].append(1)
+    elif invalid == "record":
+        records.append(1)
+    elif invalid == "attribute":
+        records[0]["attributes"].append(1)
+    else:
+        group["resource"]["attributes"][0]["value"]["stringValue"] = []
+    with patch.object(otlp_module, "publish") as publish:
+        response = _authed_client(otlp_module, fresh_db).post("/v1/logs", json=body)
+        assert response.status_code == 400
+        publish.assert_not_called()
+
+
 def test_record_count_cap_limits_db_work_per_request(
     otlp_module, monkeypatch, fresh_db
 ):
@@ -2355,12 +2395,12 @@ def test_record_count_cap_limits_db_work_per_request(
     drain()
 
     assert response.status_code == 200
-    # 1 minimal claude record + 1 codex record processed, not all 21.
-    assert len(duration_updates) == 1
+    # The Claude event is ignored for this Codex service.
+    assert len(duration_updates) == 2
     # The rest are reported, not silently dropped.
     assert response.json() == {
         "partialSuccess": {
-            "rejectedLogRecords": 19,
+            "rejectedLogRecords": 18,
             "errorMessage": "record count exceeds otlp.max_records_per_request",
         }
     }
@@ -2520,14 +2560,7 @@ def test_logs_are_processed_off_the_event_loop(otlp_module, fresh_db, monkeypatc
         release.wait(30)
 
     monkeypatch.setattr(otlp_module, "_parse_log_record", blocked_record)
-    body = {
-        "resourceLogs": [
-            {
-                "resource": {"attributes": _attrs({"service.name": "claude-code"})},
-                "scopeLogs": [{"logRecords": [{"attributes": []}]}],
-            }
-        ]
-    }
+    body = _minimal_otlp_body()
 
     async def run_inner():
         transport = httpx.ASGITransport(app=otlp_module.app)
@@ -2640,3 +2673,75 @@ def test_dropped_usage_skips_tool_follow_up(
     attach.assert_not_called()
     flush.assert_not_called()
     assert "test-user:p" not in otlp_module._claude_last_usage
+
+
+def test_allowlist_covers_parser_events(otlp_module):
+    """Check dispatch comparisons, including named constants and plugin templates."""
+    import ast
+    import inspect
+
+    from protocol.otlp import SERVICE_EVENTS
+
+    events = set(otlp_module.PROMPT_LENGTH_TRACKER._prompt_events)
+    tree = ast.parse(inspect.getsource(otlp_module._parse_log_record))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare) or not isinstance(node.left, ast.Name):
+            continue
+        if node.left.id != "event_name":
+            continue
+        value = node.comparators[0]
+        if isinstance(value, ast.Name):
+            events.add(getattr(otlp_module, value.id))
+        elif isinstance(value, ast.JoinedStr):
+            assert ast.unparse(value) == "f'{service_name}.tool_decision'"
+            events.update({"opencode.tool_decision", "kilo.tool_decision"})
+        elif isinstance(value, ast.Tuple):
+            events.update(ast.literal_eval(value))
+        else:
+            events.add(ast.literal_eval(value))
+    assert SERVICE_EVENTS.keys() == {
+        "claude-code",
+        "opencode",
+        *otlp_module.CODEX_SERVICE_NAMES,
+        *otlp_module.KILO_SERVICE_NAMES,
+        *otlp_module.AGY_SERVICE_NAMES,
+        *otlp_module.MCODE_SERVICE_NAMES,
+    }
+    for service, allowed in SERVICE_EVENTS.items():
+        prefix = "codex" if service in otlp_module.CODEX_SERVICE_NAMES else service
+        expected = {e for e in events if e.startswith(prefix + ".")}
+        if service == "claude-code":
+            expected = {
+                e for e in events if "." not in e or e.startswith("claude_code.")
+            }
+        assert allowed == expected
+    assert events == set().union(*SERVICE_EVENTS.values())
+
+
+@pytest.mark.parametrize(
+    "service,name,kind",
+    [
+        ("unknown", "api_request", ""),
+        ("claude-code", "codex.tool_result", ""),
+        ("codex_exec", "codex.websocket_event", ""),
+        ("codex_cli_rs", "codex.sse_event", "response.output_text.delta"),
+        ("kilo", "opencode.message_completed", ""),
+        ("agy", "unknown", ""),
+        ("mcode", "", ""),
+    ],
+)
+def test_allowlist_drops_unused_events(otlp_module, service, name, kind):
+    record = {"attributes": _attrs({"event.name": name, "event.kind": kind})}
+    assert not otlp_module.accepts_record(service, record)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_attributes_are_dropped(otlp_module, value):
+    attrs = _attrs({"event.name": "api_request", "duration_ms": 1})
+    bad = [
+        {"key": "model", "value": {kind: value}}
+        for kind in ("doubleValue", "intValue", "stringValue", "boolValue")
+    ]
+    clean = otlp_module._queue_record({"attributes": attrs + bad}, "claude-code")
+    assert clean["attributes"] == attrs
+    json.dumps(clean, allow_nan=False)

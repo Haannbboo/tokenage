@@ -17,6 +17,7 @@ from protocol.otlp import (
     CODEX_SERVICE_NAMES,
     DEFAULT_MAX_RECORDS_PER_REQUEST,
     RETIRED_SERVICE_NAMES,
+    accepts_record,
     codex_header_attributes,
     prepare_group,
     sanitize_record,
@@ -1459,9 +1460,8 @@ async def _read_capped_json(request: Request) -> dict:
     return json.loads(body_bytes)
 
 
-def _queue_record(record: dict, service_name: str = "") -> dict | None:
-    """The record's known attributes, or None for an mcode record with a
-    malformed token count: dropped whole, never stored as a zero."""
+def _queue_record(record: dict, service_name: str) -> dict | None:
+    """Sanitize an accepted event and drop malformed mcode counts."""
     clean = sanitize_record(record)
     if (
         service_name not in AGY_SERVICE_NAMES
@@ -1525,25 +1525,45 @@ async def receive_logs(request: Request):
     max_records = CONFIG.get("otlp", {}).get(
         "max_records_per_request", DEFAULT_MAX_RECORDS_PER_REQUEST
     )
-    records = list(_iter_log_records(body, codex_header_attributes(request.headers)))
-    rejected = 0
-    if len(records) > max_records:
-        rejected = len(records) - max_records
+    queued = []
+    accepted = rejected = 0
+    try:
+        for record, service, session in _iter_log_records(
+            body, codex_header_attributes(request.headers)
+        ):
+            if not accepts_record(service, record):
+                continue
+            if accepted >= max_records:
+                rejected += 1
+                continue
+            accepted += 1
+            clean = _queue_record(record, service)
+            if clean is not None:
+                queued.append(
+                    {
+                        "kind": "otlp",
+                        "device_id": device_id,
+                        "record": (clean, service, session),
+                    }
+                )
+    except (
+        ValueError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+        KeyError,
+        OverflowError,
+    ):
+        raise HTTPException(status_code=400, detail="invalid OTLP logs") from None
+
+    if queued:
+        await asyncio.to_thread(publish, user_id, queued)
+    if rejected:
         log.warning(
             "Rejected %d OTLP records past otlp.max_records_per_request=%d",
             rejected,
             max_records,
         )
-        records = records[:max_records]
-
-    queued = [
-        {"kind": "otlp", "device_id": device_id, "record": (q, service, session)}
-        for record, service, session in records
-        if (q := _queue_record(record, service)) is not None
-    ]
-    if queued:
-        await asyncio.to_thread(publish, user_id, queued)
-    if rejected:
         # OTLP partial success: still 200 so the exporter does not retry the same
         # oversized batch forever, but the dropped count is reported, not hidden.
         return {

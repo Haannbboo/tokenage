@@ -1,5 +1,8 @@
 import { HOST_ATTRIBUTE } from "./provider.js"
 
+// Keep in sync with protocol.usage_report.EFFORT_LEVELS.
+const effortLevels = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "default"])
+
 export type OtlpPayloadParams = {
   sessionId: string
   messageId: string
@@ -62,9 +65,6 @@ export function buildOtlpPayload(
     attrs.push({ key: "http.response.status_code", value: { intValue: params.statusCode } })
     attrs.push({ key: "status_code", value: { intValue: params.statusCode } })
   }
-  if (params.errorName != null) {
-    attrs.push({ key: "error.type", value: { stringValue: params.errorName } })
-  }
   if (params.ttftMs != null) {
     attrs.push({ key: "ttft_ms", value: { intValue: params.ttftMs } })
   }
@@ -77,9 +77,9 @@ export function buildOtlpPayload(
   if (params.cacheCreationTokens != null) {
     attrs.push({ key: "cache_creation_token_count", value: { intValue: params.cacheCreationTokens } })
   }
-  // Capped: the variant is a user-defined name; the server stores levels only.
-  const variant = typeof params.variant === "string" ? params.variant.trim().slice(0, 64) : ""
-  if (variant) {
+  // Variant names can be user-defined. Only send known effort levels.
+  const variant = typeof params.variant === "string" ? params.variant.trim().toLowerCase() : ""
+  if (effortLevels.has(variant)) {
     attrs.push({ key: "variant", value: { stringValue: variant } })
   }
 

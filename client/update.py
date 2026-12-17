@@ -7,6 +7,7 @@ Updating the server clone is ``tokenage server update``.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, build_opener, urlopen
 
 from client import prompts
-from client.paths import client_commit, client_root, client_version
+from client.paths import client_commit, client_root, client_version, tracker_home
 from protocol.version import client_version as valid_version
 from protocol.version import version_key
 
@@ -428,9 +429,26 @@ def _update_from_installer(
     if target_commit is not None and user_pin is None:
         env["TOKENAGE_INSTALL_COMMIT"] = target_commit
     command = ["sh", str(installer)]
-    result = (
-        _run_bounded(command, 300, env) if service_download else _run(command, env=env)
-    )
+    home = tracker_home()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (home / "update.lock").open("a") as lock:
+        if service_download:
+            # A manual installer may be waiting for this service to restart.
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                on_failure("another client update is running")
+                return 1
+            active = _installed_client_version()
+            if not valid_version(active) or version_key(active) > version_key(
+                target_version
+            ):
+                on_failure("active client version is unknown or newer than target")
+                return 1
+            result = _run_bounded(command, 300, env)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = _run(command, env=env)
     if result:
         if service_download:
             on_failure(f"client installer exited with status {result}")

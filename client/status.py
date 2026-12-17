@@ -39,7 +39,7 @@ def collect() -> dict[str, Any]:
     if not enabled():
         data["auto_update"] = False
     plan = update_state()
-    if signed_in and (plan.recommended or plan.min):
+    if signed_in and (plan.recommended or plan.min or plan.last_result == "failed"):
         data["update"] = {
             **plan.model_dump(),
             "notice": notice(plan.model_dump(), data["client_version"]),

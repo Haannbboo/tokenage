@@ -16,6 +16,7 @@ SCRIPT = "#!/bin/sh\nREPOSITORY=fork/tracker\nBRANCH=${TOKENAGE_BRANCH:-stable}\
 
 @pytest.fixture(autouse=True)
 def setup_update(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path))
     monkeypatch.delenv("TOKENAGE_INSTALL_COMMIT", raising=False)
     monkeypatch.delenv("TOKENAGE_BRANCH", raising=False)
     (tmp_path / "client").mkdir(exist_ok=True)
@@ -501,6 +502,44 @@ def test_installed_summary_uses_active_snapshot_commit(tmp_path, monkeypatch, ca
 
     assert update.run_update(check=True, dry_run=False) == 0
     assert "Installed client  0.1.28  (commit bbbbbbb)" in capsys.readouterr().out
+
+
+def test_manual_and_service_installers_share_lock(monkeypatch, tmp_path):
+    import fcntl
+    from types import SimpleNamespace
+
+    (tmp_path / "install.sh").write_text(SCRIPT)
+    monkeypatch.setitem(globals(), "SCRIPT", SCRIPT + "# TOKENAGE_SERVICE_UPDATE")
+    monkeypatch.setattr(
+        update, "build_opener", lambda *_: SimpleNamespace(open=update.urlopen)
+    )
+    run = update._run
+    active = tmp_path / "client/VERSION"
+    installs = []
+
+    def install(command, env=None):
+        if env:
+            with (tmp_path / "update.lock").open("a") as lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            installs.append(env.get("TOKENAGE_SERVICE_UPDATE"))
+            active.write_text("0.1.21")
+        return run(command, env)
+
+    def bounded(command, timeout, env=None):
+        if not env and not active.exists():
+            # A manual install finishes during the pinned installer download.
+            active.write_text("0.1.22")
+        return install(command, env)
+
+    monkeypatch.setattr(update, "_run", install)
+    monkeypatch.setattr(update, "_run_bounded", bounded)
+    assert update.update_client(version="0.1.21", from_service=True) == 1
+    assert active.read_text() == "0.1.22" and not installs
+    assert update.update_client(version="0.1.21") == 0  # explicit downgrade
+    active.write_text("0.1.20")
+    assert update.update_client(version="0.1.21", from_service=True) == 0
+    assert installs == [None, "1"]
 
 
 def test_service_update_uses_pinned_noninteractive_installer(

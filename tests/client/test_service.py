@@ -853,7 +853,7 @@ def test_launchd_bootstraps_even_if_enable_fails(managed):
 def push(device_home, monkeypatch):
     from types import SimpleNamespace
 
-    from client import auto_update
+    from client import auto_update, update_notice
 
     _signed_in(device_home)
     calls = []
@@ -872,6 +872,7 @@ def push(device_home, monkeypatch):
         service.update, "installed_snapshot", lambda: (clock.disk, None)
     )
     monkeypatch.setattr(service, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(update_notice, "time", service.time)
     monkeypatch.setattr(service, "client_version", lambda: clock.installed)
     monkeypatch.setattr(service, "_reconcile_relay", lambda **kw: None)
     monkeypatch.setattr(service, "_refresh_providers", lambda *_: None)
@@ -995,6 +996,55 @@ def test_push_retry_deadlines_and_status(push, capsys):
     assert "recommended" in out and "pending 1.2.4" in out and "1.2.4 failed" in out
     assert "incompatible pinned installer" in out
     assert "tokenage update --version 1.2.4" in out
+
+    push.versions = {}
+    assert not service._check_once(service._read_state())
+    status.run_status(as_json=True)
+    plan = json.loads(capsys.readouterr().out)["update"]
+    assert plan["last_result"] == "failed" and plan["notice"] is None
+    status.run_status(as_json=False)
+    assert "1.2.4 failed (incompatible pinned installer)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("field", ["server_url", "cli_token"])
+def test_push_plan_belongs_to_reporting_login(push, field):
+    from client import status
+    from client.paths import credentials_path
+    from client.update_notice import read_update
+
+    push.versions = {"recommended": "1.2.5", "min": "1.2.4"}
+    assert not service._check_once({})
+    assert read_update()["min"] == "1.2.4"
+    assert "cli-token" not in service.state_path().read_text()
+    credentials = json.loads(credentials_path().read_text())
+    credentials[field] += "-other"
+    _write_json(credentials_path(), credentials)
+    assert not read_update()
+    assert "update" not in status.collect()
+    push.now += 120
+    assert not service._check_once(service._read_state())
+    assert not push.calls  # The new login gets its own schedule.
+    assert read_update()["due_at"] == push.now + 120
+
+
+@pytest.mark.parametrize("reason", ["disabled", "stopped", "stale"])
+def test_pending_notice_requires_active_service(push, reason):
+    from client import status
+    from client.paths import client_config_path
+    from client.update_notice import notice, read_update
+
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    assert notice(read_update(), push.installed) is None
+    if reason == "disabled":
+        client_config_path().write_text("auto_update: false")
+    elif reason == "stopped":
+        service._write_state({**service._read_state(), "update_pid": 2**22 + 12345})
+    else:
+        push.now += 181
+    instruction = "tokenage update --version 1.2.4"
+    assert instruction in notice(read_update(), push.installed)
+    assert instruction in status.collect()["update"]["notice"]
 
 
 @pytest.mark.parametrize(

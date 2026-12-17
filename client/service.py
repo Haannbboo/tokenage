@@ -56,6 +56,7 @@ from client.setup import (
     relay_opt_in,
     wiring_lock,
 )
+from client.update_notice import read_update, update_binding
 from protocol.device_status import (
     ClientVersions,
     DeviceStatusReport,
@@ -409,8 +410,8 @@ def health_payload() -> dict[str, Any]:
     return report.model_dump(mode="json")
 
 
-def _report_target() -> tuple[str, dict[str, str]] | None:
-    """(server URL, headers) for the report, or None when not signed in.
+def _report_target() -> tuple[str, str] | None:
+    """(server URL, token) for the report, or None when not signed in.
 
     A client that has not signed in has no identity to report under.
     """
@@ -423,12 +424,12 @@ def _report_target() -> tuple[str, dict[str, str]] | None:
     server_url = credentials.get("server_url")
     cli_token = credentials.get("cli_token")
     if server_url and cli_token:
-        return server_url, {"Authorization": f"Bearer {cli_token}"}
+        return server_url, cli_token
     return None
 
 
 def update_state() -> UpdateState:
-    return UpdateState.restore(_read_state().get("update"))
+    return UpdateState.restore(read_update())
 
 
 def _report_once(
@@ -439,12 +440,17 @@ def _report_once(
         target = _report_target()
         if target is None:
             state.pop("update", None)
+            state.pop("update_binding", None)
             return None
-        server_url, headers = target
+        server_url, token = target
+        binding = update_binding(server_url, token)
+        if state.get("update_binding") != binding:
+            state.pop("update", None)
+            state["update_binding"] = binding
         response = httpx.post(
             f"{server_url}/devices/status",
             json=payload,
-            headers=headers,
+            headers={"Authorization": f"Bearer {token}"},
             timeout=REPORT_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
@@ -479,6 +485,7 @@ def _apply_update(
         and client_root() == PACKAGE_ROOT
         and enabled()
     )
+    state["update_pid"] = os.getpid() if managed else None
     if not plan.schedule(versions, installed, now, managed):
         state["update"] = plan.model_dump()
         return False
@@ -623,8 +630,11 @@ def run_foreground() -> int:
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
 
+    # Preserve the schedule across restarts even while the old pid is dead.
+    previous = _read_state()
     state: dict[str, Any] = {
-        "update": update_state().model_dump(),
+        "update": previous.get("update"),
+        "update_binding": previous.get("update_binding"),
         "last_check_at": None,
         "last_report_at": None,
         "last_report_status": None,

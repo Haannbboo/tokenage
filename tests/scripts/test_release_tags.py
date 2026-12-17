@@ -140,6 +140,13 @@ def test_prune_client_tags(tmp_path, repo):
     assert set(git("-C", str(origin), "tag").splitlines()) == expected
     assert run("--apply") == ""
 
+    # A bad newest client/VERSION fails the run; once a valid release follows,
+    # the bad one is old history and is skipped.
+    (tmp_path / "client/VERSION").write_text("0.01.1\n")
+    commit("bad version")
+    with pytest.raises(subprocess.CalledProcessError):
+        run("--apply")
+
     # Steady state: one new release adds its tag and drops the oldest one.
     (tmp_path / "client/VERSION").write_text("0.1.23\n")
     commit("client release 23")

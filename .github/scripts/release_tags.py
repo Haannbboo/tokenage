@@ -11,6 +11,7 @@ import argparse
 import os
 import re
 import subprocess
+import sys
 
 KEEP_CLIENT_TAGS = 20
 CLIENT_TAG = re.compile(r"client-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -68,7 +69,12 @@ def main():
             continue  # The file may not exist yet, or was deleted.
         tag = f"client-v{version}"
         if not CLIENT_TAG.fullmatch(tag):
-            raise ValueError(f"invalid client/VERSION at {commit}")
+            # Fail on the newest value so a bad release is noticed; skip older
+            # ones, since every run rescans history and would stay blocked.
+            if commit == commits[-1]:
+                raise ValueError(f"invalid client/VERSION at {commit}")
+            print(f"Skip invalid client/VERSION at {commit}", file=sys.stderr)
+            continue
         releases.setdefault(tag, commit)
 
     existing = {

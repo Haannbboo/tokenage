@@ -1041,7 +1041,9 @@ def test_pending_notice_requires_active_service(push, reason):
     elif reason == "stopped":
         service._write_state({**service._read_state(), "update_pid": 2**22 + 12345})
     else:
-        push.now += 181
+        push.now += 480  # An install may still be running.
+        assert notice(read_update(), push.installed) is None
+        push.now += 11
     instruction = "tokenage update --version 1.2.4"
     assert instruction in notice(read_update(), push.installed)
     assert instruction in status.collect()["update"]["notice"]

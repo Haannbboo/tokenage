@@ -7,6 +7,10 @@ import time
 from client.paths import credentials_path, read_object, tracker_home
 from protocol.version import client_version, version_key
 
+# The service runs the installer for at most this long (plus a short kill
+# grace) without refreshing its report time.
+INSTALL_TIMEOUT = 300
+
 
 def update_binding(server: str, token: str) -> str:
     """Bind the plan to the reporting login without storing credentials."""
@@ -19,8 +23,9 @@ def _automatic_active(state: dict) -> bool:
     pid, reported = state.get("update_pid"), state.get("last_report_at")
     if not isinstance(pid, int) or pid <= 0 or not isinstance(reported, int):
         return False
-    # Allow two missed one-minute reports, but reject a dead service immediately.
-    if not 0 <= time.time() - reported <= 180 or not enabled():
+    # Allow two missed one-minute reports plus a running install, but reject a
+    # dead service immediately.
+    if not 0 <= time.time() - reported <= 180 + INSTALL_TIMEOUT + 10 or not enabled():
         return False
     try:
         os.kill(pid, 0)

@@ -27,6 +27,7 @@ from urllib.request import HTTPRedirectHandler, build_opener, urlopen
 
 from client import prompts
 from client.paths import client_commit, client_root, client_version, tracker_home
+from client.update_notice import INSTALL_TIMEOUT
 from protocol.version import client_version as valid_version
 from protocol.version import version_key
 
@@ -445,7 +446,7 @@ def _update_from_installer(
             ):
                 on_failure("active client version is unknown or newer than target")
                 return 1
-            result = _run_bounded(command, 300, env)
+            result = _run_bounded(command, INSTALL_TIMEOUT, env)
         else:
             fcntl.flock(lock, fcntl.LOCK_EX)
             result = _run(command, env=env)

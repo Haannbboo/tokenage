@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tag releases since the release workflow was introduced (dry run by default).
+"""Keep the newest 20 client release tags by numeric version (dry run by default).
 
-Run with --apply to create local tags; only CI should also pass --push.
-Existing tags are never moved. Every run repairs missing tags from the commit
-that added .github/workflows/release-tags.yml through --ref, including the
-versions at that starting commit. Older releases are never backfilled.
+Scan client/VERSION from the commit that added the release workflow through
+--ref, inclusive. Count existing client-vX.Y.Z tags too. Repair missing tags
+only within the retained versions, then prune older client tags. Never move
+tags or manage server tags. Use --apply locally and add --push in CI.
 """
 
 import argparse
@@ -12,6 +12,8 @@ import os
 import re
 import subprocess
 
+KEEP_CLIENT_TAGS = 20
+CLIENT_TAG = re.compile(r"client-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 GIT_ENV = {
     key: value for key, value in os.environ.items() if not key.startswith("GIT_")
 }
@@ -24,9 +26,11 @@ def git(*args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ref", default="origin/main")
-    parser.add_argument("--apply", action="store_true", help="create local tags")
     parser.add_argument(
-        "--push", action="store_true", help="push newly created tags (requires --apply)"
+        "--apply", action="store_true", help="create and prune local tags"
+    )
+    parser.add_argument(
+        "--push", action="store_true", help="push tag changes (requires --apply)"
     )
     args = parser.parse_args()
     if args.push and not args.apply:
@@ -54,51 +58,47 @@ def main():
             f"{start}..{args.ref}",
             "--",
             "client/VERSION",
-            "VERSION",
         ).splitlines(),
     ]
-    seen = set()
+    releases = {}
     for commit in commits:
-        changed = git(
-            "diff-tree",
-            "--root",
-            "-m",
-            "--first-parent",
-            "--no-commit-id",
-            "--name-only",
-            "-r",
-            commit,
-        ).splitlines()
-        for path, prefix in (("client/VERSION", "client-v"), ("VERSION", "v")):
-            if commit != start and path not in changed:
-                continue
-            try:
-                version = git("show", f"{commit}:{path}")
-            except subprocess.CalledProcessError:
-                continue  # A version file may not exist yet, or was deleted.
-            if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-                raise ValueError(f"invalid {path} at {commit}")
-            tag = prefix + version
-            if tag in seen:
-                continue
-            seen.add(tag)
-            exists = subprocess.run(
-                ["git", "show-ref", "--verify", "--quiet", f"refs/tags/{tag}"],
-                env=GIT_ENV,
-            ).returncode
-            if exists == 0:
-                continue
-            if exists != 1:
-                raise RuntimeError(f"could not check tag {tag}")
-            print(f"{'Tag' if args.apply else 'Would tag'} {commit} {tag}", flush=True)
-            if args.apply:
-                subprocess.run(["git", "tag", tag, commit], check=True, env=GIT_ENV)
-                if args.push:
-                    subprocess.run(
-                        ["git", "push", "origin", f"refs/tags/{tag}"],
-                        check=True,
-                        env=GIT_ENV,
-                    )
+        try:
+            version = git("show", f"{commit}:client/VERSION")
+        except subprocess.CalledProcessError:
+            continue  # The file may not exist yet, or was deleted.
+        tag = f"client-v{version}"
+        if not CLIENT_TAG.fullmatch(tag):
+            raise ValueError(f"invalid client/VERSION at {commit}")
+        releases.setdefault(tag, commit)
+
+    existing = {
+        tag
+        for tag in git("tag", "--list", "client-v*").splitlines()
+        if CLIENT_TAG.fullmatch(tag)
+    }
+
+    def version_key(tag):
+        return tuple(map(int, CLIENT_TAG.fullmatch(tag).groups())), tag
+
+    newest = sorted(existing | releases.keys(), key=version_key, reverse=True)
+    for tag in newest[:KEEP_CLIENT_TAGS]:
+        if tag in existing:
+            continue
+        commit = releases[tag]
+        print(f"{'Tag' if args.apply else 'Would tag'} {commit} {tag}", flush=True)
+        if args.apply:
+            git("tag", tag, commit)
+            if args.push:
+                git("push", "origin", f"refs/tags/{tag}")
+
+    for tag in newest[KEEP_CLIENT_TAGS:]:
+        if tag not in existing:
+            continue
+        print(f"{'Delete' if args.apply else 'Would delete'} {tag}", flush=True)
+        if args.apply:
+            if args.push:
+                git("push", "origin", f":refs/tags/{tag}")
+            git("tag", "-d", tag)
 
 
 if __name__ == "__main__":

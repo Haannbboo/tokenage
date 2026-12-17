@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Tag missing releases
+      - name: Tag client releases and prune old tags
         env:
           AFTER: ${{ github.sha }}
         run: python3 .github/scripts/release_tags.py --ref "$AFTER" --apply --push

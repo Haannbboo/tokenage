@@ -7,7 +7,6 @@
 
 为你的 coding agent 提供实时、隐私优先的使用量与费用追踪。
 
-[![server](https://img.shields.io/github/v/tag/Haannbboo/tokenage?filter=v*&label=server&color=1456f0)](https://github.com/Haannbboo/tokenage/tags)
 [![client](https://img.shields.io/github/v/tag/Haannbboo/tokenage?filter=client-v*&label=client&color=3daeff)](https://github.com/Haannbboo/tokenage/tags)
 [![CI](https://github.com/Haannbboo/tokenage/actions/workflows/ci.yml/badge.svg)](https://github.com/Haannbboo/tokenage/actions/workflows/ci.yml)
 
@@ -139,8 +138,8 @@ tokenage login
 # 把 client 更新到最新版本
 tokenage update
 
-# 切换到指定的 client 版本（也可以是更旧的版本），或从列表中选择
-tokenage update --version 0.1.28
+# 切换到最近 20 个 client 版本中的任意一个，或从列表中选择
+tokenage update --version 0.2.5
 tokenage update --list
 
 # 其他所有命令

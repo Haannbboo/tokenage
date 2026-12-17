@@ -18,6 +18,7 @@ import socket
 import sys
 import threading
 import webbrowser
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -54,17 +55,43 @@ def save_private_object(path: Path, data: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def save_credentials(data: dict[str, Any]) -> None:
-    save_private_object(credentials_path(), data)
+@contextmanager
+def _credentials_lock():
+    from client.agy_hooks import _lock
 
-
-def clear_credentials() -> bool:
-    """Remove this machine's credentials. False when there were none."""
     path = credentials_path()
-    if not path.exists():
-        return False
-    path.unlink()
-    return True
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with os.fdopen(_lock(path.with_suffix(".lock")), "r+"):
+        yield path
+
+
+def save_credentials(data: dict[str, Any]) -> None:
+    with _credentials_lock() as path:
+        save_private_object(path, data)
+
+
+def clear_credentials(expected: dict[str, Any] | None = None) -> bool:
+    """For logout, purge only the login whose revocation we attempted."""
+    from client.otlp_spool import clear_spool
+
+    with _credentials_lock() as path:
+        if expected is not None:
+            current = load_credentials() or {}
+            if any(
+                current.get(key) != expected.get(key)
+                for key in ("server_url", "cli_token")
+            ):
+                return False
+            # Also retry any failed purge on a subsequent signed-out logout.
+            if not clear_spool():
+                print(
+                    "  warning   could not purge all spooled usage; it will retry",
+                    file=sys.stderr,
+                )
+        if not path.exists():
+            return False
+        path.unlink()
+        return True
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -202,13 +229,23 @@ def stored_collector() -> str | None:
     return endpoint if isinstance(endpoint, str) and endpoint else None
 
 
-def remember_collector(endpoint: str) -> None:
-    """Record the collector so later commands need no network round trip."""
-    credentials = load_credentials()
-    if credentials is None or credentials.get("otlp_logs_endpoint") == endpoint:
-        return
-    credentials["otlp_logs_endpoint"] = endpoint
-    save_credentials(credentials)
+def remember_collector(
+    endpoint: str, *, expected: dict[str, Any] | None = None
+) -> str | None:
+    """Cache discovery only for the login that requested it."""
+    with _credentials_lock() as path:
+        credentials = load_credentials()
+        if credentials is None:
+            return None
+        if expected is not None and any(
+            credentials.get(key) != expected.get(key)
+            for key in ("server_url", "cli_token")
+        ):
+            return stored_collector()
+        if credentials.get("otlp_logs_endpoint") != endpoint:
+            credentials["otlp_logs_endpoint"] = endpoint
+            save_private_object(path, credentials)
+        return endpoint
 
 
 def discover_collector() -> str | None:
@@ -218,22 +255,21 @@ def discover_collector() -> str | None:
     was mounted at /otlp on the API), and `tokenage update` re-runs setup to
     follow it. Remember the answer; fall back to the recorded one offline.
     """
-    stored = stored_collector()
     # The server the stored ingest token belongs to, never TOKENAGE_SERVER: the
     # token is wired into agents along with whatever endpoint this returns.
-    server = (load_credentials() or {}).get("server_url")
+    credentials = load_credentials() or {}
+    server = credentials.get("server_url")
     if not server:
-        return stored
+        return stored_collector()
     try:
         response = httpx.get(f"{server}/version", timeout=5)
         response.raise_for_status()
         endpoint = response.json().get("otlp_logs_endpoint")
     except (httpx.HTTPError, ValueError, AttributeError):
-        return stored
+        return stored_collector()
     if not isinstance(endpoint, str) or not valid_logs_endpoint(endpoint):
-        return stored
-    remember_collector(endpoint)
-    return endpoint
+        return stored_collector()
+    return remember_collector(endpoint, expected=credentials)
 
 
 def login(
@@ -545,7 +581,6 @@ def _revoke_logout_device(credentials: dict[str, Any]) -> bool:
 
 
 def logout(*, keep_agents: bool) -> int:
-    from client.otlp_spool import clear_spool
     from client.setup import disable_agents
 
     credentials = load_credentials()
@@ -554,16 +589,11 @@ def logout(*, keep_agents: bool) -> int:
     # these agent files were pointing at and leaves anyone else's alone.
     collector = previous.get("otlp_logs_endpoint")
     revoked = credentials is not None and _revoke_logout_device(credentials)
-    # Usage spooled under this login is never sent after it. Purge before the
-    # credentials go so a later logout can finish it even when already signed
-    # out, and an unlink failure never aborts agent cleanup.
-    if not clear_spool():
-        print(
-            "  warning   could not purge all spooled usage; it will retry",
-            file=sys.stderr,
-        )
-    if not clear_credentials():
-        print("Not signed in; nothing to remove.", file=sys.stderr)
+    if not clear_credentials(expected=previous):
+        if load_credentials() is not None:
+            print("Login changed. Keeping the current login.", file=sys.stderr)
+        else:
+            print("Not signed in; nothing to remove.", file=sys.stderr)
         return 1
     print(f"  removed   {credentials_path()}")
     if keep_agents:

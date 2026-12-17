@@ -490,6 +490,13 @@ def _apply_update(
         state["update"] = plan.model_dump()
         return False
 
+    # The login may have changed while the report was in flight.
+    target = _report_target()
+    if target is None or update_binding(*target) != state.get("update_binding"):
+        state.pop("update", None)
+        state.pop("update_binding", None)
+        return False
+
     before = update.installed_snapshot()
     logger.info("starting client update to %s", plan.pending)
     plan.begin(now)
@@ -498,7 +505,10 @@ def _apply_update(
     try:
         success = (
             update.update_client(
-                version=plan.pending, from_service=True, on_failure=plan.record_failure
+                version=plan.pending,
+                from_service=True,
+                service_target=target,
+                on_failure=plan.record_failure,
             )
             == 0
         )

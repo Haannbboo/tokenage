@@ -11,6 +11,7 @@ import pytest
 
 from client import auth, cli, update
 
+TARGET = ("https://host.test", "cli-token")
 SCRIPT = "#!/bin/sh\nREPOSITORY=fork/tracker\nBRANCH=${TOKENAGE_BRANCH:-stable}\n"
 
 
@@ -25,7 +26,9 @@ def setup_update(tmp_path, monkeypatch):
     monkeypatch.setattr(update, "client_version", lambda: "0.1.20")
     monkeypatch.setattr(update, "client_commit", lambda: "a" * 40)
     monkeypatch.setattr(
-        auth, "load_credentials", lambda: {"server_url": "https://host.test"}
+        auth,
+        "load_credentials",
+        lambda: {"server_url": TARGET[0], "cli_token": TARGET[1]},
     )
     monkeypatch.setattr(update.shutil, "which", lambda _: "/usr/bin/curl")
     calls = []
@@ -534,11 +537,17 @@ def test_manual_and_service_installers_share_lock(monkeypatch, tmp_path):
 
     monkeypatch.setattr(update, "_run", install)
     monkeypatch.setattr(update, "_run_bounded", bounded)
-    assert update.update_client(version="0.1.21", from_service=True) == 1
+    assert (
+        update.update_client(version="0.1.21", from_service=True, service_target=TARGET)
+        == 1
+    )
     assert active.read_text() == "0.1.22" and not installs
     assert update.update_client(version="0.1.21") == 0  # explicit downgrade
     active.write_text("0.1.20")
-    assert update.update_client(version="0.1.21", from_service=True) == 0
+    assert (
+        update.update_client(version="0.1.21", from_service=True, service_target=TARGET)
+        == 0
+    )
     assert installs == [None, "1"]
 
 
@@ -570,7 +579,10 @@ def test_service_update_uses_pinned_noninteractive_installer(
     reasons = []
     assert (
         update.update_client(
-            version="0.1.21", from_service=True, on_failure=reasons.append
+            version="0.1.21",
+            from_service=True,
+            service_target=TARGET,
+            on_failure=reasons.append,
         )
         == 1
     )
@@ -590,11 +602,15 @@ def test_service_update_uses_pinned_noninteractive_installer(
     assert len(setup_update) == 1  # Old installer lacks the restart guard.
     monkeypatch.setitem(globals(), "SCRIPT", SCRIPT + "# TOKENAGE_SERVICE_UPDATE")
     (tmp_path / "client/VERSION").write_text("0.1.21")
-    assert update.update_client(version="0.1.21", from_service=True) == 0
+    assert (
+        update.update_client(version="0.1.21", from_service=True, service_target=TARGET)
+        == 0
+    )
     assert deadlines == [35, 35, 300]
     _, env = setup_update[-1]
     assert env["TOKENAGE_SERVER"] == "https://host.test"
     assert env["TOKENAGE_SERVICE_UPDATE"] == env["TOKENAGE_SKIP_LOGIN"] == "1"
+    assert env["TOKENAGE_UPDATE_BINDING"] == update.update_binding(*TARGET)
     assert env["TOKENAGE_INSTALL_COMMIT"] == "b" * 40
 
 
@@ -627,3 +643,38 @@ def test_service_timeout_stops_installer_group(monkeypatch, ignores_term):
     if ignores_term:
         expected.append(call.killpg(proc.pid, signal.SIGKILL))
     assert proc.method_calls == expected
+
+
+def test_service_update_rechecks_login_after_download(
+    monkeypatch, tmp_path, setup_update
+):
+    from types import SimpleNamespace
+
+    (tmp_path / "install.sh").write_text(SCRIPT)
+    monkeypatch.setitem(globals(), "SCRIPT", SCRIPT + "# TOKENAGE_SERVICE_UPDATE")
+    monkeypatch.setattr(
+        update, "build_opener", lambda *_: SimpleNamespace(open=update.urlopen)
+    )
+
+    def download(command, timeout, env=None):
+        assert env is None, "installer ran after login changed"
+        monkeypatch.setattr(
+            auth,
+            "load_credentials",
+            lambda: {"server_url": TARGET[0], "cli_token": "new"},
+        )
+        return update._run(command)
+
+    monkeypatch.setattr(update, "_run_bounded", download)
+    reasons = []
+    assert (
+        update.update_client(
+            version="0.1.21",
+            from_service=True,
+            service_target=TARGET,
+            on_failure=reasons.append,
+        )
+        == 1
+    )
+    assert reasons == ["login changed before install"]
+    assert len(setup_update) == 1

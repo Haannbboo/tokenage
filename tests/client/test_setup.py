@@ -172,7 +172,7 @@ def test_setup_is_idempotent(machine: Path) -> None:
 
 
 def test_setup_needs_a_collector(machine: Path, capsys) -> None:
-    assert setup.run_setup(disable=False) == 1
+    assert setup.run_setup(disable=False) == setup.EXIT_NOT_SIGNED_IN
     assert "login --server URL" in capsys.readouterr().err
 
 
@@ -318,6 +318,26 @@ def test_signed_in_client_asks_the_server_where_its_collector_is(
         "otlp_logs_endpoint"
     ]
     assert remembered == ENDPOINT
+
+
+@pytest.mark.parametrize("field", ["server_url", "cli_token"])
+def test_collector_discovery_preserves_concurrent_login(machine, monkeypatch, field):
+    _sign_in(machine)
+    replacement = auth.load_credentials()
+    replacement[field] += "-other"
+    replacement["otlp_logs_endpoint"] = "https://other.example/otlp/v1/logs"
+
+    def switch_login(url, **kwargs):
+        auth.save_credentials(replacement)
+        return httpx.Response(
+            200,
+            request=httpx.Request("GET", url),
+            json={"otlp_logs_endpoint": "https://moved.example/otlp/v1/logs"},
+        )
+
+    monkeypatch.setattr(auth.httpx, "get", switch_login)
+    assert auth.discover_collector() == replacement["otlp_logs_endpoint"]
+    assert auth.load_credentials() == replacement
 
 
 def test_setup_follows_a_moved_collector_and_falls_back_offline(
@@ -721,6 +741,47 @@ def test_setup_checks_service_and_relay(
         assert expected not in Path(targets[name]).read_text()
 
 
+@pytest.mark.parametrize("port", [19438, None])
+def test_service_update_waits_for_relay_and_keeps_wiring_on_timeout(
+    machine, monkeypatch, port
+):
+    from unittest.mock import Mock
+
+    from client import relay, service
+
+    _sign_in(machine)
+    _record_relay()
+    monkeypatch.setenv("TOKENAGE_SERVICE_UPDATE", "1")
+    monkeypatch.setattr(
+        service, "service_status", lambda: pytest.fail("service manager")
+    )
+    monkeypatch.setattr(setup, "discover_collector", lambda: ENDPOINT)
+    monkeypatch.setattr(setup, "agents_to_track", lambda: ["claude"])
+    settings = machine / ".claude" / "settings.json"
+    original = json.dumps(
+        {
+            "env": {
+                "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+                "OTEL_LOGS_EXPORTER": "otlp",
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": paths.relay_endpoint(19437),
+            }
+        }
+    )
+    settings.write_text(original)
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 0, setup.RELAY_WAIT_SECONDS]
+    monkeypatch.setattr(setup, "time", clock)
+    # The untracked-agent sweep probes the recorded relay before setup waits.
+    probe = Mock(side_effect=[None, None, port])
+    monkeypatch.setattr(relay, "live_port", probe)
+    assert setup.run_setup(disable=False) == 0
+    assert probe.call_count == 3
+    if port is None:
+        assert settings.read_text() == original
+    else:
+        assert paths.relay_endpoint(port) in settings.read_text()
+
+
 def test_setup_waits_for_new_port_and_respects_stopped_unit(
     machine, monkeypatch, capsys
 ):
@@ -1047,3 +1108,108 @@ def test_disable_holds_wiring_lock(machine, monkeypatch):
 
     monkeypatch.setattr(setup.AGENT_MODULES["claude"], "disable", disable)
     assert "claude" in setup.disable_agents(expected_endpoint=ENDPOINT).removed
+
+
+@pytest.mark.parametrize(
+    "field,service",
+    [
+        ("cli_token", True),
+        ("server_url", False),
+        ("ingest_token", False),
+        (None, False),
+    ],
+)
+def test_setup_stops_when_login_changes_during_relay_wait(
+    machine, monkeypatch, field, service
+):
+    _sign_in(machine)
+    monkeypatch.setattr(setup, "discover_collector", lambda: ENDPOINT)
+    monkeypatch.setenv("TOKENAGE_SERVICE_UPDATE", "1" if service else "0")
+
+    def switch(**kwargs):
+        if field:
+            auth.save_credentials({**auth.load_credentials(), field: "replacement"})
+        else:
+            auth.clear_credentials()
+        return paths.relay_endpoint(19437)
+
+    monkeypatch.setattr(setup, "_available_relay", switch)
+    expected = int(not service) if field else setup.EXIT_NOT_SIGNED_IN
+    assert setup.run_setup(disable=False) == expected
+    assert not (machine / ".claude/settings.json").exists()
+    assert not (machine / ".codex/config.toml").exists()
+
+
+def test_service_setup_skips_replacement_login(machine, monkeypatch):
+    from client.update_notice import update_binding
+
+    _sign_in(machine)
+    monkeypatch.setenv("TOKENAGE_SERVICE_UPDATE", "1")
+    monkeypatch.setenv(
+        "TOKENAGE_UPDATE_BINDING", update_binding("https://app.example.com", "old")
+    )
+    monkeypatch.setattr(setup, "discover_collector", lambda: pytest.fail("wrong login"))
+    assert setup.run_setup(disable=False) == 0
+    assert not (machine / ".claude/settings.json").exists()
+
+
+@pytest.mark.parametrize("previous", [None, "https://old.example.com/otlp/v1/logs"])
+def test_service_timeout_refreshes_direct_and_unwired_agents(
+    machine, monkeypatch, previous
+):
+    _sign_in(machine)
+    monkeypatch.setenv("TOKENAGE_SERVICE_UPDATE", "1")
+    monkeypatch.setattr(setup, "discover_collector", lambda: ENDPOINT)
+    monkeypatch.setattr(setup, "_available_relay", lambda **kwargs: None)
+    settings = machine / ".claude/settings.json"
+    if previous:
+        assert setup.claude.configure(settings, previous, "old-token") == setup.DONE
+    assert setup.run_setup(disable=False) == 0
+    assert ENDPOINT in settings.read_text()
+    assert "tokenage_ingest_x" in settings.read_text()
+    assert setup.relay_opt_in("claude").exists()
+
+
+@pytest.mark.parametrize("agent", ["codex", "traex"])
+def test_service_setup_honors_proxy_marker_with_live_relay(
+    machine, trae_config, monkeypatch, agent
+):
+    _sign_in(machine)
+    monkeypatch.setenv("TOKENAGE_SERVICE_UPDATE", "1")
+    monkeypatch.setattr(setup, "discover_collector", lambda: ENDPOINT)
+    monkeypatch.setattr(
+        setup, "_available_relay", lambda **kwargs: paths.relay_endpoint(19437)
+    )
+    marker = setup.codex_direct_marker(agent)
+    marker.touch()
+    assert setup.run_setup(disable=False) == 0
+    assert marker.exists()
+    assert setup.read_agent_states(None)[agent]["configured_endpoint"] == ENDPOINT
+    assert not setup.relay_opt_in(agent).exists()
+
+
+@pytest.mark.parametrize("agent", ["codex", "traex"])
+def test_service_setup_skips_relay_for_marked_agent(
+    machine, trae_config, monkeypatch, agent
+):
+    _sign_in(machine)
+    monkeypatch.setenv("TOKENAGE_SERVICE_UPDATE", "1")
+    monkeypatch.setattr(setup, "agents_to_track", lambda: [agent])
+    monkeypatch.setattr(setup, "discover_collector", lambda: ENDPOINT)
+    monkeypatch.setattr(
+        setup, "_available_relay", lambda **kwargs: pytest.fail("relay wait")
+    )
+    setup.codex_direct_marker(agent).touch()
+    assert setup.run_setup(disable=False) == 0
+    assert setup.read_agent_states(None)[agent]["configured_endpoint"] == ENDPOINT
+
+
+@pytest.mark.parametrize("result,expected", [(setup.SKIPPED, 0), (setup.FAILED, 1)])
+def test_service_setup_mixed_results(machine, monkeypatch, result, expected):
+    _sign_in(machine)
+    monkeypatch.setenv("TOKENAGE_SERVICE_UPDATE", "1")
+    monkeypatch.setattr(setup, "discover_collector", lambda: ENDPOINT)
+    monkeypatch.setattr(setup, "_available_relay", lambda **kwargs: None)
+    monkeypatch.setattr(setup.codex, "configure", lambda *args: result)
+    assert setup.run_setup(disable=False) == expected
+    assert ENDPOINT in (machine / ".claude/settings.json").read_text()

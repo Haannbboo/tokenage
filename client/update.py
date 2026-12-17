@@ -27,7 +27,7 @@ from urllib.request import HTTPRedirectHandler, build_opener, urlopen
 
 from client import prompts
 from client.paths import client_commit, client_root, client_version, tracker_home
-from client.update_notice import INSTALL_TIMEOUT
+from client.update_notice import INSTALL_TIMEOUT, update_binding
 from protocol.version import client_version as valid_version
 from protocol.version import version_key
 
@@ -199,6 +199,7 @@ def update_client(
     version: str | None = None,
     list_versions: bool = False,
     from_service: bool = False,
+    service_target: tuple[str, str] | None = None,
     on_failure: Callable[[str], None] = logger.warning,
 ) -> int:
     """Install the newest client snapshot without starting a new login."""
@@ -211,7 +212,13 @@ def update_client(
         )
         return 1
 
-    raw = (load_credentials() or {}).get("server_url")
+    if from_service:
+        if not service_target:
+            on_failure("missing update login")
+            return 1
+        raw: str | None = service_target[0]
+    else:
+        raw = (load_credentials() or {}).get("server_url")
     try:
         server_url = normalize_server_url(raw) if isinstance(raw, str) and raw else None
     except ValueError:
@@ -247,6 +254,7 @@ def update_client(
                 False,
                 version=version,
                 service_download=(curl, installer),
+                service_target=service_target,
                 on_failure=on_failure,
             )
         if _run([curl, "-fsSL", f"{server_url}{INSTALLER_PATH}", "-o", str(installer)]):
@@ -276,6 +284,7 @@ def _update_from_installer(
     version: str | None = None,
     list_versions: bool = False,
     service_download: tuple[str, Path] | None = None,
+    service_target: tuple[str, str] | None = None,
     on_failure: Callable[[str], None] = logger.warning,
 ) -> int:
     """Show installed vs latest, then install exactly that commit unless already current."""
@@ -446,6 +455,17 @@ def _update_from_installer(
             ):
                 on_failure("active client version is unknown or newer than target")
                 return 1
+            from client.auth import load_credentials
+
+            current = load_credentials() or {}
+            if (
+                not service_target
+                or (current.get("server_url"), current.get("cli_token"))
+                != service_target
+            ):
+                on_failure("login changed before install")
+                return 1
+            env["TOKENAGE_UPDATE_BINDING"] = update_binding(*service_target)
             result = _run_bounded(command, INSTALL_TIMEOUT, env)
         else:
             fcntl.flock(lock, fcntl.LOCK_EX)

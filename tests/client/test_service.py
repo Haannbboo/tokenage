@@ -886,7 +886,8 @@ def push(device_home, monkeypatch):
     )
     monkeypatch.setattr(auto_update.random, "randint", lambda low, high: 120)
 
-    def install(*, version, from_service, on_failure):
+    def install(*, version, from_service, service_target, on_failure):
+        assert service_target == service._report_target()
         assert from_service
         assert service.update_state().last_result == "started"
         calls.append(version)
@@ -1027,6 +1028,26 @@ def test_push_plan_belongs_to_reporting_login(push, field):
     assert read_update()["due_at"] == push.now + 120
 
 
+def test_push_drops_due_plan_when_login_changes_during_report(push, monkeypatch):
+    from client import auth
+
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    push.now += 120
+    post = service.httpx.post
+
+    def switch_login(url, **kwargs):
+        auth.save_credentials(
+            {"server_url": "https://other.example", "cli_token": "other"}
+        )
+        return post(url, **kwargs)
+
+    monkeypatch.setattr(service.httpx, "post", switch_login)
+    assert not service._check_once(service._read_state())
+    assert not push.calls
+    assert "update" not in service._read_state()
+
+
 @pytest.mark.parametrize("reason", ["disabled", "stopped", "stale"])
 def test_pending_notice_requires_active_service(push, reason):
     from client import status
@@ -1121,6 +1142,7 @@ def test_service_setup_without_relay_never_calls_manager(device_home, monkeypatc
     monkeypatch.setenv("TOKENAGE_SERVICE_UPDATE", "1")
     monkeypatch.setattr(relay, "live_port", lambda: None)
     monkeypatch.setattr(service, "_manager", lambda: pytest.fail("service manager"))
+    monkeypatch.setattr(setup, "RELAY_WAIT_SECONDS", 0)
     assert setup._available_relay(start_service=True) is None
 
 

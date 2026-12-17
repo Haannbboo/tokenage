@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import ssl
+import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -156,7 +157,7 @@ def test_ignored_pin_warning(monkeypatch, tmp_path, setup_update, capsys):
 )
 @pytest.mark.parametrize("check", [False, True])
 def test_resolve_failure(error, reason, check, monkeypatch, capsys, setup_update):
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise error
 
     monkeypatch.setattr(update, "_resolve_target", fail)
@@ -333,7 +334,7 @@ def test_list_prints_or_picks(tty, yes, monkeypatch, setup_update, capsys):
     monkeypatch.setattr(
         update,
         "_resolve_target",
-        lambda *args: (
+        lambda *args, **kwargs: (
             ("0.1.30", "a" * 40) if args[1].endswith("0.1.30") else ("0.1.28", "b" * 40)
         ),
     )
@@ -431,7 +432,9 @@ def test_active_snapshot_drives_switch_and_downgrade_guard(
     (tmp_path / "client/VERSION").write_text(active_version + "\n")
     (tmp_path / "client/COMMIT").write_text(active_commit)
     monkeypatch.setattr(update, "client_commit", lambda: "c" * 40)
-    monkeypatch.setattr(update, "_resolve_target", lambda *args: ("0.1.28", "b" * 40))
+    monkeypatch.setattr(
+        update, "_resolve_target", lambda *args, **kwargs: ("0.1.28", "b" * 40)
+    )
     assert (
         update.run_update(
             check=True, dry_run=False, version="0.1.28" if explicit_version else None
@@ -498,3 +501,90 @@ def test_installed_summary_uses_active_snapshot_commit(tmp_path, monkeypatch, ca
 
     assert update.run_update(check=True, dry_run=False) == 0
     assert "Installed client  0.1.28  (commit bbbbbbb)" in capsys.readouterr().out
+
+
+def test_service_update_uses_pinned_noninteractive_installer(
+    monkeypatch, tmp_path, setup_update
+):
+    from types import SimpleNamespace
+
+    (tmp_path / "install.sh").write_text(SCRIPT)
+    urls = []
+
+    def fetch(url, timeout):
+        urls.append(url)
+        return update.urlopen(url, timeout=timeout)
+
+    monkeypatch.setattr(update, "build_opener", lambda *_: SimpleNamespace(open=fetch))
+    deadlines = []
+    output = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(output))
+
+    def bounded(command, timeout, env=None):
+        assert b"Switching client" in output.getvalue()
+        if env:
+            assert b"Updating client" in output.getvalue()
+        deadlines.append(timeout)
+        return update._run(command, env)
+
+    monkeypatch.setattr(update, "_run_bounded", bounded)
+    reasons = []
+    assert (
+        update.update_client(
+            version="0.1.21", from_service=True, on_failure=reasons.append
+        )
+        == 1
+    )
+    assert reasons == ["incompatible pinned installer"]
+    assert (
+        urls[0]
+        == "https://api.github.com/repos/fork/tracker/commits/refs/tags/client-v0.1.21"
+    )
+    curl = setup_update[0][0]
+    assert (
+        "https://raw.githubusercontent.com/fork/tracker/" + "b" * 40 + "/install.sh"
+        in curl
+    )
+    assert curl[curl.index("--proto-redir") + 1] == "=https"
+    assert "--max-time" in curl
+    assert "host.test" not in str(curl)
+    assert len(setup_update) == 1  # Old installer lacks the restart guard.
+    monkeypatch.setitem(globals(), "SCRIPT", SCRIPT + "# TOKENAGE_SERVICE_UPDATE")
+    (tmp_path / "client/VERSION").write_text("0.1.21")
+    assert update.update_client(version="0.1.21", from_service=True) == 0
+    assert deadlines == [35, 35, 300]
+    _, env = setup_update[-1]
+    assert env["TOKENAGE_SERVER"] == "https://host.test"
+    assert env["TOKENAGE_SERVICE_UPDATE"] == env["TOKENAGE_SKIP_LOGIN"] == "1"
+    assert env["TOKENAGE_INSTALL_COMMIT"] == "b" * 40
+
+
+@pytest.mark.parametrize(
+    "value", [None, "1.2.3\n", "1.2.3/evil", "１.2.3", "1" * 33 + ".0.0"]
+)
+def test_service_rejects_bad_pin_before_download(value, setup_update):
+    assert update.update_client(version=value, from_service=True) == 1
+    assert setup_update == []
+
+
+@pytest.mark.parametrize("ignores_term", [False, True])
+def test_service_timeout_stops_installer_group(monkeypatch, ignores_term):
+    import signal
+    import subprocess
+    from unittest.mock import MagicMock, call
+
+    proc = MagicMock()
+    proc.__enter__.return_value = proc
+    timeout = subprocess.TimeoutExpired("sh", 1)
+    proc.wait.side_effect = [timeout, timeout if ignores_term else 1]
+    monkeypatch.setattr(update.subprocess, "Popen", lambda *args, **kwargs: proc)
+    monkeypatch.setattr(update.os, "killpg", proc.killpg)
+    assert update._run_bounded(["sh"], 1) == 1
+    expected = [
+        call.wait(timeout=1),
+        call.killpg(proc.pid, signal.SIGTERM),
+        call.wait(timeout=10),
+    ]
+    if ignores_term:
+        expected.append(call.killpg(proc.pid, signal.SIGKILL))
+    assert proc.method_calls == expected

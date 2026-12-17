@@ -101,6 +101,14 @@ for command_name in curl tar sed awk mktemp mkdir mv ln rm cp chmod readlink cat
   command -v "$command_name" >/dev/null 2>&1 || fail "required command not found: $command_name"
 done
 
+# Keep unattended downloads on HTTPS and bound each transfer as well as
+# the parent service's overall installer deadline.
+if [ "${TOKENAGE_SERVICE_UPDATE:-}" = 1 ]; then
+  curl() {
+    command curl -q --proto =https --proto-redir =https --max-time 120 "$@"
+  }
+fi
+
 # Server-only installs ignore even invalid pins.
 validate_client_version() {
   [ "$CLIENT_PINNED" = 1 ] || return 0
@@ -530,15 +538,22 @@ EOF
   return "$prune_rc"
 )
 
-# Restart the new snapshot immediately after the swap.
+# A self-updating service exits under its supervisor after the installer returns.
 INSTALL_RC=0
-TOKENAGE_CLIENT_COMMIT=$COMMIT PYTHONPATH=$VERSION_DIR \
-  "$VERSION_DIR/.venv/bin/python" -P -m client client restart --if-running || {
-    printf '%s\n' 'tokenage: error: client update installed, but service restart failed' >&2
-    INSTALL_RC=1
-  }
+if [ "${TOKENAGE_SERVICE_UPDATE:-}" != 1 ]; then
+  TOKENAGE_CLIENT_COMMIT=$COMMIT PYTHONPATH=$VERSION_DIR \
+    "$VERSION_DIR/.venv/bin/python" -P -m client client restart --if-running || {
+      printf '%s\n' 'tokenage: error: client update installed, but service restart failed' >&2
+      INSTALL_RC=1
+    }
+fi
 
-if [ "$SKIP_LOGIN" = 1 ]; then
+if [ "${TOKENAGE_SERVICE_UPDATE:-}" = 1 ] &&
+    ! grep -q TOKENAGE_SERVICE_UPDATE "$VERSION_DIR/client/setup.py" 2>/dev/null; then
+  # Older snapshots can call the service manager during setup. Leave existing
+  # wiring intact on a rollback to one of those releases.
+  say "Keeping agent configuration for this older client."
+elif [ "$SKIP_LOGIN" = 1 ]; then
   say "Refreshing agent configuration with the updated client..."
   TOKENAGE_CLIENT_COMMIT=$COMMIT PYTHONPATH=$VERSION_DIR \
     "$VERSION_DIR/.venv/bin/python" -P -m client setup && SETUP_RC=0 || SETUP_RC=$?

@@ -402,7 +402,7 @@ def _available_relay(*, start_service: bool, wait: bool = True) -> str | None:
     try:
         if (port := live_port()) is not None:
             return relay_endpoint(port)
-        if not wait:
+        if not wait or os.environ.get("TOKENAGE_SERVICE_UPDATE") == "1":
             return None
         status = service.service_status()
         if not status["running"]:

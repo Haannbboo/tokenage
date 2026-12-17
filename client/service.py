@@ -29,9 +29,13 @@ from typing import Any
 
 import httpx
 
+from client import update
 from client.auth import save_private_object
+from client.auto_update import UpdateState, enabled
 from client.paths import (
+    PACKAGE_ROOT,
     client_commit,
+    client_root,
     client_version,
     display_endpoint,
     is_relay_endpoint,
@@ -52,7 +56,11 @@ from client.setup import (
     relay_opt_in,
     wiring_lock,
 )
-from protocol.device_status import DeviceStatusReport
+from protocol.device_status import (
+    ClientVersions,
+    DeviceStatusReport,
+    DeviceStatusResponse,
+)
 
 CHECK_INTERVAL_SECONDS = 60.0
 REPORT_TIMEOUT_SECONDS = 10.0
@@ -70,7 +78,7 @@ def state_path() -> Path:
     """The daemon's last-check record, shown by ``status``.
 
     Structure: ``{"last_check_at": int | null, "last_report_at": int | null,
-    "last_report_status": str | null}`` (unix seconds). The daemon rewrites it
+    "last_report_status": str | null, "update": ...}`` (unix seconds). The daemon rewrites it
     atomically on every check. Liveness comes from the OS service manager, never
     from this file.
     """
@@ -130,7 +138,11 @@ def _launcher() -> Path | None:
 
 
 def _service_env() -> dict[str, str]:
-    env = {"TOKENAGE_HOME": str(tracker_home()), "TOKENAGE_SKIP_BANNER": "1"}
+    env = {
+        "TOKENAGE_SUPERVISED": "1",
+        "TOKENAGE_HOME": str(tracker_home()),
+        "TOKENAGE_SKIP_BANNER": "1",
+    }
     # systemd/launchd start services with a bare PATH, so agents installed in
     # ~/.local/bin and the like would read as missing; keep the user's PATH
     # from when the service was installed (`client start` rewrites it).
@@ -415,12 +427,19 @@ def _report_target() -> tuple[str, dict[str, str]] | None:
     return None
 
 
-def _report_once(state: dict[str, Any], payload: dict[str, Any]) -> None:
+def update_state() -> UpdateState:
+    return UpdateState.restore(_read_state().get("update"))
+
+
+def _report_once(
+    state: dict[str, Any], payload: dict[str, Any]
+) -> ClientVersions | None:
     """Send this device's status to its server, if it has one. Never raises."""
     try:
         target = _report_target()
         if target is None:
-            return
+            state.pop("update", None)
+            return None
         server_url, headers = target
         response = httpx.post(
             f"{server_url}/devices/status",
@@ -429,12 +448,73 @@ def _report_once(state: dict[str, Any], payload: dict[str, Any]) -> None:
             timeout=REPORT_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
-    except Exception:
+    except Exception as exc:
         state["last_report_status"] = "failed"
-        logger.exception("device report failed")
-        return
+        status = (
+            exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        )
+        logger.warning(
+            "device report failed (%s, status %s)", type(exc).__name__, status
+        )
+        return None
     state["last_report_at"] = int(time.time())
     state["last_report_status"] = "ok"
+    if response.status_code == 204:
+        return ClientVersions()
+    try:
+        return DeviceStatusResponse.model_validate_json(response.content).client
+    except ValueError:
+        logger.warning("invalid device status reply")
+        return None
+
+
+def _apply_update(
+    state: dict[str, Any], versions: ClientVersions, installed: str
+) -> bool:
+    plan = UpdateState.restore(state.get("update"))
+    now = int(time.time())
+    managed = (
+        os.environ.get("TOKENAGE_SUPERVISED") == "1"
+        and not os.environ.get("TOKENAGE_ROOT")
+        and client_root() == PACKAGE_ROOT
+        and enabled()
+    )
+    if not plan.schedule(versions, installed, now, managed):
+        state["update"] = plan.model_dump()
+        return False
+
+    before = update.installed_snapshot()
+    logger.info("starting client update to %s", plan.pending)
+    plan.begin(now)
+    state["update"] = plan.model_dump()
+    _write_state(state)
+    try:
+        success = (
+            update.update_client(
+                version=plan.pending, from_service=True, on_failure=plan.record_failure
+            )
+            == 0
+        )
+    except Exception as exc:
+        plan.record_failure(f"update raised {type(exc).__name__}")
+        success = False
+    changed = update.installed_snapshot() != before
+    plan.finish(success, int(time.time()))
+    if success:
+        logger.info("client update to %s succeeded", plan.last_target)
+    else:
+        logger.warning(
+            "client update to %s failed (%s), retry after %s",
+            plan.last_target,
+            plan.last_failure,
+            plan.due_at,
+        )
+    if changed:
+        logger.info("exiting with %s for supervisor restart", os.EX_TEMPFAIL)
+    else:
+        logger.info("client snapshot unchanged, continuing without restart")
+    state["update"] = plan.model_dump()
+    return changed
 
 
 def _refresh_providers(agents: dict[str, dict[str, Any]]) -> None:
@@ -498,13 +578,23 @@ def _reconcile_relay(*, stopping: bool = False) -> None:
             )
 
 
-def _check_once(state: dict[str, Any]) -> None:
+def _check_once(state: dict[str, Any]) -> bool:
     _reconcile_relay()
     payload = health_payload()
     _refresh_providers(payload["agents"])
     state["last_check_at"] = payload["collected_at"]
-    _report_once(state, payload)
-    _write_state(state)
+    versions = _report_once(state, payload)
+    restart = versions is not None and _apply_update(
+        state, versions, payload["client_version"]
+    )
+    try:
+        _write_state(state)
+    except OSError:
+        if not restart:
+            raise
+        # The snapshot has already switched. A stale status file must not
+        # leave the old process running and repeatedly installing the target.
+        logger.warning("could not record client update result")
     agents = payload["agents"].values()
     logger.info(
         "device check: %s/%s agents configured, %s matching",
@@ -512,6 +602,7 @@ def _check_once(state: dict[str, Any]) -> None:
         len(agents),
         sum(1 for agent in agents if agent["endpoint_matches"] is True),
     )
+    return restart
 
 
 def run_foreground() -> int:
@@ -533,6 +624,7 @@ def run_foreground() -> int:
     signal.signal(signal.SIGINT, _request_stop)
 
     state: dict[str, Any] = {
+        "update": update_state().model_dump(),
         "last_check_at": None,
         "last_report_at": None,
         "last_report_status": None,
@@ -566,7 +658,10 @@ def run_foreground() -> int:
     try:
         while not stop:
             try:
-                _check_once(state)
+                if _check_once(state):
+                    # Both supervisors relaunch the launcher on a failed exit.
+                    # Returning here still drains the normal shutdown path.
+                    return os.EX_TEMPFAIL
             except Exception:
                 # A broken agent config must fail the check, never the daemon.
                 logger.exception("device check failed")

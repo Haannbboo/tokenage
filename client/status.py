@@ -18,7 +18,9 @@ _LABEL_WIDTH = 12
 def collect() -> dict[str, Any]:
     """The device status report the service sends, plus the local sign-in."""
     from client.auth import load_credentials
-    from client.service import health_payload
+    from client.auto_update import enabled
+    from client.service import health_payload, update_state
+    from client.update_notice import notice
 
     credentials = load_credentials() or {}
     signed_in = bool(credentials.get("cli_token") or credentials.get("server_url"))
@@ -34,6 +36,14 @@ def collect() -> dict[str, Any]:
     port = live_port()
     relay = {"port": port or relay_port(), "state": "running" if port else "stopped"}
     data = {**health_payload(), "account": account, "proxy": _proxy()}
+    if not enabled():
+        data["auto_update"] = False
+    plan = update_state()
+    if signed_in and (plan.recommended or plan.min):
+        data["update"] = {
+            **plan.model_dump(),
+            "notice": notice(plan.model_dump(), data["client_version"]),
+        }
     if relay["state"] == "running" or any(
         is_relay_endpoint(agent["configured_endpoint"])
         for agent in data["agents"].values()
@@ -107,6 +117,30 @@ def render(data: dict[str, Any]) -> str:
 
     def row(label: str, value: str) -> None:
         lines.append(f"  {label:<{_LABEL_WIDTH}}{value}")
+
+    if data.get("auto_update") is False:
+        lines.append("  automatic updates are off")
+    if plan := data.get("update"):
+        row("recommended", plan["recommended"] or "unset")
+        if plan["min"]:
+            row("minimum", plan["min"])
+        row(
+            "update",
+            f"pending {plan['pending']}" if plan["pending"] else "none pending",
+        )
+        if plan["pending"] and plan["due_at"]:
+            from datetime import datetime
+
+            row(
+                "due after",
+                datetime.fromtimestamp(plan["due_at"]).isoformat(timespec="minutes"),
+            )
+        if plan["last_result"] in {"failed", "started"}:
+            reason = plan.get("last_failure")
+            detail = f" ({reason})" if reason else ""
+            row("last update", f"{plan['last_target']} {plan['last_result']}{detail}")
+        if plan["notice"]:
+            lines.append(f"  {plan['notice']}")
 
     account = data["account"]
     if account["signed_in"]:

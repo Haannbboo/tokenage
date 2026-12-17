@@ -52,6 +52,11 @@ models:
       output: 2.1
       cacheRead: 0.084
 
+# Optional client updates. Restart the server after changing these settings.
+# client:
+#   recommended_version: "0.2.5"  # Recommend a tag. Downgrades are manual.
+#   min_version: "0.2.0"          # Notify clients below this version.
+
 server:
   # Complete public origin for URLs handed to clients (OTLP at <url>/otlp).
   # Include a port unless a proxy serves the default port 80/443.

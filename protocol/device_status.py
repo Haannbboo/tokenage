@@ -4,6 +4,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field, StringConstraints
 
+from protocol.version import MAX_VERSION_LENGTH, VERSION_PATTERN
+
 # Agent names and statuses are bounded strings, not enums: clients release
 # independently, and a client that learns a new agent must not be rejected by
 # an older server.
@@ -29,3 +31,17 @@ class DeviceStatusReport(BaseModel):
     collected_at: int
     agents: dict[AgentName, AgentHealth] = Field(max_length=32)
     detected: dict[AgentName, AgentDetected] = Field(max_length=32)
+
+
+ReleaseVersion = Annotated[
+    str, StringConstraints(pattern=VERSION_PATTERN, max_length=MAX_VERSION_LENGTH)
+]
+
+
+class ClientVersions(BaseModel):
+    recommended: ReleaseVersion | None = None
+    min: ReleaseVersion | None = None
+
+
+class DeviceStatusResponse(BaseModel):
+    client: ClientVersions

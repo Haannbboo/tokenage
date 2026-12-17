@@ -691,10 +691,13 @@ def _run_in_terminal(
     return bytes(output)
 
 
-@pytest.mark.parametrize("restart_fails", [False, True])
+@pytest.mark.parametrize(
+    "restart_fails, service_update", [(False, False), (True, False), (False, True)]
+)
 def test_updater_skip_login_mode_preserves_existing_credentials(
     tmp_path: Path,
     restart_fails: bool,
+    service_update: bool,
 ) -> None:
     home, fake_bin, archive = _fixture(tmp_path)
     stale = home / ".tokenage" / "versions" / "stale"
@@ -712,6 +715,7 @@ def test_updater_skip_login_mode_preserves_existing_credentials(
         "TOKENAGE_FAKE_PYTHON_LOG": str(tmp_path / "python.log"),
         "TOKENAGE_SKIP_LOGIN": "1",
         "TOKENAGE_FAKE_RESTART_FAIL": "1" if restart_fails else "0",
+        "TOKENAGE_SERVICE_UPDATE": "1" if service_update else "0",
     }
 
     result = subprocess.run(
@@ -727,14 +731,20 @@ def test_updater_skip_login_mode_preserves_existing_credentials(
     )
     log = (tmp_path / "python.log").read_text()
     assert "-m client check-server --server https://host.example" in log
-    assert "-P -m client setup" in log
-    assert "-P -m client client restart --if-running" in log
+    # This fixture models a legacy snapshot with no service-aware setup.
+    assert ("-P -m client setup" in log) is not service_update
+    assert ("-P -m client client restart --if-running" in log) is not service_update
     assert stale.exists() == restart_fails
     if restart_fails:
         assert "service restart failed" in result.stderr
         return
     assert "login" not in log
-    assert "Existing credentials were preserved; sign-in skipped." in result.stdout
+    if service_update:
+        assert "Keeping agent configuration" in result.stdout
+        curl_args = (tmp_path / "uv.log.curl-args").read_text()
+        assert "--proto =https --proto-redir =https --max-time 120" in curl_args
+    else:
+        assert "Existing credentials were preserved; sign-in skipped." in result.stdout
     assert (home / ".tokenage" / "credentials.json").read_text() == (
         '{"token":"keep"}\n'
     )

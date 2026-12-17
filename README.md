@@ -146,6 +146,26 @@ tokenage update --list
 tokenage --help
 ```
 
+### Automatic client updates
+
+The client checks the server’s recommendation about once a minute. An installed
+client supervised by systemd or launchd waits up to 30 minutes before upgrading
+within the same major version and restarting. It downloads the installer from
+the tagged commit in the GitHub repository recorded in its active snapshot.
+Only releases that include support for automatic updates can be installed this way.
+
+Clients never downgrade automatically. A different major version, a source
+checkout or an unsupervised service gets a notice with the exact command,
+`tokenage update --version X.Y.Z`. Clients below the required minimum always
+see a notice, even when an automatic upgrade is pending. To receive notices
+only, set `auto_update: false` at the top level of
+`~/.tokenage/client.yaml`. Run `tokenage status` to see the recommendation,
+pending update or last failure.
+
+Keep the same `client.*` settings on every server node. Rolling back to a
+release that predates automatic updates requires another manual update to
+move forward again.
+
 ## Development
 <details>
 <summary><b>Development setup</b></summary>

@@ -1247,3 +1247,21 @@ def test_cli_notice_is_light_and_skips_internal_commands(push, monkeypatch, caps
     assert not capsys.readouterr().err
     assert cli.main(["setup"]) == 0
     assert "tokenage update --version 2.0.0" in capsys.readouterr().err
+
+
+def test_missing_versions_preserve_update_plan(push, monkeypatch, caplog):
+    push.versions = {"recommended": "1.2.4", "min": "1.2.4"}
+    assert not service._check_once({})
+    plan = service._read_state()["update"]
+    assert plan["due_at"] == push.now + 120
+    push.now += 60
+    monkeypatch.setattr(
+        service.httpx,
+        "post",
+        lambda url, **kw: httpx.Response(
+            200, json={}, request=httpx.Request("POST", url)
+        ),
+    )
+    assert not service._check_once(service._read_state())
+    assert service._read_state()["update"] == plan
+    assert "invalid device status reply" not in caplog.text

@@ -63,6 +63,7 @@ PROJECT_MODULES = [
     "src.api",
     "src.auth",
     "src.cli",
+    "src.client_versions",
     "src.database",
     "src.pricing",
     "src.schema_migrations",
@@ -195,6 +196,7 @@ def runtime_ports_module(load_module: Callable[[str], ModuleType]) -> ModuleType
 # data will leak between fresh_db tests and cause spurious failures.
 # Verify with: list of tables should match inspect(engine).get_table_names()
 _TRUNCATE_TABLES = [
+    "server_settings",
     "price_snapshots",
     "usage_hourly",
     "tool_calls",
@@ -291,6 +293,8 @@ def fresh_db(_session_db: str, monkeypatch: pytest.MonkeyPatch):
     from src.pricing.snapshots import _SNAPSHOT_IDS
 
     _SNAPSHOT_IDS.pop(engine, None)
+    if "src.client_versions" in sys.modules:
+        sys.modules["src.client_versions"].reset_cache()
 
     return SimpleNamespace(
         db_path=db_path,

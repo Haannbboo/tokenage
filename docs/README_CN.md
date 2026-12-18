@@ -159,8 +159,12 @@ tokenage --help
 `~/.tokenage/client.yaml` 顶层设置 `auto_update: false`。运行 `tokenage status`
 可查看推荐版本、待执行的更新和上次失败情况。
 
-所有服务器节点的 `client.*` 配置应保持一致。若手动回退到不支持自动更新的旧版本，
-之后必须再次手动升级。
+在任一服务器节点运行 `tokenage server client-version` 可查看当前设置。
+使用 `tokenage server client-version set X.Y.Z [--min A.B.C]` 推荐已发布的版本，
+或使用 `tokenage server client-version clear` 清除两项设置。
+更改会在一分钟内对共享同一数据库的所有节点生效，无需重启。
+
+若手动回退到不支持自动更新的旧版本，之后必须再次手动升级。
 
 ## 开发
 <details>

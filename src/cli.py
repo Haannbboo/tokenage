@@ -74,6 +74,48 @@ def run_token_command(argv: list[str]) -> int:
     return 0
 
 
+def run_client_version_command(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog=f"{PROG} client-version",
+        description="Show or change pushed client versions.",
+    )
+    actions = parser.add_subparsers(dest="action")
+    set_version = actions.add_parser("set", help="recommend a release")
+    set_version.add_argument("recommended", metavar="RECOMMENDED")
+    set_version.add_argument("--min", help="warn below MIN (omit to clear)")
+    actions.add_parser("clear", help="remove both versions")
+    args = parser.parse_args(argv)
+
+    from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+    from src.client_versions import read_versions, validate_versions, write_versions
+    from src.database import init_db
+
+    if args.action == "set":
+        try:
+            validate_versions(args.recommended, args.min)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    try:
+        init_db()
+        if args.action == "set":
+            write_versions(args.recommended, args.min)
+        elif args.action == "clear":
+            write_versions(None, None)
+        versions = read_versions()
+    except IntegrityError:
+        print("Client versions changed concurrently, run again.", file=sys.stderr)
+        return 1
+    except SQLAlchemyError as exc:
+        print(f"Client version database error ({type(exc).__name__}).", file=sys.stderr)
+        return 1
+    print(
+        f"recommended: {versions.recommended or 'unset'}, min: {versions.min or 'unset'}"
+    )
+    return 0
+
+
 def run_login_link_command() -> int:
     from src.auth import get_local_owner
     from src.auth.google import store_login_code
@@ -97,6 +139,8 @@ def run_login_link_command() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "client-version":
+        return run_client_version_command(args[1:])
     if args and args[0] == "token":
         return run_token_command(args[1:])
     if args and args[0] == "login-link":
@@ -108,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             return ops.COMMANDS[args[0]]()
         return ops.COMMANDS[args[0]](args[1:])
-    commands = " | ".join(["login-link", *ops.COMMANDS])
+    commands = " | ".join(["client-version", "login-link", *ops.COMMANDS])
     print(
         f"usage: {PROG} token create|revoke --email <email> | {commands}",
         file=sys.stderr,

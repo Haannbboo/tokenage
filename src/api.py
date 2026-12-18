@@ -21,7 +21,6 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from protocol import MAX_SUPPORTED_GENERATION, MIN_SUPPORTED_GENERATION
 from protocol.device_status import (
-    ClientVersions,
     DeviceStatusReport,
     DeviceStatusResponse,
 )
@@ -44,6 +43,7 @@ from .auth import (
 )
 from .auth import router as auth_router
 from .auth.tokens import list_user_devices, set_device_status
+from .client_versions import cached_client_versions
 from .database import (
     Device,
     SessionFilters,
@@ -177,6 +177,7 @@ def _parse_device_status_json(raw: str | None) -> dict | None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    cached_client_versions(wait=False)
     from .pricing.refresh import pricing_refresh_lifespan
 
     async with consumer_lifespan(), pricing_refresh_lifespan():
@@ -871,13 +872,7 @@ def post_device_status(
         client_version=report.client_version,
         client_commit=report.client_commit,
     )
-    versions = CONFIG.get("client", {})
-    return DeviceStatusResponse(
-        client=ClientVersions(
-            recommended=versions.get("recommended_version"),
-            min=versions.get("min_version"),
-        )
-    )
+    return DeviceStatusResponse(client=cached_client_versions())
 
 
 @app.post(

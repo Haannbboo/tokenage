@@ -5,8 +5,6 @@ from typing import Any
 
 import yaml
 
-from protocol.version import client_version, version_key
-
 from ..utils import replace_contents as _replace_contents
 from . import merge as merge_helpers
 from .models import expand_path, get_config_path, get_tracker_home
@@ -24,6 +22,15 @@ def load_config(path: str | None = None) -> dict[str, Any]:
         config = yaml.safe_load(config_file)
 
     config = config or {}
+    if (
+        "client" in config
+        or "TOKENAGE_CLIENT__RECOMMENDED_VERSION" in os.environ
+        or "TOKENAGE_CLIENT__MIN_VERSION" in os.environ
+    ):
+        logging.warning(
+            "Ignoring legacy client version settings in config or environment. "
+            "Use tokenage server client-version instead."
+        )
     server = config.setdefault("server", {})
     db = config.setdefault("db", {})
     config.setdefault("models", {})
@@ -38,30 +45,6 @@ def load_config(path: str | None = None) -> dict[str, Any]:
         "port": metrics.port,
         "allowed_hosts": list(metrics.allowed_hosts),
     }
-
-    client = config.get("client")
-    if client is None:
-        client = {}
-    elif not isinstance(client, dict):
-        logging.warning("Ignoring invalid client config, expected a mapping")
-        client = {}
-    config["client"] = client
-    for key in ("recommended_version", "min_version"):
-        value = os.environ.get(f"TOKENAGE_CLIENT__{key.upper()}", client.get(key))
-        if value is None or value == "":
-            client.pop(key, None)
-        elif client_version(value) is None:
-            logging.warning(
-                "Ignoring invalid client.%s, expected MAJOR.MINOR.PATCH", key
-            )
-            client.pop(key, None)
-        else:
-            client[key] = value
-
-    minimum = client.get("min_version")
-    recommended = client.get("recommended_version")
-    if minimum and recommended and version_key(minimum) > version_key(recommended):
-        logging.warning("client.min_version exceeds client.recommended_version")
 
     auth = config.setdefault("auth", {})
     auth.setdefault("provider", "local")

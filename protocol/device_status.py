@@ -44,4 +44,5 @@ class ClientVersions(BaseModel):
 
 
 class DeviceStatusResponse(BaseModel):
-    client: ClientVersions
+    # Omitted while unknown. An empty object explicitly withdraws the rollout.
+    client: ClientVersions | None = None

@@ -162,9 +162,14 @@ only, set `auto_update: false` at the top level of
 `~/.tokenage/client.yaml`. Run `tokenage status` to see the recommendation,
 pending update or last failure.
 
-Keep the same `client.*` settings on every server node. Rolling back to a
-release that predates automatic updates requires another manual update to
-move forward again.
+Run `tokenage server client-version` on any server node to see the current
+settings. Use `tokenage server client-version set X.Y.Z [--min A.B.C]` to
+recommend a published release or `tokenage server client-version clear` to
+remove both settings. All nodes sharing the database pick up changes within
+a minute without a restart.
+
+Rolling back to a release that predates automatic updates requires another
+manual update to move forward again.
 
 ## Development
 <details>

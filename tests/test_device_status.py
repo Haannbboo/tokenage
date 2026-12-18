@@ -420,6 +420,28 @@ def test_failed_refresh_expires_warm_cache(fresh_db, monkeypatch):
     assert versions.cached_client_versions() == versions.ClientVersions()
 
 
+def test_slow_read_expires_cache_from_read_start(fresh_db, monkeypatch):
+    from src import client_versions as versions
+
+    now = 100.0
+    monkeypatch.setattr(versions, "monotonic", lambda: now)
+    expected = versions.ClientVersions(recommended="1.2.3")
+
+    def read():
+        nonlocal now
+        now += 30
+        return expected
+
+    monkeypatch.setattr(versions, "read_versions", read)
+    assert versions.cached_client_versions() is expected
+    versions._reader.join(2)
+
+    now = 399.0
+    assert versions._cached_at(now) is expected
+    now = 400.0
+    assert versions._cached_at(now) is None
+
+
 def test_warm_cache_never_waits_for_refresh(fresh_db, monkeypatch):
     from unittest.mock import patch
 

@@ -78,6 +78,7 @@ def reset_cache() -> None:
 def _refresh() -> None:
     global _cached, _last_success, _next_read
     try:
+        started = monotonic()
         versions = read_versions()
     except Exception as exc:
         with _lock:
@@ -90,8 +91,8 @@ def _refresh() -> None:
     with _lock:
         if _reader is threading.current_thread():  # Ignore reads predating a reset.
             _cached = versions
-            _last_success = monotonic()
-            _next_read = _last_success + 60
+            _last_success = started
+            _next_read = started + 60
 
 
 def _cached_at(now: float) -> ClientVersions | None:

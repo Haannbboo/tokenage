@@ -7,25 +7,32 @@ Updating the server clone is ``tokenage server update``.
 
 from __future__ import annotations
 
+import fcntl
 import json
+import logging
 import os
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import urlopen
+from urllib.request import HTTPRedirectHandler, build_opener, urlopen
 
 from client import prompts
-from client.paths import client_commit, client_root, client_version
+from client.paths import client_commit, client_root, client_version, tracker_home
+from client.update_notice import INSTALL_TIMEOUT, update_binding
+from protocol.version import client_version as valid_version
+from protocol.version import version_key
 
+logger = logging.getLogger(__name__)
 INSTALLER_PATH = "/install.sh"
-_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 
 
@@ -39,7 +46,7 @@ def _installed_client_version() -> str:
     if root:
         try:
             return (root / "client/VERSION").read_text(encoding="utf-8").strip()
-        except OSError:
+        except (OSError, UnicodeError):
             pass
     return client_version()
 
@@ -50,14 +57,21 @@ def _installed_client_commit() -> str | None:
     if root:
         try:
             value = (root / "client/COMMIT").read_text(encoding="utf-8").strip().lower()
-        except OSError:
+        except (OSError, UnicodeError):
             return None
         return value if _COMMIT_RE.fullmatch(value) else None
     return client_commit()
 
 
-def _version_key(version: str) -> tuple[int, ...]:
-    return tuple(map(int, version.split(".")))
+def installed_snapshot() -> tuple[str, str | None]:
+    return _installed_client_version(), _installed_client_commit()
+
+
+class _HTTPSRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise ValueError("insecure redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _installer_source(installer: Path) -> tuple[str, str]:
@@ -73,24 +87,25 @@ def _installer_source(installer: Path) -> tuple[str, str]:
 
 
 def _resolve_target(
-    repository: str, branch: str, pin: str | None = None
+    repository: str, branch: str, pin: str | None = None, *, https_only: bool = False
 ) -> tuple[str, str]:
     """Find the commit and client version the installer would install."""
+    fetch = build_opener(_HTTPSRedirect()).open if https_only else urlopen
     sha = pin
     if sha is None:
-        with urlopen(
+        with fetch(
             f"https://api.github.com/repos/{repository}/commits/{quote(branch, safe='/' if branch.startswith('refs/tags/') else '')}",
             timeout=5,
         ) as response:
             sha = json.load(response)["sha"]
     if not isinstance(sha, str) or not _COMMIT_RE.fullmatch(sha):
         raise ValueError("invalid source commit")
-    with urlopen(
+    with fetch(
         f"https://raw.githubusercontent.com/{repository}/{sha}/client/VERSION",
         timeout=5,
     ) as response:
         version = response.read(128).decode("utf-8").strip()
-    if not _VERSION_RE.fullmatch(version):
+    if not valid_version(version):
         raise ValueError("invalid client version")
     return version, sha
 
@@ -116,9 +131,9 @@ def _list_versions(repository: str) -> list[str]:
         if not name.startswith("refs/tags/client-v"):
             continue
         version = name[len("refs/tags/client-v") :]
-        if _VERSION_RE.fullmatch(version):
+        if valid_version(version):
             versions.add(version)
-    return sorted(versions, key=_version_key, reverse=True)
+    return sorted(versions, key=version_key, reverse=True)
 
 
 def _failure_reason(exc: Exception) -> str:
@@ -151,6 +166,31 @@ def _run(command: list[str], env: dict[str, str] | None = None) -> int:
     return subprocess.run(command, env=env).returncode
 
 
+def _run_bounded(
+    command: list[str], timeout: int, env: dict[str, str] | None = None
+) -> int:
+    # Stop the installer and its children together so a timed-out download
+    # cannot finish and switch snapshots after we have recorded a failure.
+    with subprocess.Popen(
+        command, env=env, start_new_session=True, stdin=subprocess.DEVNULL
+    ) as proc:
+        try:
+            return proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                # Give install.sh time to remove its staging directory.
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            logger.warning("client update timed out after %s seconds", timeout)
+            print("tokenage: client update timed out.", file=sys.stderr)
+            return 1
+
+
 def update_client(
     target_commit: str | None = None,
     *,
@@ -158,23 +198,34 @@ def update_client(
     dry_run: bool = False,
     version: str | None = None,
     list_versions: bool = False,
+    from_service: bool = False,
+    service_target: tuple[str, str] | None = None,
+    on_failure: Callable[[str], None] = logger.warning,
 ) -> int:
     """Install the newest client snapshot without starting a new login."""
     from client.auth import load_credentials, normalize_server_url
 
-    if version is not None and not _VERSION_RE.fullmatch(version):
+    if (from_service or version is not None) and not valid_version(version):
         print(
             "tokenage: invalid client version; expected MAJOR.MINOR.PATCH.",
             file=sys.stderr,
         )
         return 1
 
-    raw = (load_credentials() or {}).get("server_url")
+    if from_service:
+        if not service_target:
+            on_failure("missing update login")
+            return 1
+        raw: str | None = service_target[0]
+    else:
+        raw = (load_credentials() or {}).get("server_url")
     try:
         server_url = normalize_server_url(raw) if isinstance(raw, str) and raw else None
     except ValueError:
         server_url = None
     if not server_url:
+        if from_service:
+            on_failure("missing or invalid server URL")
         print(
             "tokenage: cannot update the client without a server; run "
             "tokenage login --server <url> first.",
@@ -185,8 +236,27 @@ def update_client(
         installer = Path(work) / "install.sh"
         curl = shutil.which("curl")
         if curl is None:
+            if from_service:
+                on_failure("curl not found")
             print("tokenage: curl is required to update the client.", file=sys.stderr)
             return 1
+        if from_service:
+            root = client_root()
+            if not root:
+                on_failure("no installed client snapshot")
+                print("tokenage: no installed client snapshot.", file=sys.stderr)
+                return 1
+            return _update_from_installer(
+                root / "install.sh",
+                str(server_url),
+                None,
+                False,
+                False,
+                version=version,
+                service_download=(curl, installer),
+                service_target=service_target,
+                on_failure=on_failure,
+            )
         if _run([curl, "-fsSL", f"{server_url}{INSTALLER_PATH}", "-o", str(installer)]):
             print(
                 f"tokenage: could not download the installer from {server_url}.",
@@ -213,6 +283,9 @@ def _update_from_installer(
     *,
     version: str | None = None,
     list_versions: bool = False,
+    service_download: tuple[str, Path] | None = None,
+    service_target: tuple[str, str] | None = None,
+    on_failure: Callable[[str], None] = logger.warning,
 ) -> int:
     """Show installed vs latest, then install exactly that commit unless already current."""
     if list_versions:
@@ -263,7 +336,7 @@ def _update_from_installer(
         if version is not None:
             branch = f"refs/tags/client-v{version}"
         target_version, target_commit = _resolve_target(
-            repository, branch, target_commit
+            repository, branch, target_commit, https_only=bool(service_download)
         )
         if version is not None and target_version != version:
             raise _ClientVersionError("client tag does not match its VERSION")
@@ -274,6 +347,8 @@ def _update_from_installer(
                 if isinstance(exc, HTTPError) and exc.code in {404, 422}
                 else f"could not resolve client version {version}: {_failure_reason(exc)}"
             )
+            if service_download:
+                on_failure(reason)
             print(f"tokenage: {reason}.", file=sys.stderr)
             return 1
         print(
@@ -288,8 +363,8 @@ def _update_from_installer(
         installed_version = _installed_client_version()
         if (
             version is None
-            and _VERSION_RE.fullmatch(installed_version)
-            and _version_key(installed_version) > _version_key(target_version)
+            and valid_version(installed_version)
+            and version_key(installed_version) > version_key(target_version)
         ):
             print(f"  Installed client is newer than {branch}; not downgrading")
             return 0
@@ -305,23 +380,99 @@ def _update_from_installer(
             )
             return 0
         if version is not None:
-            print(f"  Switching client {installed_version} → {target_version}")
+            print(
+                f"  Switching client {installed_version} → {target_version}", flush=True
+            )
     if dry_run:
         sha = target_commit[:7] if target_commit else "unknown"
         print(
             f"  Would install client {target_version} (commit {sha}) using the installer from {server_url}"
         )
         return 0
-    print("  ▶ Updating client")
+    if service_download:
+        curl, installer = service_download
+        url = (
+            f"https://raw.githubusercontent.com/{repository}/{target_commit}/install.sh"
+        )
+        if _run_bounded(
+            [
+                curl,
+                "-q",
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-time",
+                "30",
+                url,
+                "-o",
+                str(installer),
+            ],
+            35,
+        ):
+            on_failure("pinned GitHub installer download failed")
+            print(
+                "tokenage: could not download the pinned GitHub installer.",
+                file=sys.stderr,
+            )
+            return 1
+        if (
+            "TOKENAGE_SERVICE_UPDATE" not in installer.read_text()
+            or _installer_source(installer)[0] != repository
+        ):
+            on_failure("incompatible pinned installer")
+            print(
+                "tokenage: pinned installer lacks service support or uses another repository.",
+                file=sys.stderr,
+            )
+            return 1
+    print("  ▶ Updating client", flush=True)
     installer.chmod(0o700)
     env = os.environ.copy()
     env["TOKENAGE_SERVER"] = str(server_url)
     env["TOKENAGE_BIN_DIR"] = str(_bin_dir())
     env["TOKENAGE_SKIP_LOGIN"] = "1"
+    if service_download:
+        env["TOKENAGE_SERVICE_UPDATE"] = "1"
     env.pop("TOKENAGE_CLIENT_VERSION", None)
     if target_commit is not None and user_pin is None:
         env["TOKENAGE_INSTALL_COMMIT"] = target_commit
-    if _run(["sh", str(installer)], env=env):
+    command = ["sh", str(installer)]
+    home = tracker_home()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (home / "update.lock").open("a") as lock:
+        if service_download:
+            # A manual installer may be waiting for this service to restart.
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                on_failure("another client update is running")
+                return 1
+            active = _installed_client_version()
+            if not valid_version(active) or version_key(active) > version_key(
+                target_version
+            ):
+                on_failure("active client version is unknown or newer than target")
+                return 1
+            from client.auth import load_credentials
+
+            current = load_credentials() or {}
+            if (
+                not service_target
+                or (current.get("server_url"), current.get("cli_token"))
+                != service_target
+            ):
+                on_failure("login changed before install")
+                return 1
+            env["TOKENAGE_UPDATE_BINDING"] = update_binding(*service_target)
+            result = _run_bounded(command, INSTALL_TIMEOUT, env)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = _run(command, env=env)
+    if result:
+        if service_download:
+            on_failure(f"client installer exited with status {result}")
         print("tokenage: client update failed.", file=sys.stderr)
         return 1
     if target_commit is not None:
@@ -332,15 +483,24 @@ def _update_from_installer(
                 if root
                 else "unknown"
             )
-        except OSError:
+        except (OSError, UnicodeError):
             actual = "unknown"
+        if service_download and (
+            actual != target_commit or _installed_client_version() != version
+        ):
+            on_failure("installed commit or version differs from requested release")
+            print(
+                "tokenage: installed commit or version differs from the requested release.",
+                file=sys.stderr,
+            )
+            return 1
         if actual != target_commit:
             print(
                 f"  Warning: requested {target_commit[:7]}, installed {actual[:7]}; the server's installer ignored the pin; update the server.",
                 file=sys.stderr,
             )
     print("  ✓ client updated")
-    print("  ✓ credentials preserved")
+    print("  ✓ credentials preserved", flush=True)
     return 0
 
 

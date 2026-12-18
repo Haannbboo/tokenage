@@ -20,7 +20,11 @@ from pydantic import AfterValidator, BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from protocol import MAX_SUPPORTED_GENERATION, MIN_SUPPORTED_GENERATION
-from protocol.device_status import DeviceStatusReport
+from protocol.device_status import (
+    ClientVersions,
+    DeviceStatusReport,
+    DeviceStatusResponse,
+)
 from protocol.events import EventBatch
 from protocol.provider import (
     CUSTOM,
@@ -839,12 +843,12 @@ def _device_status_entry(device: Device) -> dict:
     }
 
 
-@app.post("/devices/status", status_code=204)
+@app.post("/devices/status", response_model_exclude_none=True)
 def post_device_status(
     request: Request,
     report: DeviceStatusReport,
     user: User = Depends(get_current_user),
-):
+) -> DeviceStatusResponse:
     """Store the latest status report from a device.
 
     The caller's device token is the identity; a token that isn't linked to a
@@ -867,7 +871,13 @@ def post_device_status(
         client_version=report.client_version,
         client_commit=report.client_commit,
     )
-    return Response(status_code=204)
+    versions = CONFIG.get("client", {})
+    return DeviceStatusResponse(
+        client=ClientVersions(
+            recommended=versions.get("recommended_version"),
+            min=versions.get("min_version"),
+        )
+    )
 
 
 @app.post(

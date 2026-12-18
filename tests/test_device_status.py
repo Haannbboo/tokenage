@@ -61,7 +61,7 @@ def _device_client(api_module, fresh_db, email="a@example.com", key="d" * 43):
 def test_post_persists_and_get_returns_the_report(api_module, fresh_db):
     client, _, device = _device_client(api_module, fresh_db)
     assert client.get("/devices/status").json()["devices"] == []
-    assert client.post("/devices/status", json=_report()).status_code == 204
+    assert client.post("/devices/status", json=_report()).status_code == 200
 
     devices = client.get("/devices/status").json()["devices"]
     assert len(devices) == 1
@@ -92,7 +92,7 @@ def test_post_has_no_installation_key_path(api_module, fresh_db):
         client.post(
             "/devices/status", json=_report(installation_key=INSTALLATION_KEY)
         ).status_code
-        == 204
+        == 200
     )
     (entry,) = client.get("/devices/status").json()["devices"]
     assert entry["device_id"] == device.id
@@ -139,13 +139,13 @@ def test_get_is_user_scoped(api_module, fresh_db, monkeypatch):
         client_a.post(
             "/devices/status", json=_report(device_name="laptop-a")
         ).status_code
-        == 204
+        == 200
     )
     assert (
         client_b.post(
             "/devices/status", json=_report(device_name="laptop-b")
         ).status_code
-        == 204
+        == 200
     )
 
     devices_a = client_a.get("/devices/status").json()["devices"]
@@ -171,7 +171,7 @@ def test_post_accepts_agents_the_server_does_not_know(api_module, fresh_db):
     report = _report()
     report["agents"]["gemini"] = dict(CLAUDE, status="some_new_status")
     report["detected"]["gemini"] = {"found": True}
-    assert client.post("/devices/status", json=report).status_code == 204
+    assert client.post("/devices/status", json=report).status_code == 200
 
 
 def test_post_rejects_overlong_strings_and_oversized_maps(api_module, fresh_db):
@@ -223,11 +223,11 @@ def test_status_refreshes_device_identity(
     from src.auth.tokens import list_user_devices
 
     client, user, _ = _device_client(api_module, fresh_db)
-    assert client.post("/devices/status", json=_report()).status_code == 204
+    assert client.post("/devices/status", json=_report()).status_code == 200
     report = _report()
     del report["client_version"], report["client_commit"]
     report.update(metadata)
-    assert client.post("/devices/status", json=report).status_code == 204
+    assert client.post("/devices/status", json=report).status_code == 200
     (device,) = list_user_devices(user.id, db_path=fresh_db.db_path)
     assert device.client_version == expected_version
     assert device.client_commit == expected_commit
@@ -241,3 +241,29 @@ def test_status_refreshes_device_identity(
     for key in ("client_version", "client_commit"):
         if metadata.get(key) == "bad":
             assert status[key] is None
+
+
+def test_update_reply(api_module, fresh_db, monkeypatch, tmp_path, caplog):
+    from src.config.app import load_config
+
+    client, _, _ = _device_client(api_module, fresh_db)
+
+    def reply():
+        response = client.post("/devices/status", json=_report())
+        response.raise_for_status()  # Older clients stop here.
+        return response.json()
+
+    assert reply() == {"client": {}}
+    path = tmp_path / "versions.yaml"
+    path.write_text("client: {recommended_version: 1.2.3, min_version: 1.1.0}")
+    monkeypatch.setitem(api_module.CONFIG, "client", load_config(str(path))["client"])
+    assert reply() == {"client": {"recommended": "1.2.3", "min": "1.1.0"}}
+    monkeypatch.setenv("TOKENAGE_CLIENT__RECOMMENDED_VERSION", "1.2.4")
+    monkeypatch.setenv("TOKENAGE_CLIENT__MIN_VERSION", "secret-invalid-value")
+    monkeypatch.setitem(api_module.CONFIG, "client", load_config(str(path))["client"])
+    assert reply() == {"client": {"recommended": "1.2.4"}}
+    assert "client.min_version" in caplog.text
+    assert "secret-invalid-value" not in caplog.text
+    monkeypatch.setenv("TOKENAGE_CLIENT__MIN_VERSION", "1.2.10")
+    load_config(str(path))
+    assert "client.min_version exceeds client.recommended_version" in caplog.text

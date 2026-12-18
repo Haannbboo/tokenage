@@ -652,7 +652,7 @@ def test_report_without_server_makes_no_request(device_home: Path, monkeypatch) 
     ids=["connection-error", "http-500"],
 )
 def test_report_failure_marks_state_and_the_loop_continues(
-    device_home: Path, monkeypatch, fake: FakePost
+    device_home: Path, monkeypatch, fake: FakePost, caplog
 ) -> None:
     _signed_in(device_home)
     monkeypatch.setattr(service.httpx, "post", fake)
@@ -661,6 +661,10 @@ def test_report_failure_marks_state_and_the_loop_continues(
     service._check_once(state)
 
     assert state["last_report_status"] == "failed"
+    assert (
+        "ConnectError" if fake.error else "HTTPStatusError, status 500"
+    ) in caplog.text
+    assert "cli-token" not in caplog.text
     assert state["last_report_at"] is None
     assert state["last_check_at"] is not None
 
@@ -843,3 +847,403 @@ def test_launchd_bootstraps_even_if_enable_fails(managed):
     fake = managed("launchd", fail=("enable",))
     assert service.restart() == 1
     assert any(cmd[1] == "bootstrap" for cmd in fake.calls)
+
+
+@pytest.fixture
+def push(device_home, monkeypatch):
+    from types import SimpleNamespace
+
+    from client import auto_update, update_notice
+
+    _signed_in(device_home)
+    calls = []
+    clock = SimpleNamespace(
+        now=100,
+        installed="1.2.3",
+        disk="1.2.3",
+        versions={},
+        result=0,
+        swap=False,
+        calls=calls,
+    )
+    monkeypatch.setenv("TOKENAGE_SUPERVISED", "1")
+    monkeypatch.setattr(service, "client_root", lambda: service.PACKAGE_ROOT)
+    monkeypatch.setattr(
+        service.update, "installed_snapshot", lambda: (clock.disk, None)
+    )
+    monkeypatch.setattr(service, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(update_notice, "time", service.time)
+    monkeypatch.setattr(service, "client_version", lambda: clock.installed)
+    monkeypatch.setattr(service, "_reconcile_relay", lambda **kw: None)
+    monkeypatch.setattr(service, "_refresh_providers", lambda *_: None)
+    monkeypatch.setattr(service, "_run", lambda *_: pytest.fail("service manager"))
+    monkeypatch.setattr(
+        service.httpx,
+        "post",
+        lambda url, **kw: httpx.Response(
+            200, json={"client": clock.versions}, request=httpx.Request("POST", url)
+        ),
+    )
+    monkeypatch.setattr(auto_update.random, "randint", lambda low, high: 120)
+
+    def install(*, version, from_service, service_target, on_failure):
+        assert service_target == service._report_target()
+        assert from_service
+        assert service.update_state().last_result == "started"
+        calls.append(version)
+        if not clock.result or clock.swap:
+            clock.disk = version
+        if clock.result:
+            on_failure("incompatible pinned installer")
+        return clock.result
+
+    monkeypatch.setattr(service.update, "update_client", install)
+    return clock
+
+
+@pytest.mark.parametrize("version", ["1.2.4", "1.10.0"])
+def test_push_survives_restart_and_applies_once(push, version):
+    push.versions = {"recommended": version}
+    assert not service._check_once({})
+    push.now += 119
+    assert not service._check_once(service._read_state())
+    assert push.calls == []
+    push.now += 1
+    assert service._check_once(service._read_state())
+    assert service.update_state().last_result == "success"
+    push.installed = version
+    push.now += 3600
+    assert not service._check_once(service._read_state())
+    assert push.calls == [version]
+
+
+@pytest.mark.parametrize(
+    "reason", ["withdraw", "manual", "disabled", "swap_failed", "success"]
+)
+def test_push_after_idle_gets_fresh_jitter(push, reason):
+    from client.paths import client_config_path
+
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    push.now += 60
+    if reason == "withdraw":
+        push.versions = {}
+    elif reason == "manual":
+        push.installed = "1.2.4"
+    elif reason == "disabled":
+        client_config_path().write_text("auto_update: false")
+    else:
+        push.now += 60
+        push.swap = True
+        push.result = int(reason == "swap_failed")
+        assert service._check_once(service._read_state())
+        push.installed = push.disk
+
+    assert not service._check_once(service._read_state())
+    assert service.update_state().pending is None
+    assert service.update_state().due_at is None
+    push.now += 86400
+    client_config_path().write_text("auto_update: true")
+    push.versions = {"recommended": "1.2.5"}
+    assert not service._check_once(service._read_state())
+    assert service.update_state().due_at == push.now + 120
+
+
+def test_push_replaced_while_pending_keeps_jitter(push):
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    push.now += 60
+    push.versions = {"recommended": "1.2.5"}
+    assert not service._check_once(service._read_state())
+    push.now += 60
+    assert service._check_once(service._read_state())
+    assert push.calls == ["1.2.5"]
+
+
+@pytest.mark.parametrize("elapsed", [60, 3599, 86400])
+def test_push_after_withdrawal_respects_failure_backoff(push, elapsed):
+    push.result = 1
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    push.now += 120
+    assert not service._check_once(service._read_state())
+    retry_at = push.now + 3600
+    push.versions = {}
+    assert not service._check_once(service._read_state())
+    assert service.update_state().due_at is None
+    push.now += elapsed
+    push.versions = {"recommended": "1.2.5"}
+    assert not service._check_once(service._read_state())
+    assert service.update_state().due_at == max(push.now + 120, retry_at)
+    assert push.calls == ["1.2.4"]
+
+
+def test_push_retry_deadlines_and_status(push, capsys):
+    from client import status
+
+    push.result = 1
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    push.now += 120
+    for count, hours in enumerate([1, 2, 4, 8, 16, 24, 24], 1):
+        assert not service._check_once(service._read_state())
+        assert service.update_state().due_at == push.now + hours * 3600
+        push.now += hours * 3600 - 1
+        assert not service._check_once(service._read_state())
+        assert len(push.calls) == count
+        push.now += 1
+    status.run_status(as_json=False)
+    out = capsys.readouterr().out
+    assert "recommended" in out and "pending 1.2.4" in out and "1.2.4 failed" in out
+    assert "incompatible pinned installer" in out
+    assert "tokenage update --version 1.2.4" in out
+
+    push.versions = {}
+    assert not service._check_once(service._read_state())
+    status.run_status(as_json=True)
+    plan = json.loads(capsys.readouterr().out)["update"]
+    assert plan["last_result"] == "failed" and plan["notice"] is None
+    status.run_status(as_json=False)
+    assert "1.2.4 failed (incompatible pinned installer)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("field", ["server_url", "cli_token"])
+def test_push_plan_belongs_to_reporting_login(push, field):
+    from client import status
+    from client.paths import credentials_path
+    from client.update_notice import read_update
+
+    push.versions = {"recommended": "1.2.5", "min": "1.2.4"}
+    assert not service._check_once({})
+    assert read_update()["min"] == "1.2.4"
+    assert "cli-token" not in service.state_path().read_text()
+    credentials = json.loads(credentials_path().read_text())
+    credentials[field] += "-other"
+    _write_json(credentials_path(), credentials)
+    assert not read_update()
+    assert "update" not in status.collect()
+    push.now += 120
+    assert not service._check_once(service._read_state())
+    assert not push.calls  # The new login gets its own schedule.
+    assert read_update()["due_at"] == push.now + 120
+
+
+def test_push_drops_due_plan_when_login_changes_during_report(push, monkeypatch):
+    from client import auth
+
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    push.now += 120
+    post = service.httpx.post
+
+    def switch_login(url, **kwargs):
+        auth.save_credentials(
+            {"server_url": "https://other.example", "cli_token": "other"}
+        )
+        return post(url, **kwargs)
+
+    monkeypatch.setattr(service.httpx, "post", switch_login)
+    assert not service._check_once(service._read_state())
+    assert not push.calls
+    assert "update" not in service._read_state()
+
+
+@pytest.mark.parametrize("reason", ["disabled", "stopped", "stale"])
+def test_pending_notice_requires_active_service(push, reason):
+    from client import status
+    from client.paths import client_config_path
+    from client.update_notice import notice, read_update
+
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    assert notice(read_update(), push.installed) is None
+    if reason == "disabled":
+        client_config_path().write_text("auto_update: false")
+    elif reason == "stopped":
+        service._write_state({**service._read_state(), "update_pid": 2**22 + 12345})
+    else:
+        push.now += 480  # An install may still be running.
+        assert notice(read_update(), push.installed) is None
+        push.now += 11
+    instruction = "tokenage update --version 1.2.4"
+    assert instruction in notice(read_update(), push.installed)
+    assert instruction in status.collect()["update"]["notice"]
+
+
+@pytest.mark.parametrize(
+    "target,minimum,enabled,pending,notice",
+    [
+        ("1.2.3", None, True, None, None),
+        ("2.0.0", None, True, None, "2.0.0"),
+        ("0.9.0", None, True, None, "0.9.0"),
+        ("1.2.5", None, False, None, "1.2.5"),
+        (None, "1.2.10", False, None, "1.2.10"),
+        ("1.2.5", "1.2.4", True, "1.2.5", "1.2.5"),
+        ("1.2.5", "1.2.5", True, "1.2.5", "1.2.5"),
+        ("1.2.5", "1.2.4", False, None, "1.2.5"),
+        ("1.1.0", None, True, None, "1.1.0"),
+        ("1.2.5", None, True, "1.2.5", None),
+    ],
+)
+def test_push_policy_and_notice(
+    push, target, minimum, enabled, pending, notice, capsys, monkeypatch
+):
+    from client import cli, status
+    from client.paths import client_config_path
+
+    monkeypatch.setattr(cli, "client_version", lambda: push.installed)
+    client_config_path().write_text(f"auto_update: {enabled}")
+    push.versions = {"recommended": target, "min": minimum}
+    assert not service._check_once({})
+    assert service.update_state().pending == pending
+    assert not push.calls
+    status.run_status(as_json=False)
+    out = capsys.readouterr().out
+    assert ("automatic updates are off" in out) == (not enabled)
+    monkeypatch.setattr(cli, "_run_subcommand", lambda *_: 0)
+    assert cli.main(["setup"]) == 0
+    err = capsys.readouterr().err
+    for text in (out, err):
+        if notice:
+            assert f"{notice}, run `tokenage update --version {notice}`" in text
+        else:
+            assert "update available" not in text
+
+
+def test_successful_push_requests_supervisor_restart(device_home, monkeypatch):
+    from types import SimpleNamespace
+
+    from client import event_spool, otlp_spool, relay, retirement
+    from client.proxy import runtime
+
+    stopped = []
+    monkeypatch.setattr(
+        runtime,
+        "start_proxy",
+        lambda: SimpleNamespace(stop=lambda: stopped.append(True)),
+    )
+    monkeypatch.setattr(relay, "start_relay", lambda: None)
+    monkeypatch.setattr(retirement, "start_cleanup", lambda: None)
+    for spool in (event_spool, otlp_spool):
+        monkeypatch.setattr(
+            spool, "start_drain", lambda: SimpleNamespace(set=lambda: None)
+        )
+    monkeypatch.setattr(service.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(service.logging, "basicConfig", lambda **kw: None)
+    monkeypatch.setattr(service, "_check_once", lambda state: True)
+    monkeypatch.setattr(service, "_run", lambda *_: pytest.fail("service manager"))
+    assert service.run_foreground() == os.EX_TEMPFAIL
+    assert stopped == [True]
+
+
+def test_service_setup_without_relay_never_calls_manager(device_home, monkeypatch):
+    from client import relay
+
+    monkeypatch.setenv("TOKENAGE_SERVICE_UPDATE", "1")
+    monkeypatch.setattr(relay, "live_port", lambda: None)
+    monkeypatch.setattr(service, "_manager", lambda: pytest.fail("service manager"))
+    monkeypatch.setattr(setup, "RELAY_WAIT_SECONDS", 0)
+    assert setup._available_relay(start_service=True) is None
+
+
+def test_invalid_reply_does_not_install_stale_target(push, monkeypatch, caplog):
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    push.now += 120
+    push.versions = {"recommended": "invalid-private-value"}
+    assert not service._check_once(service._read_state())
+    assert "invalid-private-value" not in caplog.text
+    monkeypatch.setattr(
+        service.httpx,
+        "post",
+        lambda url, **kw: httpx.Response(204, request=httpx.Request("POST", url)),
+    )
+    assert not service._check_once(service._read_state())
+    assert service.update_state().pending is None
+    assert push.calls == []
+
+
+@pytest.mark.parametrize("mode", ["foreground", "checkout", "missing", "different"])
+def test_push_requires_supervised_snapshot(push, monkeypatch, mode):
+    from client.update_notice import notice, read_update
+
+    assert "TOKENAGE_SUPERVISED=1" in service.render_unit(Path("/bin/tokenage"))
+    assert (
+        service.plistlib.loads(service.render_plist(Path("/bin/tokenage")))[
+            "EnvironmentVariables"
+        ]["TOKENAGE_SUPERVISED"]
+        == "1"
+    )
+    if mode == "foreground":
+        monkeypatch.delenv("TOKENAGE_SUPERVISED")
+    elif mode == "checkout":
+        monkeypatch.setenv("TOKENAGE_ROOT", "/checkout")
+    else:
+        monkeypatch.setattr(
+            service,
+            "client_root",
+            lambda: None if mode == "missing" else Path("/other"),
+        )
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    assert not service.update_state().pending
+    assert "tokenage update --version 1.2.4" in notice(read_update(), push.installed)
+
+
+def test_push_failed_after_swap_restarts(push, caplog):
+    push.versions = {"recommended": "1.2.4"}
+    push.result, push.swap = 1, True
+    caplog.set_level("INFO")
+    assert not service._check_once({})
+    push.now += 120
+    assert service._check_once(service._read_state())
+    assert service.update_state().last_result == "failed"
+    assert "supervisor restart" in caplog.text
+    assert "scheduled client update" in caplog.text
+    assert "starting client update" in caplog.text
+
+
+def test_push_restart_mismatch_and_flapping_back_off(push):
+    push.versions = {"recommended": "1.2.4"}
+    assert not service._check_once({})
+    push.now += 120
+    assert service._check_once(service._read_state())
+    for versions in ({}, {"recommended": "1.2.6"}, {"recommended": "1.2.4"}):
+        push.now += 60
+        push.versions = versions
+        assert not service._check_once(service._read_state())
+        assert service.update_state().last_result == "failed"
+        assert service.update_state().due_at == (280 + 3600 if versions else None)
+    assert push.calls == ["1.2.4"]
+
+
+def test_push_bad_running_version(push):
+    from client.update_notice import notice, read_update
+
+    push.installed = "bad"
+    push.versions = {"recommended": "1.2.4", "min": "1.2.2"}
+    assert not service._check_once({})
+    assert not service.update_state().pending
+    assert notice(read_update(), push.installed) is None
+
+
+def test_cli_notice_is_light_and_skips_internal_commands(push, monkeypatch, capsys):
+    from client import cli
+
+    push.versions = {"recommended": "2.0.0"}
+    assert not service._check_once({})
+    monkeypatch.setitem(sys.modules, "client.service", None)
+    monkeypatch.setattr(cli, "client_version", lambda: push.installed)
+    monkeypatch.setattr(cli, "_run_subcommand", lambda *_: 0)
+    monkeypatch.setattr(cli, "_run_tracking", lambda *_: 0)
+    for args in (
+        ["update"],
+        ["setup", "--help"],
+        ["client", "restart", "--if-running"],
+        ["codex"],
+        ["check-server"],
+    ):
+        assert cli.main(args) == 0
+    assert not capsys.readouterr().err
+    assert cli.main(["setup"]) == 0
+    assert "tokenage update --version 2.0.0" in capsys.readouterr().err

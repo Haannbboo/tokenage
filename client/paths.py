@@ -82,7 +82,12 @@ def display_endpoint(raw: str | None) -> str | None:
 
 
 def client_version() -> str:
-    return VERSION_FILE.read_text(encoding="utf-8").strip()
+    from protocol.version import client_version as validate
+
+    try:
+        return validate(VERSION_FILE.read_text(encoding="utf-8").strip()) or "unknown"
+    except (OSError, UnicodeError):
+        return "unknown"
 
 
 def client_commit() -> str | None:

@@ -319,6 +319,16 @@ def main(argv: list[str] | None = None) -> int:
 
         return hook_main(raw[1:])
 
+    if (
+        first in {"login", "logout", "setup", "client"}
+        and raw[:2] != ["client", "run"]
+        and not {"--json", "--help", "-h", "--if-running"}.intersection(raw)
+    ):
+        from client.update_notice import notice, read_update
+
+        if message := notice(read_update(), client_version()):
+            print(message, file=sys.stderr)
+
     if first in REMOVED:
         print(REMOVED[first], file=sys.stderr)
         return 2

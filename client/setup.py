@@ -24,6 +24,7 @@ import yaml
 
 from client.agents import (
     DONE,
+    FAILED,
     SKIPPED,
     agy,
     claude,
@@ -201,11 +202,30 @@ def discover_collector() -> str | None:
     return _discover()
 
 
-def ingest_token() -> str | None:
+class _SignedOut(Exception):
+    pass
+
+
+class _LoginChanged(Exception):
+    pass
+
+
+def _check_login(expected: dict[str, Any]) -> dict[str, Any]:
     from client.auth import load_credentials
 
-    token = (load_credentials() or {}).get("ingest_token")
-    return token if isinstance(token, str) and token else None
+    current = load_credentials()
+    if (
+        not current
+        or not isinstance(current.get("ingest_token"), str)
+        or not current["ingest_token"]
+    ):
+        raise _SignedOut
+    if any(
+        current.get(key) != expected.get(key)
+        for key in ("server_url", "cli_token", "ingest_token")
+    ):
+        raise _LoginChanged
+    return current
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -404,8 +424,8 @@ def _available_relay(*, start_service: bool, wait: bool = True) -> str | None:
             return relay_endpoint(port)
         if not wait:
             return None
-        status = service.service_status()
-        if not status["running"]:
+        service_update = os.environ.get("TOKENAGE_SERVICE_UPDATE") == "1"
+        if not service_update and not (status := service.service_status())["running"]:
             manager = status["manager"]
             unit = service.unit_path() if manager == "systemd" else service.plist_path()
             if (
@@ -418,12 +438,14 @@ def _available_relay(*, start_service: bool, wait: bool = True) -> str | None:
         waiting = False
         deadline = time.monotonic() + RELAY_WAIT_SECONDS
         while time.monotonic() < deadline:
-            if not waiting:
+            if not service_update and not waiting:
                 print("  Waiting for the local OTLP relay...", flush=True)
                 waiting = True
             time.sleep(0.1)
             if (port := live_port()) is not None:
                 return relay_endpoint(port)
+        if service_update:
+            return None
         print(
             "Local OTLP relay is not ready yet. Agents export directly for "
             "now; the service switches them to the relay once it is running, "
@@ -441,6 +463,9 @@ def wire_agents(
     token: str | None,
     agents: list[str] | None = None,
     start_service: bool = True,
+    preserved: list[str] | None = None,
+    failed: list[str] | None = None,
+    expected: dict[str, Any] | None = None,
 ) -> list[str]:
     """Point agents (by default the tracked ones) at a collector. Returns the
     agents that were wired."""
@@ -453,6 +478,14 @@ def wire_agents(
         if token and _codex_uses_proxy()
         else set()
     )
+    service_update = os.environ.get("TOKENAGE_SERVICE_UPDATE") == "1"
+    if service_update:
+        # The service lacks the proxy variables from the user's shell.
+        direct.update(
+            name
+            for name in CODEX_AGENTS
+            if name in selected and codex_direct_marker(name).exists()
+        )
     eligible = {
         name
         for name in selected
@@ -465,8 +498,27 @@ def wire_agents(
         else None
     )
     for name in selected:
-        local = relay if name in eligible else None
         with wiring_lock():
+            if expected is not None:
+                _check_login(expected)
+            # A proxy marker may have appeared during the relay wait.
+            if (
+                service_update
+                and name in eligible
+                and name in CODEX_AGENTS
+                and codex_direct_marker(name).exists()
+            ):
+                direct.add(name)
+                eligible.discard(name)
+            if service_update and relay is None and name in eligible:
+                state = read_agent_states(None)[name]
+                if state["configured"] and is_relay_endpoint(
+                    state["configured_endpoint"]
+                ):
+                    if preserved is not None:
+                        preserved.append(name)
+                    continue
+            local = relay if name in eligible else None
             code = AGENT_MODULES[name].configure(
                 agent_targets()[name], local or logs_endpoint, None if local else token
             )
@@ -476,7 +528,7 @@ def wire_agents(
                     relay_opt_in(name).unlink(missing_ok=True)
                     marker.touch(mode=0o600)
                     print(proxy_notice(name))
-                else:
+                elif not service_update:
                     marker.unlink(missing_ok=True)
             # Let the service upgrade a temporary direct endpoint on its next check.
             if name in eligible and code == DONE:
@@ -484,6 +536,8 @@ def wire_agents(
         if code == DONE:
             wired.append(name)
         else:
+            if code == FAILED and failed is not None:
+                failed.append(name)
             status = "skipped" if code == SKIPPED else "failed"
             print(f"warning: wiring {name} {status}", file=sys.stderr)
     return wired
@@ -509,17 +563,24 @@ def finish_login_relay(wired: list[str], server: str) -> None:
 
 
 @wiring_lock()
-def stop_untracked_agents(chosen: list[str], expected_endpoint: str) -> None:
+def stop_untracked_agents(
+    chosen: list[str], expected_endpoint: str, *, expected: dict[str, Any] | None = None
+) -> None:
     """Remove owned wiring from detected agents outside the pick.
 
     Plugin agents are always swept: see PLUGIN_AGENTS.
     """
+    if expected is not None:
+        _check_login(expected)
     targets = agent_targets()
     stopped = []
     for name in NATIVE_AGENTS:
         if name not in chosen:
             relay_opt_in(name).unlink(missing_ok=True)
-            if name in CODEX_AGENTS:
+            if (
+                name in CODEX_AGENTS
+                and os.environ.get("TOKENAGE_SERVICE_UPDATE") != "1"
+            ):
                 codex_direct_marker(name).unlink(missing_ok=True)
     states = read_agent_states(expected_endpoint)
     detected = installed_agents()
@@ -611,15 +672,12 @@ def run_setup(*, disable: bool) -> int:
     if not agents and not disable:
         print("No tracked agents detected; nothing to wire.")
         return 0
-    try:
-        expected = intended_endpoint()
-    except ValueError:
-        # Unreadable credentials mean the collector is unknown, not that
-        # disable should abort before removing endpoint-independent wiring.
-        if not disable:
-            raise
-        expected = None
     if disable:
+        try:
+            expected = intended_endpoint()
+        except ValueError:
+            # Still remove endpoint-independent wiring.
+            expected = None
         outcome = disable_agents(expected_endpoint=expected)
         if not clear_spool():
             print(
@@ -634,28 +692,60 @@ def run_setup(*, disable: bool) -> int:
             print("  un-wiring failed: " + ", ".join(outcome.failed), file=sys.stderr)
         return 1 if outcome.failed or outcome.unknown_collector else 0
 
-    # A login made before the client recorded the collector needs one lookup
-    # against the server; the answer is then remembered for later commands.
-    endpoint = discover_collector() or expected
-    if not endpoint:
+    try:
+        return _setup_signed_in()
+    except _SignedOut:
+        print("Not signed in. Run tokenage login --server URL.", file=sys.stderr)
+        return EXIT_NOT_SIGNED_IN
+    except _LoginChanged:
+        print("Login changed. Stopping setup.", file=sys.stderr)
+        return 0 if os.environ.get("TOKENAGE_SERVICE_UPDATE") == "1" else 1
+
+
+def _setup_signed_in() -> int:
+    from client.auth import load_credentials
+    from client.update_notice import update_binding
+
+    credentials = load_credentials() or {}
+    binding = os.environ.get("TOKENAGE_UPDATE_BINDING")
+    if not credentials:
+        raise _SignedOut
+    if os.environ.get("TOKENAGE_SERVICE_UPDATE") == "1" and binding is not None:
+        if binding != update_binding(
+            credentials.get("server_url", ""), credentials.get("cli_token", "")
+        ):
+            raise _LoginChanged
+    # Discovery caches a moved collector. Read its endpoint and token together.
+    discover_collector()
+    snapshot = _check_login(credentials)
+    endpoint = snapshot.get("otlp_logs_endpoint")
+    if not isinstance(endpoint, str) or not endpoint:
         print(
             "No server configured. Run tokenage login --server URL.",
             file=sys.stderr,
         )
         return 1
-    token = ingest_token()
-    if not token:
-        print("Not signed in. Run tokenage login.", file=sys.stderr)
-        return EXIT_NOT_SIGNED_IN
+    token = snapshot["ingest_token"]
     print(f"  collector   {display_endpoint(endpoint)}")
     chosen = agents_to_track()
-    stop_untracked_agents(chosen, endpoint)
+    stop_untracked_agents(chosen, endpoint, expected=snapshot)
     if not chosen:
         print("No detected agent is chosen to track; run tokenage login to choose.")
         return 0
-    wired = wire_agents(logs_endpoint=endpoint, token=token, agents=chosen)
-    if not wired:
+    preserved: list[str] = []
+    failed: list[str] = []
+    wired = wire_agents(
+        logs_endpoint=endpoint,
+        token=token,
+        agents=chosen,
+        preserved=preserved,
+        failed=failed,
+        expected=snapshot,
+    )
+    if preserved:
+        print("  unchanged   " + ", ".join(preserved))
+    if wired:
+        print("  wired       " + ", ".join(wired))
+    elif not preserved:
         print("  no agents could be wired")
-        return 1
-    print("  wired       " + ", ".join(wired))
-    return 0
+    return 1 if failed or not (wired or preserved) else 0

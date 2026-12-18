@@ -33,6 +33,23 @@ Set these options in `config.yaml` for the selected services:
 Replace the existing `db: {}` and `server` entries instead of adding duplicate
 keys. When no database path is configured, SQLite uses `/data/usage.db`.
 
+### Automatic client updates
+
+By default, deploying the server leaves clients on their installed versions.
+To push a release, set `client.recommended_version` in `config.yaml` to a
+`MAJOR.MINOR.PATCH` string with an available `client-vMAJOR.MINOR.PATCH` tag.
+Use the same `client.*` settings on every server node. Clients never downgrade
+automatically. Selecting an older tag prompts users to run
+`tokenage update --version X.Y.Z` on each device. If that release predates
+automatic updates, users must upgrade manually to receive future pushes.
+Update failures are visible locally in `tokenage status` and the client log.
+Set `client.min_version` independently to warn users below that version,
+including those who have disabled automatic updates. Restart every node after
+changes. The environment overrides are `TOKENAGE_CLIENT__RECOMMENDED_VERSION`
+and `TOKENAGE_CLIENT__MIN_VERSION`.
+
+### Database and scaling
+
 For bundled Postgres, set `POSTGRES_PASSWORD` in `.env` and put the same password
 (percent-encoded) in `db.url`; the development default is `tokenage`. Compose
 waits for bundled Postgres and Redis readiness before starting tokenage. Use

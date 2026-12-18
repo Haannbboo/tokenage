@@ -1159,3 +1159,24 @@ def test_login_waits_once_after_start_when_running_relay_is_unavailable(
     assert output.out.count("Waiting for the local OTLP relay") == 1
     assert output.err.count("Agents export directly") == 1
     assert setup.relay_opt_in("claude").exists()
+
+
+@pytest.mark.parametrize("field", ["cli_token", "server_url"])
+def test_logout_keeps_new_login_and_spool_during_revocation(monkeypatch, field):
+    from client import otlp_spool
+
+    original = {"server_url": "https://srv.example", "cli_token": "old"}
+    replacement = {**original, field: "new"}
+    auth.save_credentials(original)
+
+    def revoke(credentials):
+        assert credentials == original
+        auth.save_credentials(replacement)
+        return True
+
+    monkeypatch.setattr(auth, "_revoke_logout_device", revoke)
+    monkeypatch.setattr(
+        otlp_spool, "clear_spool", lambda: pytest.fail("purged new login")
+    )
+    assert auth.logout(keep_agents=False) == 1
+    assert auth.load_credentials() == replacement

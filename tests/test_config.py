@@ -485,3 +485,12 @@ def test_worker_default_and_config_sync(config_module, tmp_path, monkeypatch):
     config_path.write_text("server:\n  workers: 3\n", encoding="utf-8")
     config_module.sync_config_file_with_defaults(str(config_path), example)
     assert yaml.safe_load(config_path.read_text())["server"]["workers"] == 3
+
+
+def test_legacy_client_settings_warn_once(config_module, tmp_path, monkeypatch, caplog):
+    path = tmp_path / "config.yaml"
+    path.write_text("client:\n  min_version: private-value\n")
+    monkeypatch.setenv("TOKENAGE_CLIENT__RECOMMENDED_VERSION", "private-value")
+    config_module.load_config(str(path))
+    assert caplog.text.count("tokenage server client-version") == 1
+    assert "private-value" not in caplog.text

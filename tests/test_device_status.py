@@ -243,27 +243,242 @@ def test_status_refreshes_device_identity(
             assert status[key] is None
 
 
-def test_update_reply(api_module, fresh_db, monkeypatch, tmp_path, caplog):
-    from src.config.app import load_config
+def test_update_reply(api_module, fresh_db, monkeypatch, caplog):
+    from src import client_versions as versions
 
     client, _, _ = _device_client(api_module, fresh_db)
+    now = 100.0
+    monkeypatch.setattr(versions, "monotonic", lambda: now)
 
     def reply():
         response = client.post("/devices/status", json=_report())
-        response.raise_for_status()  # Older clients stop here.
-        return response.json()
+        response.raise_for_status()
+        return response.json()["client"]
 
-    assert reply() == {"client": {}}
-    path = tmp_path / "versions.yaml"
-    path.write_text("client: {recommended_version: 1.2.3, min_version: 1.1.0}")
-    monkeypatch.setitem(api_module.CONFIG, "client", load_config(str(path))["client"])
-    assert reply() == {"client": {"recommended": "1.2.3", "min": "1.1.0"}}
-    monkeypatch.setenv("TOKENAGE_CLIENT__RECOMMENDED_VERSION", "1.2.4")
-    monkeypatch.setenv("TOKENAGE_CLIENT__MIN_VERSION", "secret-invalid-value")
-    monkeypatch.setitem(api_module.CONFIG, "client", load_config(str(path))["client"])
-    assert reply() == {"client": {"recommended": "1.2.4"}}
+    assert reply() == {}
+    versions.write_versions("1.2.3", "1.1.0")
+    assert reply() == {}
+    now += 60
+    reply()
+    versions._reader.join(2)
+    assert reply() == {"recommended": "1.2.3", "min": "1.1.0"}
+
+    def fail():
+        raise RuntimeError("secret-invalid-value")
+
+    monkeypatch.setattr(versions, "read_versions", fail)
+    now += 60
+    assert reply() == {"recommended": "1.2.3", "min": "1.1.0"}
+    versions._reader.join(2)
+    assert reply() == {"recommended": "1.2.3", "min": "1.1.0"}
+    assert "RuntimeError" in caplog.text
     assert "client.min_version" in caplog.text
     assert "secret-invalid-value" not in caplog.text
-    monkeypatch.setenv("TOKENAGE_CLIENT__MIN_VERSION", "1.2.10")
-    load_config(str(path))
-    assert "client.min_version exceeds client.recommended_version" in caplog.text
+
+
+@pytest.mark.parametrize("invalid", ["secret-invalid-value", "1.2.10"])
+def test_ignore_invalid_minimum(fresh_db, invalid, caplog):
+    from src import client_versions as versions
+    from src.database import get_engine, text
+
+    versions.write_versions("1.2.3", "1.1.0")
+    with get_engine().begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE server_settings SET value = :v WHERE key = 'client.min_version'"
+            ),
+            {"v": invalid},
+        )
+    assert versions.read_versions().model_dump() == {
+        "recommended": "1.2.3",
+        "min": None,
+    }
+    assert invalid not in caplog.text
+
+
+def test_concurrent_cold_callers_share_reader(fresh_db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    from src import client_versions as versions
+
+    release = Event()
+    expected = versions.ClientVersions(recommended="1.2.3")
+
+    def read():
+        assert release.wait(5)
+        return expected
+
+    monkeypatch.setattr(versions, "read_versions", read)
+    versions.cached_client_versions(wait=False)
+    reader = versions._reader
+    join = reader.join
+    waiting = Barrier(2, action=release.set, timeout=2)
+
+    def join_together(timeout):
+        waiting.wait()
+        join(timeout)
+
+    monkeypatch.setattr(reader, "join", join_together)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            replies = [pool.submit(versions.cached_client_versions) for _ in range(2)]
+            assert [r.result() for r in replies] == [expected, expected]
+        assert versions._reader is reader
+    finally:
+        release.set()
+        join(2)
+
+
+def test_failed_first_read_omits_versions_and_retries(
+    api_module, fresh_db, monkeypatch
+):
+    from src import client_versions as versions
+
+    client, _, _ = _device_client(api_module, fresh_db)
+    versions.write_versions("1.2.3", None)
+    now = 100.0
+    monkeypatch.setattr(versions, "monotonic", lambda: now)
+
+    def fail():
+        raise RuntimeError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(versions, "read_versions", fail)
+        assert client.post("/devices/status", json=_report()).json() == {}
+    now += 4
+    assert client.post("/devices/status", json=_report()).json() == {}
+    now += 1
+    assert client.post("/devices/status", json=_report()).json() == {
+        "client": {"recommended": "1.2.3"}
+    }
+
+
+def test_slow_first_read_omits_versions(api_module, fresh_db, monkeypatch, caplog):
+    from threading import Event
+
+    from src import client_versions as versions
+
+    client, _, _ = _device_client(api_module, fresh_db)
+    release = Event()
+
+    def read():
+        release.wait(5)
+        return versions.ClientVersions()
+
+    monkeypatch.setattr(versions, "read_versions", read)
+    try:
+        assert client.post("/devices/status", json=_report()).json() == {}
+        reader = versions._reader
+        assert reader.is_alive()
+        versions.cached_client_versions(wait=False)
+        assert versions._reader is reader
+        assert caplog.text.count("refresh still in progress") == 1
+    finally:
+        release.set()
+        versions._reader.join(2)
+    assert client.post("/devices/status", json=_report()).json() == {"client": {}}
+
+
+def test_failed_read_backs_off(fresh_db, monkeypatch):
+    from unittest.mock import Mock
+
+    from src import client_versions as versions
+
+    read = Mock(side_effect=RuntimeError)
+    monkeypatch.setattr(versions, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(versions, "read_versions", read)
+    for _ in range(100):
+        assert versions.cached_client_versions() is None
+    read.assert_called_once_with()
+
+
+def test_failed_refresh_expires_warm_cache(fresh_db, monkeypatch):
+    from src import client_versions as versions
+
+    now = 100.0
+    monkeypatch.setattr(versions, "monotonic", lambda: now)
+    versions.write_versions("1.2.3", None)
+    cached = versions.cached_client_versions()
+    assert cached.recommended == "1.2.3"
+    versions.write_versions(None, None)
+
+    def fail():
+        raise RuntimeError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(versions, "read_versions", fail)
+        now += 299
+        assert versions.cached_client_versions() is cached
+        versions._reader.join(2)
+        now += 2  # Expired even during the five-second retry delay.
+        assert versions.cached_client_versions() is None
+
+    now += 3
+    versions.cached_client_versions()
+    versions._reader.join(2)
+    assert versions.cached_client_versions() == versions.ClientVersions()
+
+
+def test_slow_read_expires_cache_from_read_start(fresh_db, monkeypatch):
+    from src import client_versions as versions
+
+    now = 100.0
+    monkeypatch.setattr(versions, "monotonic", lambda: now)
+    expected = versions.ClientVersions(recommended="1.2.3")
+
+    def read():
+        nonlocal now
+        now += 30
+        return expected
+
+    monkeypatch.setattr(versions, "read_versions", read)
+    assert versions.cached_client_versions() is expected
+    versions._reader.join(2)
+
+    now = 399.0
+    assert versions._cached_at(now) is expected
+    now = 400.0
+    assert versions._cached_at(now) is None
+
+
+def test_warm_cache_never_waits_for_refresh(fresh_db, monkeypatch):
+    from unittest.mock import patch
+
+    from src import client_versions as versions
+
+    now = 100.0
+    monkeypatch.setattr(versions, "monotonic", lambda: now)
+    cached = versions.cached_client_versions()
+    assert cached is not None
+    now += 60
+    with patch.object(versions.threading, "Thread") as thread:
+        reader = thread.return_value
+        reader.is_alive.return_value = True
+        assert versions.cached_client_versions() is cached
+        assert versions.cached_client_versions() is cached
+        reader.start.assert_called_once()
+        now += 241
+        assert versions.cached_client_versions() is None
+        reader.join.assert_not_called()
+
+
+def test_hung_first_read_shares_wait_deadline(fresh_db, monkeypatch):
+    from unittest.mock import patch
+
+    from src import client_versions as versions
+
+    now = 100.0
+    monkeypatch.setattr(versions, "monotonic", lambda: now)
+    with patch.object(versions.threading, "Thread") as thread:
+        reader = thread.return_value
+        reader.is_alive.return_value = True
+        versions.cached_client_versions(wait=False)
+        now += 0.25
+        assert versions.cached_client_versions() is None
+        now += 0.25
+        assert versions.cached_client_versions() is None
+        now += 60
+        assert versions.cached_client_versions() is None
+        reader.start.assert_called_once()
+        reader.join.assert_called_once_with(timeout=0.25)

@@ -108,6 +108,21 @@ def test_client_version_command(cli_module, isolated_home, capsys):
     assert run() == empty
 
 
+def test_client_version_writes_skip_readback(
+    cli_module, isolated_home, monkeypatch, capsys
+):
+    from src import client_versions
+
+    def unexpected_read():
+        pytest.fail("unexpected read after commit")
+
+    monkeypatch.setattr(client_versions, "read_versions", unexpected_read)
+    assert cli_module.main(["client-version", "set", "1.2.3", "--min", "1.0.0"]) == 0
+    assert capsys.readouterr().out == "recommended: 1.2.3, min: 1.0.0\n"
+    assert cli_module.main(["client-version", "clear"]) == 0
+    assert capsys.readouterr().out == "recommended: unset, min: unset\n"
+
+
 def test_main_without_a_command_prints_usage(cli_module, isolated_home, capsys):
     assert cli_module.main([]) == 2
     assert (
@@ -677,7 +692,7 @@ def test_client_version_concurrent_write(
     [
         ([], "read_versions"),
         (["set", "1.2.3"], "write_versions"),
-        (["clear"], "read_versions"),
+        (["clear"], "write_versions"),
     ],
 )
 def test_client_version_database_error(

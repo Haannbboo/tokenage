@@ -165,8 +165,12 @@ pending update or last failure.
 Run `tokenage server client-version` on any server node to see the current
 settings. Use `tokenage server client-version set X.Y.Z [--min A.B.C]` to
 recommend a published release or `tokenage server client-version clear` to
-remove both settings. All nodes sharing the database pick up changes within
-a minute without a restart.
+remove both settings.
+
+Each node caches the settings for up to a minute and refreshes them on the
+next client report. Clients typically see changes within about two minutes
+without a restart. If a node cannot read the database for five minutes, it
+stops advertising a recommendation.
 
 Rolling back to a release that predates automatic updates requires another
 manual update to move forward again.

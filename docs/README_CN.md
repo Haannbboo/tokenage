@@ -162,7 +162,9 @@ tokenage --help
 在任一服务器节点运行 `tokenage server client-version` 可查看当前设置。
 使用 `tokenage server client-version set X.Y.Z [--min A.B.C]` 推荐已发布的版本，
 或使用 `tokenage server client-version clear` 清除两项设置。
-更改会在一分钟内对共享同一数据库的所有节点生效，无需重启。
+每个节点最多缓存这些设置一分钟，缓存到期后在下次收到客户端上报时刷新。
+客户端通常在约两分钟内看到更改，无需重启。若节点连续五分钟无法读取数据库，
+就会停止向客户端推荐版本。
 
 若手动回退到不支持自动更新的旧版本，之后必须再次手动升级。
 

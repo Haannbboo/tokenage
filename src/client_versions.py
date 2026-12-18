@@ -61,21 +61,22 @@ def read_versions() -> ClientVersions:
     return ClientVersions(recommended=values.get(RECOMMENDED), min=values.get(MINIMUM))
 
 
+_MAX_CACHE_AGE_SECONDS = 5 * 60
 _cached: ClientVersions | None = None
-_next_read = _next_warning = _wait_until = 0.0
+_last_success = _next_read = _next_warning = _wait_until = 0.0
 _lock = threading.Lock()
 _reader: threading.Thread | None = None
 
 
 def reset_cache() -> None:
-    global _cached, _reader, _next_read, _next_warning, _wait_until
+    global _cached, _last_success, _reader, _next_read, _next_warning, _wait_until
     with _lock:
         _cached = _reader = None
-        _next_read = _next_warning = _wait_until = 0.0
+        _last_success = _next_read = _next_warning = _wait_until = 0.0
 
 
 def _refresh() -> None:
-    global _cached, _next_read
+    global _cached, _last_success, _next_read
     try:
         versions = read_versions()
     except Exception as exc:
@@ -89,7 +90,12 @@ def _refresh() -> None:
     with _lock:
         if _reader is threading.current_thread():  # Ignore reads predating a reset.
             _cached = versions
-            _next_read = monotonic() + 60
+            _last_success = monotonic()
+            _next_read = _last_success + 60
+
+
+def _cached_at(now: float) -> ClientVersions | None:
+    return _cached if now - _last_success < _MAX_CACHE_AGE_SECONDS else None
 
 
 def cached_client_versions(*, wait: bool = True) -> ClientVersions | None:
@@ -101,8 +107,9 @@ def cached_client_versions(*, wait: bool = True) -> ClientVersions | None:
     with _lock:
         now = monotonic()
         if now < _next_read:
-            return _cached
-        # ponytail: A permanently hung reader pins the last value until restart.
+            return _cached_at(now)
+        # A hung reader blocks further reads until restart. Once the cache
+        # expires, callers get unknown versions even if the reader never returns.
         if _reader is None or not _reader.is_alive():
             _reader = threading.Thread(target=_refresh, daemon=True)
             _reader.start()
@@ -117,4 +124,4 @@ def cached_client_versions(*, wait: bool = True) -> ClientVersions | None:
         if reader.is_alive() and now >= _next_warning:
             _next_warning = now + 60
             logging.warning("Client version refresh still in progress")
-        return _cached
+        return _cached_at(now)

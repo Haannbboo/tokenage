@@ -393,6 +393,33 @@ def test_failed_read_backs_off(fresh_db, monkeypatch):
     read.assert_called_once_with()
 
 
+def test_failed_refresh_expires_warm_cache(fresh_db, monkeypatch):
+    from src import client_versions as versions
+
+    now = 100.0
+    monkeypatch.setattr(versions, "monotonic", lambda: now)
+    versions.write_versions("1.2.3", None)
+    cached = versions.cached_client_versions()
+    assert cached.recommended == "1.2.3"
+    versions.write_versions(None, None)
+
+    def fail():
+        raise RuntimeError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(versions, "read_versions", fail)
+        now += 299
+        assert versions.cached_client_versions() is cached
+        versions._reader.join(2)
+        now += 2  # Expired even during the five-second retry delay.
+        assert versions.cached_client_versions() is None
+
+    now += 3
+    versions.cached_client_versions()
+    versions._reader.join(2)
+    assert versions.cached_client_versions() == versions.ClientVersions()
+
+
 def test_warm_cache_never_waits_for_refresh(fresh_db, monkeypatch):
     from unittest.mock import patch
 
@@ -409,6 +436,8 @@ def test_warm_cache_never_waits_for_refresh(fresh_db, monkeypatch):
         assert versions.cached_client_versions() is cached
         assert versions.cached_client_versions() is cached
         reader.start.assert_called_once()
+        now += 241
+        assert versions.cached_client_versions() is None
         reader.join.assert_not_called()
 
 

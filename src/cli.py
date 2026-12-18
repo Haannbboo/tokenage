@@ -99,20 +99,21 @@ def run_client_version_command(argv: list[str]) -> int:
             return 2
     try:
         init_db()
-        if args.action == "set":
-            write_versions(args.recommended, args.min)
-        elif args.action == "clear":
-            write_versions(None, None)
-        versions = read_versions()
+        if args.action is None:
+            versions = read_versions()
+            recommended, minimum = versions.recommended, versions.min
+        else:
+            recommended, minimum = (
+                (args.recommended, args.min) if args.action == "set" else (None, None)
+            )
+            write_versions(recommended, minimum)
     except IntegrityError:
         print("Client versions changed concurrently, run again.", file=sys.stderr)
         return 1
     except SQLAlchemyError as exc:
         print(f"Client version database error ({type(exc).__name__}).", file=sys.stderr)
         return 1
-    print(
-        f"recommended: {versions.recommended or 'unset'}, min: {versions.min or 'unset'}"
-    )
+    print(f"recommended: {recommended or 'unset'}, min: {minimum or 'unset'}")
     return 0
 
 

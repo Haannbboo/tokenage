@@ -45,9 +45,13 @@ docker compose exec tokenage python -m src.cli client-version
 docker compose exec tokenage python -m src.cli client-version set 0.2.5 --min 0.2.0
 ```
 
-All nodes sharing the database pick up changes within about a minute without
-a restart. Clients receive them on their next status report. The optional
-minimum warns users below that version even if they disabled automatic updates.
+Each node caches the settings for up to a minute and refreshes them on the
+next client report. Clients typically see changes within about two minutes
+without a restart. If a node cannot read the database for five minutes, it
+stops advertising a recommendation.
+
+The optional minimum warns users below that version even if they disabled
+automatic updates.
 It cannot exceed the recommendation. Omitting `--min` clears the warning.
 
 To stop the rollout, remove both settings with

@@ -709,11 +709,26 @@ def _parse_opencode_record(
         user_id=user_id,
     )
     tool_calls = fields.pop("_tool_info", [])
+    message_id = _attr(attrs, "message.id")
+    if (
+        client_source == "dsh"
+        and isinstance(message_id, str)
+        and 0 < len(message_id) <= AGY_MAX_ID_LEN
+    ):
+        fields["idempotency_key"] = message_id
     usage = record_usage(**fields, device_id=device_id, session=session)
     if usage:
         for tool_info in tool_calls:
+            call_id = tool_info["tool_use_id"]
+            if client_source == "dsh":
+                key = _agy_tool_key(
+                    json.dumps([message_id, call_id]), user_id, device_id, session_id
+                )
+                tool_id = "dsh:" + hashlib.sha256(key.encode()).hexdigest()
+            else:
+                tool_id = scoped_id(call_id, user_id)
             record_tool_call(
-                tool_use_id=scoped_id(tool_info["tool_use_id"], user_id),
+                tool_use_id=tool_id,
                 usage_id=usage.id,
                 session_id=usage.session_id,
                 tool_name=tool_info["tool_name"],

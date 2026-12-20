@@ -2842,3 +2842,44 @@ def test_dsh_usage_and_tool(otlp_module, fresh_db):
             tool.tool_name,
             tool.duration_ms,
         ) == (usage.id, "dsh", "glob", 124)
+
+
+def test_dsh_message_identity_and_reused_call_id(otlp_module, fresh_db):
+    from src.database.models import ToolCall
+
+    client = _authed_client(otlp_module, fresh_db)
+    body = _minimal_otlp_body(service_name="dsh")
+    records = body["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+    for session_id, seq in [("one", 1), ("one", 2), ("one", 1), ("two", 1)]:
+        ids = {"message.id": f"{session_id}:{seq}", "session.id": session_id}
+        records[:] = [
+            {
+                "attributes": _attrs(
+                    {
+                        **ids,
+                        "event.name": "dsh.tool_decision",
+                        "tool_name": "glob",
+                        "call_id": "call1",
+                    }
+                )
+            },
+            {
+                "attributes": _attrs(
+                    {
+                        **ids,
+                        "event.name": "dsh.message_completed",
+                        "model": "deepseek-flash",
+                        "input_token_count": 10,
+                        "output_token_count": 5,
+                    }
+                )
+            },
+        ]
+        assert client.post("/v1/logs", json=body).status_code == 200
+        drain()
+    db = fresh_db.database_module
+    with db.Session(db.get_engine(fresh_db.db_path)) as session:
+        rows = session.scalars(db.select(db.Usage)).all()
+        tools = session.scalars(db.select(ToolCall)).all()
+        assert sorted(row.session_id for row in rows) == ["one", "one", "two"]
+        assert sorted(tool.usage_id for tool in tools) == sorted(row.id for row in rows)

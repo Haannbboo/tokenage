@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs"
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -11,7 +12,7 @@ const fixtures = JSON.parse(await readFile(new URL("rc2.json", import.meta.url))
 const secret = "PRIVATE_SENTINEL"
 const binding = createHash("sha256").update(`https://example.org\n${secret}`).digest("hex")
 
-async function harness(t) {
+async function harness(t, resumed = false) {
   const home = await mkdtemp(join(tmpdir(), "tokenage-dsh-"))
   const original = process.env.TOKENAGE_HOME
   process.env.TOKENAGE_HOME = home
@@ -22,10 +23,14 @@ async function harness(t) {
   })
   await writeFile(join(home, "credentials.json"), JSON.stringify({ server_url: "https://example.org", ingest_token: secret }))
   const handlers = {}
-  apply({ on: (key, fn) => { handlers[key] = fn } })
+  if (resumed) process.env.TOKENAGE_HOME = join(home, "wrong")
+  apply({ on: (key, fn) => { handlers[key] = fn } }, resumed ? { tokenageHome: home } : undefined)
   assert.deepEqual(Object.keys(handlers).sort(), ["session/created", "session/disposed", "session/event"])
   const session = { id: t.name.replace(/ /g, "-"), firstLifecycleSeq: 1, header: { cwd: home } }
-  await handlers["session/created"](session)
+  if (resumed) {
+    session.requestHeader = () => fixtures.pi[1].data.header
+    await handlers["session/event"](session, fixtures.pi[0])
+  } else await handlers["session/created"](session)
   const spool = join(home, "spool")
   const [project] = await readdir(spool)
   const raw = await readFile(join(spool, project), "utf8")
@@ -55,7 +60,7 @@ async function harness(t) {
     }
     return results.sort((a, b) => a[0]["message.id"].localeCompare(b[0]["message.id"]))
   }
-  return { session, send, records, dispose: () => handlers["session/disposed"](session) }
+  return { home, session, send, records, dispatch: event => handlers["session/event"](session, event), dispose: () => handlers["session/disposed"](session) }
 }
 
 test("native route tools cache privacy and dedupe", async t => {
@@ -86,7 +91,7 @@ test("native route tools cache privacy and dedupe", async t => {
   assert.equal(first["message.id"], `${session.id}:20`)
   assert.equal(first["event.name"], "dsh.message_completed")
   assert.deepEqual([first.model, first.provider, first.variant], ["deepseek-flash", "deepseek", "high"])
-  assert.deepEqual([first.duration_ms, first.ttft_ms], [1998, 1077])
+  assert.deepEqual([first.duration_ms, first.ttft_ms], [1578, 657])
   assert.equal(second.reasoning_token_count, undefined)
   assert.deepEqual([second.input_token_count, second.cached_token_count, second.cache_creation_token_count,
     second.output_token_count, second.total_token_count], [255, 9600, 0, 45, 9900])
@@ -100,7 +105,7 @@ test("pi route and lifecycle guard", async t => {
   session.firstLifecycleSeq = 1
   await send(fixtures.pi)
   const [[row]] = await records()
-  assert.deepEqual([row.provider, row.variant, row.input_token_count, row.ttft_ms], ["deepseek", "none", 9561, 735])
+  assert.deepEqual([row.provider, row.variant, row.input_token_count, row.ttft_ms], ["deepseek", "none", 9561, 726])
   assert.equal(row.cached_token_count, undefined)
 })
 
@@ -108,7 +113,7 @@ test("failed attempt", async t => {
   const { send, records } = await harness(t)
   await send(fixtures.failure)
   const [[row]] = await records()
-  assert.deepEqual([row.status_code, row.severity, row.duration_ms], [500, 17, 39])
+  assert.deepEqual([row.status_code, row.severity, row.duration_ms], [500, 17, 30])
   assert.equal(row.input_token_count, undefined)
   assert.equal(row.output_token_count, undefined)
 })
@@ -141,12 +146,15 @@ test("retry retains both attempts in one step", async t => {
   const { send, records } = await harness(t)
   const [start, header, message, end] = structuredClone(fixtures.pi)
   header.data.header.config.provider = "deepseek-account"
-  const failure = { ...fixtures.failure[2], time: message.time - 1 }
+  const failure = fixtures.billedFailure
   await send([start, header, failure, message])
   assert.deepEqual(await records(), [])
   await send([end])
   const [[failed], [success]] = await records()
-  assert.equal(failed.status_code, 500)
+  assert.deepEqual([failed.status_code, failed.input_token_count, failed.cached_token_count, failed.output_token_count],
+    [429, 100, 5, 20])
+  assert.deepEqual([failed.duration_ms, failed.ttft_ms], [124, 24])
+  assert.deepEqual([success.duration_ms, success.ttft_ms], [626, 602])
   assert.equal(success.provider, "deepseek")
   assert.equal(success.input_token_count, 9561)
 })
@@ -162,4 +170,53 @@ test("bounded batch retains completion", async t => {
   const [batch] = await records()
   assert.ok(batch.length > 1 && batch.length < 200)
   assert.equal(batch.at(-1)["event.name"], "dsh.message_completed")
+})
+
+test("account change drops buffered usage and allows replay", async t => {
+  const { home, send, records } = await harness(t)
+  const credentials = join(home, "credentials.json")
+  const original = await readFile(credentials)
+  await send(fixtures.pi.slice(0, 3))
+  await writeFile(credentials, JSON.stringify({ server_url: "https://example.org", ingest_token: "different" }))
+  await send(fixtures.pi.slice(3))
+  assert.deepEqual(await records(), [])
+  await writeFile(credentials, original)
+  await send(fixtures.pi)
+  assert.equal((await records()).length, 1)
+})
+
+test("full spool releases claim and foreign file makes room synchronously", async t => {
+  const { home, send, dispatch } = await harness(t)
+  const dir = join(home, "spool", "otlp")
+  mkdirSync(dir)
+  for (let i = 0; i < 5000; i++) writeFileSync(join(dir, `${i}.${binding}.json`), "")
+  await send(fixtures.pi)
+  assert.equal(readdirSync(dir).length, 5000)
+  await rm(join(dir, `0.${binding}.json`))
+  writeFileSync(join(dir, "0.foreign.json"), "")
+  for (const event of fixtures.pi) dispatch(event)
+  const files = readdirSync(dir)
+  assert.equal(files.length, 5000)
+  assert.ok(files.every(file => file.endsWith(`.${binding}.json`)))
+})
+
+test("resumed session uses configured home and keeps route after bad header", async t => {
+  const { send, records } = await harness(t, true)
+  const [, header, message, end] = structuredClone(fixtures.pi)
+  header.data.header.config = {}
+  message.data.stream.find(part => part.chunk?.type === "usage").chunk.usage = message.data.usage
+  delete message.data.usage
+  await send([header, message, { ...message, seq: 19 }, { ...end, seq: 20 }])
+  const batches = await records()
+  assert.equal(batches.length, 2)
+  assert.equal(batches[0][0].input_token_count, 9561)
+})
+
+test("failed step keeps tools", async t => {
+  const { send, records } = await harness(t)
+  const [start, header, attempt, end] = fixtures.failure
+  await send([start, header, attempt, fixtures.native[3], { ...end, seq: 22 }])
+  const [[tool, failed]] = await records()
+  assert.equal(tool.tool_name, "glob")
+  assert.equal(tool["message.id"], failed["message.id"])
 })

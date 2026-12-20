@@ -34,7 +34,7 @@ const projectKey = Symbol.for("tokenage.plugin.projects")
 const shared = globalThis as typeof globalThis & { [projectKey]?: Map<string, ProjectAttempt> }
 const projects = shared[projectKey] ??= new Map<string, ProjectAttempt>()
 
-export async function reportProject(agent: string, sessionID: unknown, directory: unknown): Promise<boolean> {
+export async function reportProject(agent: string, sessionID: unknown, directory: unknown, home?: string): Promise<boolean> {
   if (typeof sessionID !== "string" || sessionID.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(sessionID)) return true
   const key = `project:${agent}:${sessionID}`
   const state = projects.get(key) ?? { attempts: 0, inFlight: false, done: false }
@@ -46,13 +46,14 @@ export async function reportProject(agent: string, sessionID: unknown, directory
   if (projects.size > MAX_TRACKED_MESSAGES) projects.delete(projects.keys().next().value!)
   try {
     if (typeof directory !== "string" || !isAbsolute(directory)) return state.done = true
-    const target = await destination()
+    const target = destination(home)
     if (!target) return false
     if (!(await stat(directory)).isDirectory()) return state.done = true
     const project = await projectName(directory)
     if (!project) return state.done = true
+    if (destination(home)?.binding !== target.binding) return false
     const body = JSON.stringify({ schema_version: 1, agent, session_id: sessionID, project, ts: Date.now() * 1000 })
-    return state.done = await publish(target, body, "project")
+    return state.done = publish(target, body, "project")
   } catch { return false /* Fail open; metadata is never printed. */ }
   finally { state.inFlight = false }
 }

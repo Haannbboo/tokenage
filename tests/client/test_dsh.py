@@ -30,6 +30,7 @@ def test_configure_move_undo(patch, tmp_path):
     user = "# retain this\n- id: session-log-deepseek\n  config:\n    enabled: false\n"
     patch.write_text(user)
     build(tmp_path)
+    (patch.parent / "profiles").mkdir()
     assert "dsh" in setup.installed_agents()
     assert setup.plugin_configs()["dsh"] == patch
     for _ in range(2):
@@ -40,11 +41,19 @@ def test_configure_move_undo(patch, tmp_path):
     patch.write_text(patch.read_text() + suffix)
     root = tmp_path / "another # root"
     entry = build(root)
-    assert not dsh.state(root)
+    assert dsh.state(root)  # Older client build remains installed.
     assert dsh.configure(root, "private", "secret") == DONE
     assert yaml.safe_load(patch.read_text()) == [
         {"id": "session-log-deepseek", "config": {"enabled": False}},
-        {"insert": [{"id": "tokenage", "name": str(entry)}]},
+        {
+            "insert": [
+                {
+                    "id": "tokenage",
+                    "name": str(entry),
+                    "config": {"tokenageHome": str(tmp_path / "tokenage")},
+                }
+            ]
+        },
         {"id": "other"},
     ]
     entry.unlink()
@@ -91,6 +100,12 @@ def test_default_home_detection_and_tagged_patch(tmp_path, patch, monkeypatch):
     command = tmp_path / "dsh"
     command.touch(mode=0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
+    assert setup.agent_path("dsh") is None
+    command.unlink()
+    binary = tmp_path / "@deepseek-ai/dsh/lib/bin.js"
+    binary.parent.mkdir(parents=True)
+    binary.touch(mode=0o755)
+    command.symlink_to(binary)
     assert setup.agent_path("dsh") == str(command)
     build(tmp_path)
     path.parent.mkdir()
@@ -109,3 +124,51 @@ def test_modified_block_does_not_erase_user_rows(tmp_path, patch):
     assert dsh.configure(tmp_path, "") == SKIPPED
     assert dsh.disable(tmp_path, None) != DONE
     assert patch.read_text() == edited
+
+
+def test_saved_patch_and_sweep(tmp_path, patch, monkeypatch):
+    build(tmp_path)
+    assert setup.agent_path("dsh") is None
+    (patch.parent / ".credentials.yaml").touch()
+    assert setup.agent_path("dsh") == str(patch.parent)
+    assert dsh.configure(tmp_path, "") == DONE
+    monkeypatch.delenv("DSH_HOME")
+    assert setup.plugin_configs()["dsh"] == patch
+    assert dsh.state(tmp_path)
+    other = tmp_path / "other"
+    monkeypatch.setenv("DSH_HOME", str(other))
+    other.mkdir()
+    current = other / "cordis.patch.yml"
+    current.write_bytes(patch.read_bytes())
+    assert {current, patch} <= set(setup.plugin_configs().values())
+    assert dsh.disable(tmp_path, None) == DONE
+    assert not patch.exists() and not current.exists()
+
+
+def test_symlink_and_legacy_block(tmp_path, patch):
+    entry = build(tmp_path)
+    target = tmp_path / "target"
+    target.write_text(
+        f'{dsh.START}\n- insert:\n    - id: tokenage\n      name: "{entry}"\n{dsh.END}\n'
+    )
+    patch.symlink_to(target)
+    assert dsh.state(tmp_path)
+    assert dsh.configure(tmp_path, "") == DONE
+    assert "tokenageHome" in target.read_text()
+    assert dsh.disable(tmp_path, None) == DONE
+    assert patch.is_symlink() and target.read_bytes() == b""
+
+
+@pytest.mark.parametrize("version", ["0.3.0-rc.2", "0.3.0-rc.3"])
+def test_version_warning(tmp_path, patch, monkeypatch, capsys, version):
+    build(tmp_path)
+    monkeypatch.setattr(dsh.shutil, "which", lambda name: "/fake/dsh")
+
+    def run(args, **kwargs):
+        assert args == ["/fake/dsh", "--version"]
+        assert kwargs["timeout"] == 5
+        return subprocess.CompletedProcess(args, 0, stdout=version + "\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert dsh.configure(tmp_path, "") == DONE
+    assert ("WARNING" in capsys.readouterr().err) == (version != "0.3.0-rc.2")

@@ -85,10 +85,12 @@ def agent_targets() -> dict[str, str]:
 def plugin_configs() -> dict[str, Path]:
     """Files install.sh checks before pruning a referenced plugin build."""
     home = Path.home()
+    paths = dsh.config_paths()
     return {
         "opencode": home / ".config" / "opencode" / "opencode.json",
         "kilo": home / ".config" / "kilo" / "opencode.json",
-        "dsh": dsh.config_path(),
+        "dsh": paths[0],
+        **({"dsh_saved": paths[1]} if len(paths) > 1 else {}),
     }
 
 
@@ -101,8 +103,8 @@ def agent_path(name: str) -> str | None:
                 return executable
         # The Trae IDE also installs a launcher named trae.
         return shutil.which("trae") if Path(agent_targets()[name]).is_file() else None
-    if path is None and name == "dsh" and dsh.config_path().parent.is_dir():
-        return str(dsh.config_path().parent)
+    if name == "dsh":
+        return dsh.detect(path)
     if path is None and name == "kilo":
         # Kilo's installer only adds ~/.kilo/bin to PATH via the shell rc file,
         # which a background service never sources.
@@ -598,7 +600,7 @@ def stop_untracked_agents(
     detected = installed_agents()
     detected += [name for name in PLUGIN_AGENTS if name not in detected]
     for name in detected:
-        plugin_targets = [dsh.config_path() if name == "dsh" else Path(targets[name])]
+        plugin_targets = dsh.config_paths() if name == "dsh" else [Path(targets[name])]
         if name == "mcode" and (saved := mcode.saved_plugin()):
             plugin_targets.append(saved)  # disable sweeps it too.
         if name not in chosen and (

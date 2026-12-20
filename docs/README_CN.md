@@ -99,7 +99,7 @@ Dashboard：https://app.tokenage.dev/
 
 <sub>🔒 只要各 agent 自身的内容日志保持关闭（这是它们的默认设置，也是 `tokenage login` 所假定的状态）就成立。如果你自己打开了其中任何一项（例如在 Claude Code 里开启 `OTEL_LOG_USER_PROMPTS`、`OTEL_LOG_TOOL_DETAILS`、`OTEL_LOG_RAW_API_BODIES` 或 response logging；在 Codex 里开启 `log_user_prompt`），agent 也会把那些内容一起发出来：prompts、responses、工具参数或请求体。tokenage 只保留使用量字段，其余在到达时丢弃，但请关闭这些设置，让这些内容留在你的机器上。</sub>
 
-<sub>🌐 每条请求还会带上它的 provider；当你把某个 agent 指向公共的自定义 API endpoint 且 host 上报开启时，还会带上该 endpoint 的 host（例如 `openrouter.ai`），以便 dashboard 区分不同的 gateway。绝不上报路径、key 或凭证，也绝不把 IP 地址或本地/内网名称作为 host 上报；声明的 provider 名称是 IP 地址或私有后缀域名时同样不上报——这些都显示为 `local`。在 `~/.tokenage/client.yaml` 里设置 `report_base_url: false` 可以完全不上报 host；它只控制 host，不影响你在 OpenCode 或 Codex 中声明的 provider 名称。该改动对所有 agent 新开的 session 生效；已经在运行的 Claude Code、Codex、OpenCode 或 Kilo session 会保持原设置，直到重启。</sub>
+<sub>🌐 每条请求还会带上它的 provider；当你把某个 agent 指向公共的自定义 API endpoint 且 host 上报开启时，还会带上该 endpoint 的 host（例如 `openrouter.ai`），以便 dashboard 区分不同的 gateway。DeepSeek Harness（`dsh`）不上报 endpoint 的 host。绝不上报路径、key 或凭证，也绝不把 IP 地址或本地/内网名称作为 host 上报；声明的 provider 名称是 IP 地址或私有后缀域名时同样不上报——这些都显示为 `local`。在 `~/.tokenage/client.yaml` 里设置 `report_base_url: false` 可以完全不上报 host；它只控制 host，不影响你在 OpenCode 或 Codex 中声明的 provider 名称。该改动对所有 agent 新开的 session 生效；已经在运行的 Claude Code、Codex、OpenCode 或 Kilo session 会保持原设置，直到重启。</sub>
 
 ## 工作原理
 

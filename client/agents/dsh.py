@@ -4,21 +4,79 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import yaml
 
-from client.agents import DONE, SKIPPED, plugin, write_private
+from client.agents import DONE, FAILED, SKIPPED, plugin, write_private
+from client.agy_hooks import _write_atomic
+from client.paths import tracker_home
 
 NAME, LABEL = "dsh", "DeepSeek Harness"
 START = "# >>> tokenage (managed by `tokenage setup`; removed by undo)"
 END = "# <<< tokenage"
 
 
+def _saved_path() -> Path:
+    return tracker_home() / "run" / "dsh.json"
+
+
+def saved_patch() -> Path | None:
+    try:
+        saved = json.loads(_saved_path().read_text(encoding="utf-8"))["patch"]
+        path = Path(saved)
+        if path.is_absolute() and path.name == "cordis.patch.yml":
+            return path
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 def config_path() -> Path:
-    home = os.getenv("DSH_HOME") or "~/.dsh"
-    return Path(home).expanduser() / "cordis.patch.yml"
+    home = os.getenv("DSH_HOME")
+    if not home and (saved := saved_patch()):
+        return saved
+    return Path(home or "~/.dsh").expanduser().resolve() / "cordis.patch.yml"
+
+
+def config_paths() -> list[Path]:
+    paths = [config_path()]
+    if (saved := saved_patch()) and saved not in paths:
+        paths.append(saved)
+    return paths
+
+
+def detect(command: str | None) -> str | None:
+    # The unrelated distributed shell also uses dsh and ~/.dsh.
+    if command and any(
+        parent.name == "dsh" and parent.parent.name == "@deepseek-ai"
+        for parent in Path(command).resolve().parents
+    ):
+        return command
+    home = config_path().parent
+    if (home / "profiles").is_dir() or (home / ".credentials.yaml").is_file():
+        return command or str(home)
+    return None
+
+
+def _warn_version() -> None:
+    command = shutil.which("dsh")
+    if not command:
+        return
+    try:
+        result = subprocess.run(
+            [command, "--version"], capture_output=True, text=True, timeout=5
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return
+    if result.returncode == 0 and result.stdout.strip() != "0.3.0-rc.2":
+        print(
+            "WARNING: the DeepSeek Harness plugin supports only dsh 0.3.0-rc.2",
+            file=sys.stderr,
+        )
 
 
 def _entry(root: str | Path) -> Path:
@@ -26,7 +84,12 @@ def _entry(root: str | Path) -> Path:
 
 
 def _block(entry: Path) -> str:
-    return f"{START}\n- insert:\n    - id: tokenage\n      name: {json.dumps(str(entry), ensure_ascii=False)}\n{END}\n"
+    config = {"tokenageHome": str(tracker_home().absolute())}
+    return (
+        f"{START}\n- insert:\n    - id: tokenage\n"
+        f"      name: {json.dumps(str(entry), ensure_ascii=False)}\n"
+        f"      config: {json.dumps(config, ensure_ascii=False)}\n{END}\n"
+    )
 
 
 def _parts(path: Path) -> tuple[str, str, str]:
@@ -48,7 +111,11 @@ def _parts(path: Path) -> tuple[str, str, str]:
     block = "".join(lines[start:end])
     # Never delete a user row added between the markers.
     if (
-        end - start != 5
+        end - start not in (5, 6)
+        or (
+            end - start == 6
+            and not lines[start + 4].startswith('      config: {"tokenageHome": ')
+        )
         or lines[start + 1].rstrip() != "- insert:"
         or lines[start + 2].rstrip() != "    - id: tokenage"
         or not lines[start + 3].startswith("      name: ")
@@ -85,8 +152,14 @@ def configure(
             return result
         # Re-read after npm in case the user edited the patch during the build.
         updated = _updated(path, entry)
+        saved = saved_patch()
+        if saved and saved.resolve() != path.resolve() and _remove(saved) == FAILED:
+            return FAILED
+        _saved_path().parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _write_atomic(_saved_path(), json.dumps({"patch": str(path)}))
         if not path.exists() or path.read_bytes() != updated.encode():
             write_private(path, updated)
+        _warn_version()
         return DONE
     except subprocess.TimeoutExpired:
         return plugin.warn_skip(LABEL, "plugin build timed out", failed=True)
@@ -97,12 +170,16 @@ def configure(
 
 
 def disable(project_root: str | Path, expected_endpoint: str | None) -> int:
-    path = config_path()
+    codes = [_remove(path) for path in config_paths()]
+    return FAILED if FAILED in codes else DONE if DONE in codes else SKIPPED
+
+
+def _remove(path: Path) -> int:
     try:
         before, block, after = _parts(path)
         if not block:
             return SKIPPED
-        if (before + after).strip():
+        if (before + after).strip() or path.is_symlink():
             write_private(path, before + after)
         else:
             path.unlink()
@@ -113,8 +190,13 @@ def disable(project_root: str | Path, expected_endpoint: str | None) -> int:
 
 def state(project_root: str | Path) -> bool:
     try:
-        entry = _entry(project_root)
         _, block, _ = _parts(config_path())
-        return block.rstrip() == _block(entry).rstrip() and entry.is_file()
-    except (OSError, ValueError):
+        if not block:
+            return False
+        entry = Path(json.loads(block.splitlines()[3].removeprefix("      name: ")))
+        return (
+            entry.parts[-4:] == ("plugins", NAME, "dist", "index.js")
+            and entry.is_file()
+        )
+    except (OSError, ValueError, TypeError):
         return False

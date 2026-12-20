@@ -1,0 +1,19 @@
+{
+  "name": "dsh-tokenage",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "dsh": ">=0.3.0-rc.2 <0.4.0"
+  },
+  "scripts": {
+    "prebuild": "node ../shared/copy-plugin-src.mjs",
+    "build": "tsc",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "5.9.3"
+  }
+}

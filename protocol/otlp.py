@@ -53,6 +53,7 @@ SERVICE_EVENTS = {
         }
     ),
     "opencode": frozenset({"opencode.message_completed", "opencode.tool_decision"}),
+    "dsh": frozenset({"dsh.message_completed", "dsh.tool_decision"}),
     "kilo": frozenset({"kilo.message_completed", "kilo.tool_decision"}),
     "agy": frozenset({"agy.invocation_completed", "agy.tool_decision"}),
     "mcode": frozenset({"mcode.message_completed", "mcode.tool_decision"}),

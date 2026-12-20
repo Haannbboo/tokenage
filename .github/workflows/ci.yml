@@ -96,6 +96,10 @@ jobs:
       - name: Build plugins
         run: npm run build --prefix plugins/opencode && npm run build --prefix plugins/kilo
 
+      - name: Test DeepSeek Harness plugin
+        run: npm ci && npm test
+        working-directory: plugins/dsh
+
       - name: Test plugin headers
         run: node --test plugins/shared/test/*.test.mjs
 

@@ -41,6 +41,13 @@ describe('agent verdict', () => {
     expect(verdict.endpoints).toBe(true)
   })
 
+  it('keeps endpoints hidden for the local DeepSeek Harness spool', () => {
+    const verdict = agentVerdict(row({
+      key: 'dsh', health: health({ status: 'missing_config', configured: false, endpoint_matches: false }),
+    }))
+    expect(verdict).toEqual({ tone: 'badge-error', label: 'Missing config', endpoints: false })
+  })
+
   it('flags a wired agent whose version cannot be read', () => {
     const verdict = agentVerdict(row({ key: 'mcode', health: health({ status: 'unsupported', endpoint_matches: false }) }))
     expect(verdict).toEqual({ tone: 'badge-error', label: 'Unsupported version', endpoints: false })

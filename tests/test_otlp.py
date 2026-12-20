@@ -2694,7 +2694,9 @@ def test_allowlist_covers_parser_events(otlp_module):
             events.add(getattr(otlp_module, value.id))
         elif isinstance(value, ast.JoinedStr):
             assert ast.unparse(value) == "f'{service_name}.tool_decision'"
-            events.update({"opencode.tool_decision", "kilo.tool_decision"})
+            events.update(
+                {"opencode.tool_decision", "kilo.tool_decision", "dsh.tool_decision"}
+            )
         elif isinstance(value, ast.Tuple):
             events.update(ast.literal_eval(value))
         else:
@@ -2703,6 +2705,7 @@ def test_allowlist_covers_parser_events(otlp_module):
         "claude-code",
         "opencode",
         *otlp_module.CODEX_SERVICE_NAMES,
+        "dsh",
         *otlp_module.KILO_SERVICE_NAMES,
         *otlp_module.AGY_SERVICE_NAMES,
         *otlp_module.MCODE_SERVICE_NAMES,
@@ -2780,3 +2783,62 @@ def test_codex_nan_count_rejects_only_bad_completion(
         records[0]["attributes"],
         records[2]["attributes"],
     ]
+
+
+def test_dsh_usage_and_tool(otlp_module, fresh_db):
+    body = _minimal_otlp_body(service_name="dsh")
+    records = body["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+    ids = {"message.id": "session-1:20", "session.id": "session-1"}
+    records[:] = [
+        {
+            "attributes": _attrs(
+                {
+                    **ids,
+                    "event.name": "dsh.tool_decision",
+                    "tool_name": "glob",
+                    "call_id": "call1",
+                    "duration_ms": "124",
+                }
+            )
+        },
+        {
+            "attributes": _attrs(
+                {
+                    **ids,
+                    "event.name": "dsh.message_completed",
+                    "model": "deepseek-flash",
+                    "provider": "deepseek",
+                    "variant": "high",
+                    "input_token_count": 255,
+                    "cached_token_count": 9600,
+                    "output_token_count": 45,
+                }
+            )
+        },
+    ]
+    assert (
+        _authed_client(otlp_module, fresh_db).post("/v1/logs", json=body).status_code
+        == 200
+    )
+    drain()
+    db = fresh_db.database_module
+    with db.Session(db.get_engine(fresh_db.db_path)) as session:
+        usage = session.scalar(db.select(db.Usage))
+        assert usage.client_source == "dsh"
+        assert usage.provider == "deepseek"
+        assert usage.effort == "high"
+        assert (
+            usage.prompt_tokens,
+            usage.cached_tokens,
+            usage.completion_tokens,
+            usage.total_tokens,
+        ) == (9855, 9600, 45, 9900)
+        from src.database.models import ToolCall
+
+        tool = session.scalar(db.select(ToolCall))
+        assert (
+            tool.usage_id,
+            tool.client_source,
+            tool.tool_name,
+            tool.duration_ms,
+        ) == (usage.id, "dsh", "glob", 124)

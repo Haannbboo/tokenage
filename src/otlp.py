@@ -58,6 +58,7 @@ CLAUDE_EVENT = "claude_code.api_request"
 CODEX_EVENT = "codex.sse_event"
 CODEX_API_REQUEST_EVENT = "codex.api_request"
 OPENCODE_EVENT = "opencode.message_completed"
+DSH_EVENT = "dsh.message_completed"
 KILO_EVENT = "kilo.message_completed"
 AGY_EVENT = "agy.invocation_completed"
 AGY_TOOL_DECISION_EVENT = "agy.tool_decision"
@@ -621,7 +622,7 @@ def _extract_opencode_fields(
     *,
     user_id: str,
 ) -> dict:
-    """Extract normalized usage fields from an OpenCode or Kilo OTLP record."""
+    """Extract normalized usage fields from an OpenCode-compatible OTLP record."""
     ts = _usage_ts_us(record)
 
     input_tokens = _attr(attrs, "input_token_count")
@@ -1228,7 +1229,7 @@ def _parse_log_record(
                 session=session,
             )
     elif (
-        service_name in ({"opencode"} | KILO_SERVICE_NAMES)
+        service_name in ({"opencode", "dsh"} | KILO_SERVICE_NAMES)
         and event_name == f"{service_name}.tool_decision"
     ):
         message_id = _attr(attrs, "message.id")
@@ -1390,12 +1391,14 @@ def _parse_log_record(
             device_id=device_id,
             session=session,
         )
-    elif event_name == KILO_EVENT and service_name in KILO_SERVICE_NAMES:
+    elif (event_name == KILO_EVENT and service_name in KILO_SERVICE_NAMES) or (
+        event_name == DSH_EVENT and service_name == "dsh"
+    ):
         _parse_opencode_record(
             record,
             attrs,
             usage_session_id or "",
-            client_source="kilo",
+            client_source=service_name,
             user_id=user_id,
             device_id=device_id,
             session=session,

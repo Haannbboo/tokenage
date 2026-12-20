@@ -29,6 +29,7 @@ from client.agents import (
     agy,
     claude,
     codex,
+    dsh,
     kilo,
     mcode,
     opencode,
@@ -51,12 +52,13 @@ AGENT_MODULES = {
     "claude": claude,
     "opencode": opencode,
     "kilo": kilo,
+    "dsh": dsh,
     "agy": agy,
     "mcode": mcode,
 }
 # Plugins in a known directory: swept on disable even when the command is not
 # on PATH, since their modules only remove what they own.
-PLUGIN_AGENTS = ("agy", "mcode")
+PLUGIN_AGENTS = ("agy", "mcode", "dsh")
 
 PLUGIN_SUFFIX = {name: plugin.tracker_suffixes(name) for name in ("opencode", "kilo")}
 
@@ -74,6 +76,7 @@ def agent_targets() -> dict[str, str]:
         "claude": str(home / ".claude" / "settings.json"),
         "opencode": str(PACKAGE_ROOT),
         "kilo": str(PACKAGE_ROOT),
+        "dsh": str(PACKAGE_ROOT),
         "agy": str(home / ".gemini" / "config" / "plugins" / "tokenage"),
         "mcode": str(mcode.default_data_dir() / "plugins" / mcode.PLUGIN_NAME),
     }
@@ -96,6 +99,8 @@ def agent_path(name: str) -> str | None:
                 return executable
         # The Trae IDE also installs a launcher named trae.
         return shutil.which("trae") if Path(agent_targets()[name]).is_file() else None
+    if path is None and name == "dsh" and dsh.config_path().parent.is_dir():
+        return str(dsh.config_path().parent)
     if path is None and name == "kilo":
         # Kilo's installer only adds ~/.kilo/bin to PATH via the shell rc file,
         # which a background service never sources.
@@ -340,6 +345,10 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
         states[name] = _health(endpoint is not None, endpoint, expected_endpoint)
     # The plugin holds no endpoint: its hooks spool for whichever collector the
     # client is signed in to, so an enabled plugin is wired for this one.
+    dsh_configured = dsh.state(PACKAGE_ROOT)
+    states["dsh"] = _health(
+        dsh_configured, expected_endpoint if dsh_configured else None, expected_endpoint
+    )
     agy_configured = agy.state(agent_targets()["agy"])
     states["agy"] = _health(
         agy_configured,
@@ -586,7 +595,7 @@ def stop_untracked_agents(
     detected = installed_agents()
     detected += [name for name in PLUGIN_AGENTS if name not in detected]
     for name in detected:
-        plugin_targets = [Path(targets[name])]
+        plugin_targets = [dsh.config_path() if name == "dsh" else Path(targets[name])]
         if name == "mcode" and (saved := mcode.saved_plugin()):
             plugin_targets.append(saved)  # disable sweeps it too.
         if name not in chosen and (

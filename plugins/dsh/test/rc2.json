@@ -1,0 +1,28 @@
+{
+  "native": [
+    {"type": "step/start", "seq": 8, "time": 1797731248000, "data": {"turn": 1, "step": 1}},
+    {"type": "request/header", "seq": 13, "time": 1797731248420, "data": {"header": {"config": {"provider": "deepseek-official", "model": "deepseek-flash", "maxTokens": 256000, "reasoningEffort": "high"}}}},
+    {"type": "assistant/message", "seq": 20, "time": 1797731249998, "data": {"turn": 1, "step": 1, "usage": {"inputTokens": 9600, "outputTokens": 240, "cacheReadTokens": 0, "cacheWriteTokens": 0, "totalTokens": 9840}, "stream": [{"type": "chunk", "chunk": {"type": "block-start"}, "time": 1797731248990}, {"type": "reasoning-chunks", "time0": 1797731249077}, {"type": "chunk", "chunk": {"type": "block-end"}, "time": 1797731249902}, {"type": "chunk", "chunk": {"type": "block-start"}, "time": 1797731249903}, {"type": "tool-call-chunks", "time0": 1797731249903}, {"type": "tool-call-chunks", "time0": 1797731249909}, {"type": "chunk", "chunk": {"type": "block-end"}, "time": 1797731249995}, {"type": "chunk", "chunk": {"type": "usage"}, "time": 1797731249995}, {"type": "chunk", "chunk": {"type": "finish"}, "time": 1797731249995}]}},
+    {"type": "tool/call", "seq": 21, "time": 1797731250001, "data": {"turn": 1, "step": 1, "name": "glob", "callId": "call-1"}},
+    {"type": "tool/result", "seq": 22, "time": 1797731250125, "data": {"turn": 1, "step": 1, "message": {"toolCallId": "call-1", "isError": false}}},
+    {"type": "step/end", "seq": 23, "time": 1797731250127, "data": {"turn": 1, "step": 1}},
+    {"type": "step/start", "seq": 24, "time": 1797731250150, "data": {"turn": 1, "step": 2}},
+    {"type": "assistant/message", "seq": 26, "time": 1797731250887, "data": {"turn": 1, "step": 2, "usage": {"inputTokens": 255, "outputTokens": 45, "cacheReadTokens": 9600, "cacheWriteTokens": 0, "totalTokens": 9900}, "stream": [{"type": "chunk", "chunk": {"type": "block-start"}, "time": 1797731250618}, {"type": "reasoning-chunks", "time0": 1797731250654}, {"type": "chunk", "chunk": {"type": "block-end"}, "time": 1797731250886}, {"type": "chunk", "chunk": {"type": "block-start"}, "time": 1797731250886}, {"type": "text-chunks", "time0": 1797731250886}, {"type": "chunk", "chunk": {"type": "block-end"}, "time": 1797731250886}, {"type": "chunk", "chunk": {"type": "usage"}, "time": 1797731250886}, {"type": "chunk", "chunk": {"type": "finish"}, "time": 1797731250886}]}},
+    {"type": "step/end", "seq": 27, "time": 1797731250888, "data": {"turn": 1, "step": 2}},
+    {"type": "turn/end", "seq": 28, "time": 1797731250888, "data": {"turn": 1}}
+  ],
+  "pi": [
+    {"type": "step/start", "seq": 8, "time": 1797731310367, "data": {"turn": 1, "step": 1}},
+    {"type": "request/header", "seq": 13, "time": 1797731310376, "data": {"header": {"config": {"provider": "deepseek", "model": "deepseek-flash", "reasoningEffort": "off"}}}},
+    {"type": "assistant/message", "seq": 18, "time": 1797731311126, "data": {"turn": 1, "step": 1, "usage": {"inputTokens": 9561, "outputTokens": 1, "totalTokens": 9562}, "stream": [{"type": "chunk", "chunk": {"type": "block-start"}, "time": 1797731311101}, {"type": "text-chunks", "time0": 1797731311102}, {"type": "chunk", "chunk": {"type": "block-end"}, "time": 1797731311125}, {"type": "chunk", "chunk": {"type": "usage"}, "time": 1797731311125}, {"type": "chunk", "chunk": {"type": "finish"}, "time": 1797731311125}]}},
+    {"type": "step/end", "seq": 19, "time": 1797731311128, "data": {"turn": 1, "step": 1}},
+    {"type": "turn/end", "seq": 20, "time": 1797731311128, "data": {"turn": 1}}
+  ],
+  "failure": [
+    {"type": "step/start", "seq": 8, "time": 1797731335156, "data": {"turn": 1, "step": 1}},
+    {"type": "request/header", "seq": 13, "time": 1797731335165, "data": {"header": {"config": {"provider": "deepseek-official", "model": "deepseek-flash", "maxTokens": 256000, "reasoningEffort": "high"}}}},
+    {"type": "assistant/attempt", "seq": 17, "time": 1797731335195, "data": {"turn": 1, "step": 1, "stream": [{"type": "chunk", "chunk": {"type": "finish"}, "time": 1797731335194}]}},
+    {"type": "step/end", "seq": 18, "time": 1797731335197, "data": {"turn": 1, "step": 1}},
+    {"type": "turn/end", "seq": 19, "time": 1797731335198, "data": {"turn": 1}}
+  ]
+}

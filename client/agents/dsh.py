@@ -24,11 +24,19 @@ def _saved_path() -> Path:
     return tracker_home() / "run" / "dsh.json"
 
 
+def _harness_home(home: Path) -> bool:
+    return (home / "profiles").is_dir() or (home / ".credentials.yaml").is_file()
+
+
 def saved_patch() -> Path | None:
     try:
         saved = json.loads(_saved_path().read_text(encoding="utf-8"))["patch"]
         path = Path(saved)
-        if path.is_absolute() and path.name == "cordis.patch.yml":
+        if (
+            path.is_absolute()
+            and path.name == "cordis.patch.yml"
+            and _harness_home(path.parent)
+        ):
             return path
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -49,21 +57,22 @@ def config_paths() -> list[Path]:
     return paths
 
 
-def detect(command: str | None) -> str | None:
+def _harness_command(command: str | None) -> str | None:
     # The unrelated distributed shell also uses dsh and ~/.dsh.
     if command and any(
         parent.name == "dsh" and parent.parent.name == "@deepseek-ai"
         for parent in Path(command).resolve().parents
     ):
         return command
-    home = config_path().parent
-    if (home / "profiles").is_dir() or (home / ".credentials.yaml").is_file():
-        return command or str(home)
     return None
 
 
-def _warn_version() -> None:
-    command = shutil.which("dsh")
+def detect(command: str | None) -> str | None:
+    home = config_path().parent
+    return _harness_command(command) or (str(home) if _harness_home(home) else None)
+
+
+def _warn_version(command: str | None) -> None:
     if not command:
         return
     try:
@@ -147,19 +156,24 @@ def configure(
     entry = _entry(project_root)
     try:
         _updated(path, entry)
-        result = plugin.ensure_build(LABEL, entry.parent.parent)
+        try:
+            result = plugin.ensure_build(LABEL, entry.parent.parent)
+        except UnicodeError:
+            return plugin.warn_skip(
+                LABEL, "cannot decode plugin build output", failed=True
+            )
         if result != DONE:
             return result
         # Re-read after npm in case the user edited the patch during the build.
         updated = _updated(path, entry)
         saved = saved_patch()
-        if saved and saved.resolve() != path.resolve() and _remove(saved) == FAILED:
-            return FAILED
-        _saved_path().parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _write_atomic(_saved_path(), json.dumps({"patch": str(path)}))
         if not path.exists() or path.read_bytes() != updated.encode():
             write_private(path, updated)
-        _warn_version()
+        _saved_path().parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _write_atomic(_saved_path(), json.dumps({"patch": str(path)}))
+        if saved and saved.resolve() != path.resolve() and _remove(saved) == FAILED:
+            return FAILED
+        _warn_version(_harness_command(shutil.which("dsh")))
         return DONE
     except subprocess.TimeoutExpired:
         return plugin.warn_skip(LABEL, "plugin build timed out", failed=True)
@@ -171,7 +185,15 @@ def configure(
 
 def disable(project_root: str | Path, expected_endpoint: str | None) -> int:
     codes = [_remove(path) for path in config_paths()]
-    return FAILED if FAILED in codes else DONE if DONE in codes else SKIPPED
+    if FAILED in codes:
+        return FAILED
+    try:
+        _saved_path().unlink(missing_ok=True)
+    except OSError:
+        return plugin.warn_skip(
+            LABEL, "cannot clear saved Cordis patch path", failed=True
+        )
+    return DONE if DONE in codes else SKIPPED
 
 
 def _remove(path: Path) -> int:

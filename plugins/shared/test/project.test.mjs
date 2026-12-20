@@ -273,3 +273,19 @@ console.log("false\\n/tmp/" + "😀".repeat(101) + "/.git\\n/tmp/top")
     else process.env.GIT_CEILING_DIRECTORIES = oldGit
   }
 })
+
+test("same credentials report once in each configured home and reclaim foreign files", async () => {
+  for (const name of ["first", "second"]) {
+    const root = join(home, name)
+    const spool = join(root, "spool")
+    await mkdir(spool, { recursive: true })
+    await writeFile(join(root, "credentials.json"), await readFile(join(home, "credentials.json")))
+    if (name === "second") {
+      await Promise.all(Array.from({ length: 1000 }, (_, i) => writeFile(join(spool, `${i}.foreign.json`), "")))
+    }
+    for (let i = 0; i < 2; i++) assert.equal(await reportProject("dsh", "moved", directory, root), true)
+    const files = await readdir(spool)
+    assert.equal(files.length, name === "first" ? 1 : 1000)
+    assert.equal(files.filter(file => !file.endsWith(".foreign.json")).length, 1)
+  }
+})

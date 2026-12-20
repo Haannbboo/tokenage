@@ -24,7 +24,14 @@ async function harness(t, resumed = false) {
   await writeFile(join(home, "credentials.json"), JSON.stringify({ server_url: "https://example.org", ingest_token: secret }))
   const handlers = {}
   if (resumed) process.env.TOKENAGE_HOME = join(home, "wrong")
-  apply({ on: (key, fn) => { handlers[key] = fn } }, resumed ? { tokenageHome: home } : undefined)
+  let unload
+  function load() {
+    apply({
+      on: (key, fn) => { handlers[key] = fn },
+      effect: setup => { unload = setup() },
+    }, resumed ? { tokenageHome: home } : undefined)
+  }
+  load()
   assert.deepEqual(Object.keys(handlers).sort(), ["session/created", "session/disposed", "session/event"])
   const session = { id: t.name.replace(/ /g, "-"), firstLifecycleSeq: 1, header: { cwd: home } }
   if (resumed) {
@@ -60,7 +67,7 @@ async function harness(t, resumed = false) {
     }
     return results.sort((a, b) => a[0]["message.id"].localeCompare(b[0]["message.id"]))
   }
-  return { home, session, send, records, dispatch: event => handlers["session/event"](session, event), dispose: () => handlers["session/disposed"](session) }
+  return { home, session, send, records, reload: () => { unload(); load() }, dispatch: event => handlers["session/event"](session, event), dispose: () => handlers["session/disposed"](session) }
 }
 
 test("native route tools cache privacy and dedupe", async t => {
@@ -109,13 +116,22 @@ test("pi route and lifecycle guard", async t => {
   assert.equal(row.cached_token_count, undefined)
 })
 
-test("failed attempt", async t => {
+test("attempt without usage or HTTP failure is skipped", async t => {
   const { send, records } = await harness(t)
   await send(fixtures.failure)
+  assert.deepEqual(await records(), [])
+})
+
+test("abort retains billed usage without inventing a status", async t => {
+  const { send, records } = await harness(t)
+  const [start, header, , end] = fixtures.pi
+  const attempt = structuredClone(fixtures.billedFailure)
+  attempt.data.stream.at(-1).chunk.reason = { kind: "abort" }
+  await send([start, header, attempt, end])
   const [[row]] = await records()
-  assert.deepEqual([row.status_code, row.severity, row.duration_ms], [500, 17, 30])
-  assert.equal(row.input_token_count, undefined)
-  assert.equal(row.output_token_count, undefined)
+  assert.equal(row.status_code, undefined)
+  assert.equal(row.severity, 9)
+  assert.equal(row.input_token_count, 100)
 })
 
 for (const end of ["turn", "dispose"]) {
@@ -134,8 +150,10 @@ for (const end of ["turn", "dispose"]) {
 test("malformed events and compaction", async t => {
   const { send, records } = await harness(t)
   const summary = { type: "compaction/summary", time: 100, seq: 101,
-    data: { provider: "bad route", model: "deepseek-v4-pro", usage: { inputTokens: 50, outputTokens: 25, reasoningTokens: 10 } } }
+    data: { compactionId: "c", provider: "bad route", model: "deepseek-v4-pro", usage: { inputTokens: 50, outputTokens: 25, reasoningTokens: 10 } } }
   await send([null, {}, { ...summary, data: {} }, { ...summary, data: { ...summary.data, usage: {} } }, summary])
+  assert.deepEqual(await records(), [])
+  await send([{ type: "compaction/start", time: 90, seq: 100, data: { compactionId: "c" } }, summary])
   const [[row]] = await records()
   assert.equal(row.provider, "unknown")
   assert.equal(row.output_token_count, 25)
@@ -205,7 +223,7 @@ test("resumed session uses configured home and keeps route after bad header", as
   const [, header, message, end] = structuredClone(fixtures.pi)
   header.data.header.config = {}
   message.data.stream.find(part => part.chunk?.type === "usage").chunk.usage = message.data.usage
-  delete message.data.usage
+  message.data.usage = {}
   await send([header, message, { ...message, seq: 19 }, { ...end, seq: 20 }])
   const batches = await records()
   assert.equal(batches.length, 2)
@@ -214,9 +232,60 @@ test("resumed session uses configured home and keeps route after bad header", as
 
 test("failed step keeps tools", async t => {
   const { send, records } = await harness(t)
-  const [start, header, attempt, end] = fixtures.failure
+  const [start, header, attempt, end] = structuredClone(fixtures.failure)
+  attempt.data.stream[0].chunk.reason = { failure: { status: 503 } }
   await send([start, header, attempt, fixtures.native[3], { ...end, seq: 22 }])
   const [[tool, failed]] = await records()
   assert.equal(tool.tool_name, "glob")
   assert.equal(tool["message.id"], failed["message.id"])
+  assert.equal(failed.status_code, 503)
+})
+
+test("first event is an assistant message with unknown timings", async t => {
+  const { session, send, records } = await harness(t)
+  session.id = "x".repeat(256)
+  session.requestHeader = () => fixtures.pi[1].data.header
+  await send(fixtures.pi.slice(2))
+  const [[row]] = await records()
+  assert.equal(row.input_token_count, 9561)
+  assert.equal(row.duration_ms, undefined)
+  assert.equal(row.ttft_ms, undefined)
+  assert.ok(row["message.id"].length <= 256)
+})
+
+test("replacement flushes a buffered message before step end", async t => {
+  const { send, records, reload } = await harness(t)
+  await send(fixtures.pi.slice(0, 3))
+  assert.deepEqual(await records(), [])
+  reload()
+  assert.equal((await records()).length, 1)
+  await send(fixtures.pi.slice(3))
+  assert.equal((await records()).length, 1)
+})
+
+test("same session reports its project once per login", async t => {
+  const { home, send } = await harness(t)
+  await send(fixtures.pi)
+  await writeFile(join(home, "credentials.json"), JSON.stringify({ server_url: "https://example.org", ingest_token: "different" }))
+  await send(fixtures.native)
+  const spool = join(home, "spool")
+  const projects = (await readdir(spool)).filter(name => name.endsWith(".json"))
+  const other = createHash("sha256").update("https://example.org\ndifferent").digest("hex")
+  assert.deepEqual(projects.map(name => name.split(".")[1]).sort(), [binding, other].sort())
+  assert.ok((await readdir(join(spool, "otlp"))).some(name => name.endsWith(`.${other}.json`)))
+})
+
+test("compaction rejects changed login and clears completed bindings", async t => {
+  const { home, send, records } = await harness(t)
+  const credentials = join(home, "credentials.json")
+  const original = await readFile(credentials)
+  const start = { type: "compaction/start", time: 90, seq: 100, data: { compactionId: "c" } }
+  const summary = { type: "compaction/summary", time: 100, seq: 101,
+    data: { compactionId: "c", model: "deepseek-flash", usage: { inputTokens: 10, outputTokens: 5 } } }
+  await send([start])
+  await writeFile(credentials, JSON.stringify({ server_url: "https://example.org", ingest_token: "different" }))
+  await send([summary])
+  await writeFile(credentials, original)
+  await send([summary, start, { ...start, type: "compaction/end" }, summary])
+  assert.deepEqual(await records(), [])
 })

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
 import { stat } from "node:fs/promises"
 import { basename, dirname, isAbsolute } from "node:path"
-import { destination, publish } from "./spool.js"
+import { destination, publishProject } from "./spool.js"
 import { MAX_TRACKED_MESSAGES } from "./prompt.js"
 
 export function sanitizeProject(value: string): string | undefined {
@@ -36,7 +36,11 @@ const projects = shared[projectKey] ??= new Map<string, ProjectAttempt>()
 
 export async function reportProject(agent: string, sessionID: unknown, directory: unknown, home?: string): Promise<boolean> {
   if (typeof sessionID !== "string" || sessionID.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(sessionID)) return true
-  const key = `project:${agent}:${sessionID}`
+  const target = destination(home)
+  const sessionKey = `project:${agent}:${sessionID}`
+  // Preserve the existing signed-out retry budget for OpenCode and Kilo.
+  if (agent !== "dsh" && (projects.get(sessionKey)?.attempts ?? 0) >= 3) return false
+  const key = target ? JSON.stringify([sessionKey, target.directory, target.binding]) : sessionKey
   const state = projects.get(key) ?? { attempts: 0, inFlight: false, done: false }
   if (state.done) return true
   if (state.inFlight || state.attempts >= 3) return false
@@ -46,14 +50,14 @@ export async function reportProject(agent: string, sessionID: unknown, directory
   if (projects.size > MAX_TRACKED_MESSAGES) projects.delete(projects.keys().next().value!)
   try {
     if (typeof directory !== "string" || !isAbsolute(directory)) return state.done = true
-    const target = destination(home)
     if (!target) return false
     if (!(await stat(directory)).isDirectory()) return state.done = true
     const project = await projectName(directory)
     if (!project) return state.done = true
-    if (destination(home)?.binding !== target.binding) return false
+    const current = destination(home)
+    if (current?.binding !== target.binding || current.directory !== target.directory) return false
     const body = JSON.stringify({ schema_version: 1, agent, session_id: sessionID, project, ts: Date.now() * 1000 })
-    return state.done = publish(target, body, "project")
+    return state.done = await publishProject(target, body)
   } catch { return false /* Fail open; metadata is never printed. */ }
   finally { state.inFlight = false }
 }

@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto"
 import { claim, release } from "./shared/src/dedupe.js"
 import { buildOtlpPayload, buildToolEventPayload, type OtlpPayloadParams } from "./shared/src/otlp.js"
 import { reportProject } from "./shared/src/project.js"
 import { resolveProvider, validProvider } from "./shared/src/provider.js"
-import { destination, publish } from "./shared/src/spool.js"
+import { destination, publishOtlp } from "./shared/src/spool.js"
 
 export const name = "tokenage"
 type Data = Record<string, any>
@@ -10,12 +11,12 @@ type Route = Pick<OtlpPayloadParams, "model" | "provider" | "variant">
 type Tool = { callId: string; toolName: string; timestampMs: number; durationMs?: number }
 type Step = {
   turn: number
-  start: number
+  start?: number
   binding?: string
   records: Map<number, OtlpPayloadParams>
   tools: Map<string, Tool>
 }
-type State = { home?: string; route?: Route; steps: Map<string, Step> }
+type State = { home?: string; route?: Route; steps: Map<string, Step>; compactions: Map<string, string> }
 
 function count(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
@@ -47,6 +48,10 @@ function firstToken(stream: unknown): number | undefined {
   }
 }
 
+function validUsage(usage?: Data): boolean {
+  return count(usage?.inputTokens) && count(usage?.outputTokens)
+}
+
 function completion(sessionId: string, event: Data, config?: Route, start?: number): OtlpPayloadParams | undefined {
   if (!config) return
   const failed = event.type === "assistant/attempt"
@@ -60,11 +65,14 @@ function completion(sessionId: string, event: Data, config?: Route, start?: numb
       if (chunk?.type === "finish") status = chunk.reason?.failure?.status
     }
   }
-  const usage = failed ? streamUsage : event.data.usage ?? streamUsage
-  if (!failed && (!count(usage?.inputTokens) || !count(usage.outputTokens))) return
+  const usage = !failed && validUsage(event.data.usage) ? event.data.usage : streamUsage
+  const statusCode = failed && count(status) && status >= 400 && status <= 599 ? status : null
+  if (!validUsage(usage) && statusCode == null) return
+  const messageId = `${sessionId}:${event.seq}`
   const first = start == null ? undefined : firstToken(event.data.stream)
   return {
-    ...config, sessionId, messageId: `${sessionId}:${event.seq}`, timestampMs: event.time,
+    ...config, sessionId, timestampMs: event.time,
+    messageId: messageId.length <= 256 ? messageId : createHash("sha256").update(messageId).digest("hex"),
     promptLength: null,
     inputTokens: count(usage?.inputTokens) ? usage.inputTokens : null,
     outputTokens: count(usage?.outputTokens) ? usage.outputTokens : null,
@@ -75,7 +83,7 @@ function completion(sessionId: string, event: Data, config?: Route, start?: numb
     totalTokens: count(usage?.totalTokens) ? usage.totalTokens : null,
     durationMs: start != null && event.time >= start ? event.time - start : null,
     ttftMs: start != null && first != null && first >= start && first <= event.time ? first - start : null,
-    statusCode: failed ? (count(status) && status >= 400 && status <= 599 ? status : 500) : null, errorName: null,
+    statusCode, errorName: null,
   }
 }
 
@@ -99,7 +107,7 @@ function emit(target: ReturnType<typeof destination>, message?: OtlpPayloadParam
       if (size > 65536 || records.length >= 200) break
       records.splice(-1, 0, record)
     }
-    published = publish(target, JSON.stringify(payload), "otlp")
+    published = publishOtlp(target, JSON.stringify(payload))
   } catch { /* Tracking must never interrupt dsh or log session data. */ }
   finally { if (!published) release(key) }
 }
@@ -121,7 +129,7 @@ function flush(state: State, turn?: number) {
 }
 
 const observedTypes = new Set([
-  "request/header", "compaction/summary", "turn/end", "step/start", "step/end",
+  "request/header", "compaction/start", "compaction/summary", "compaction/end", "turn/end", "step/start", "step/end",
   "assistant/attempt", "assistant/message", "tool/call", "tool/result",
 ])
 
@@ -133,27 +141,40 @@ function observe(id: string, state: State, event: Data) {
   if (type === "request/header") {
     const next = route(data.header?.config)
     if (next) state.route = next
-    for (const step of state.steps.values()) step.start = Math.max(step.start, time)
+    for (const step of state.steps.values()) step.start = Math.max(step.start ?? time, time)
     return
   }
-  if (type === "compaction/summary") return emit(destination(state.home), completion(id, event, route(data)))
+  if (type.startsWith("compaction/")) {
+    const key = data.compactionId
+    if (!label(key)) return
+    const binding = state.compactions.get(key)
+    state.compactions.delete(key)
+    if (type === "compaction/end") return
+    const target = destination(state.home)
+    if (!target) return
+    if (type === "compaction/start") state.compactions.set(key, target.binding)
+    else if (binding === target.binding) emit(target, completion(id, event, route(data)))
+    return
+  }
   if (!count(data.turn)) return
   if (type === "turn/end") return flush(state, data.turn)
   if (!count(data.step)) return
   const key = `${data.turn}:${data.step}`
-  const step = state.steps.get(key)
-  if (type === "step/start" && !step) {
-    state.steps.set(key, { turn: data.turn, start: time, binding: destination(state.home)?.binding, records: new Map(), tools: new Map() })
-    return
+  let step = state.steps.get(key)
+  if (!step) {
+    if (type === "step/end") return
+    // A live session can predate this plugin instance. Its start time is unknown.
+    step = { turn: data.turn, start: type === "step/start" ? time : undefined,
+      binding: destination(state.home)?.binding, records: new Map(), tools: new Map() }
+    state.steps.set(key, step)
   }
-  if (!step) return
   switch (type) {
     case "assistant/attempt":
     case "assistant/message": {
       if (step.records.has(event.seq)) return
       const record = completion(id, event, state.route, step.start)
       if (record) step.records.set(event.seq, record)
-      step.start = Math.max(step.start, time)
+      step.start = Math.max(step.start ?? time, time)
       break
     }
     case "tool/call":
@@ -172,9 +193,16 @@ function observe(id: string, state: State, event: Data) {
   }
 }
 
-export function apply(ctx: { on(event: string, callback: (session: Data, event: Data) => void): void }, config?: { tokenageHome?: string }) {
+export function apply(ctx: {
+  on(event: string, callback: (session: Data, event: Data) => void): void
+  effect(setup: () => () => void): void
+}, config?: { tokenageHome?: string }) {
   const home = config?.tokenageHome
   const sessions = new Map<string, State>()
+  ctx.effect(() => () => {
+    for (const state of sessions.values()) flush(state)
+    sessions.clear()
+  })
   ctx.on("session/created", session => {
     if (label(session?.id)) return reportProject("dsh", session.id, session.header?.cwd, home)
   })
@@ -184,7 +212,7 @@ export function apply(ctx: { on(event: string, callback: (session: Data, event: 
       const project = reportProject("dsh", session.id, session.header?.cwd, home)
       let state = sessions.get(session.id)
       if (!state) {
-        state = { home, route: route(session.requestHeader?.()?.config), steps: new Map() }
+        state = { home, route: route(session.requestHeader?.()?.config), steps: new Map(), compactions: new Map() }
         sessions.set(session.id, state)
       }
       observe(session.id, state, event)

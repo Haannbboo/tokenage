@@ -4,7 +4,7 @@ import pytest
 import yaml
 
 from client import setup
-from client.agents import DONE, SKIPPED, dsh
+from client.agents import DONE, FAILED, SKIPPED, dsh
 
 
 @pytest.fixture
@@ -162,13 +162,74 @@ def test_symlink_and_legacy_block(tmp_path, patch):
 @pytest.mark.parametrize("version", ["0.3.0-rc.2", "0.3.0-rc.3"])
 def test_version_warning(tmp_path, patch, monkeypatch, capsys, version):
     build(tmp_path)
-    monkeypatch.setattr(dsh.shutil, "which", lambda name: "/fake/dsh")
+    monkeypatch.setattr(
+        dsh.shutil, "which", lambda name: "/fake/@deepseek-ai/dsh/bin/dsh"
+    )
 
     def run(args, **kwargs):
-        assert args == ["/fake/dsh", "--version"]
+        assert args == ["/fake/@deepseek-ai/dsh/bin/dsh", "--version"]
         assert kwargs["timeout"] == 5
         return subprocess.CompletedProcess(args, 0, stdout=version + "\n")
 
     monkeypatch.setattr(subprocess, "run", run)
     assert dsh.configure(tmp_path, "") == DONE
     assert ("WARNING" in capsys.readouterr().err) == (version != "0.3.0-rc.2")
+
+
+@pytest.mark.parametrize("undo", [True, False])
+def test_stale_home_returns_to_default(tmp_path, patch, monkeypatch, undo):
+    build(tmp_path)
+    profiles = patch.parent / "profiles"
+    profiles.mkdir()
+    assert dsh.configure(tmp_path, "") == DONE
+    if undo:
+        assert dsh.disable(tmp_path, None) == DONE
+        assert not dsh._saved_path().exists()
+    else:
+        patch.unlink()
+    profiles.rmdir()
+    patch.parent.rmdir()
+    monkeypatch.delenv("DSH_HOME")
+    default = tmp_path / ".dsh"
+    (default / "profiles").mkdir(parents=True)
+    assert setup.agent_path("dsh") == str(default)
+    assert dsh.configure(tmp_path, "") == DONE
+    assert not patch.parent.exists()
+    assert dsh.saved_patch() == default / patch.name
+    assert setup.read_agent_states("private")["dsh"]["status"] == "ready"
+
+
+def test_failed_move_preserves_old_patch(tmp_path, patch, monkeypatch):
+    build(tmp_path)
+    (patch.parent / "profiles").mkdir()
+    assert dsh.configure(tmp_path, "") == DONE
+    monkeypatch.setenv("DSH_HOME", str(tmp_path / "new"))
+
+    def fail(path, text):
+        raise OSError
+
+    monkeypatch.setattr(dsh, "write_private", fail)
+    assert dsh.configure(tmp_path, "") == FAILED
+    assert dsh.saved_patch() == patch
+    assert dsh.START in patch.read_text()
+
+
+def test_home_detection_does_not_probe_unrelated_dsh(tmp_path, patch, monkeypatch):
+    build(tmp_path)
+    (patch.parent / "profiles").mkdir()
+    (tmp_path / "dsh").touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: pytest.fail("unexpected probe")
+    )
+    assert setup.agent_path("dsh") == str(patch.parent)
+    assert dsh.configure(tmp_path, "") == DONE
+
+
+def test_invalid_build_output_is_failure(tmp_path, patch, monkeypatch):
+    def bad_output(*args):
+        b"\xff".decode()
+
+    monkeypatch.setattr(dsh.plugin, "ensure_build", bad_output)
+    assert dsh.configure(tmp_path, "") == FAILED
+    assert not patch.exists()

@@ -197,7 +197,6 @@ _SESSION_REPAIR_CANDIDATES = """
 """
 
 # ponytail: Per-model/provider cost maps can lag repaired total_cost_usd.
-# Use rebuild_sessions for an exact rebuild.
 _REPAIR_LARGE_SESSION = """
     UPDATE sessions AS s SET
         request_count = totals.requests,

@@ -1102,3 +1102,40 @@ def test_record_usage_does_not_merge_across_user_ids(test_db):
     assert same_user_proxy is not None
     assert same_user_proxy.id == same_user_otlp.id
     assert total() == 5
+
+
+@pytest.mark.parametrize("miss_first_lookup", [False, True], ids=["hit", "pk-conflict"])
+def test_keyed_repeat_returns_existing_row(test_db, monkeypatch, miss_first_lookup):
+    from sqlalchemy.orm import Session
+
+    from src.database.models import Usage
+    from src.recorder import record_usage
+
+    event = dict(
+        db_path=test_db,
+        user_id="test-user",
+        device_id="test-device",
+        client_source="opencode",
+        session_id="sess-1",
+        endpoint="otlp",
+        provider="openai",
+        model="gpt-4",
+        status=200,
+        idempotency_key="msg_a",
+    )
+    original = ingest_write(record_usage, **event, total_tokens=10)
+    if miss_first_lookup:
+        # Simulate a concurrent insert between the lookup and the real INSERT.
+        get = Session.get
+
+        def miss_once(session, entity, ident, **kwargs):
+            if entity is Usage and ident == original.id:
+                monkeypatch.setattr(Session, "get", get)
+                return None
+            return get(session, entity, ident, **kwargs)
+
+        monkeypatch.setattr(Session, "get", miss_once)
+
+    repeat = ingest_write(record_usage, **event, total_tokens=20, return_on_repeat=True)
+    assert repeat.id == original.id
+    assert repeat.total_tokens == 10

@@ -293,11 +293,11 @@ def test_unavailable_project_buffer_retries_usage_and_rollups(
     assert project_row(fresh_db).request_count == 1
 
 
-def test_existing_session_avoids_buffer_and_rebuild_keeps_name(fresh_db, monkeypatch):
+def test_existing_session_avoids_buffer_and_keeps_name(fresh_db, monkeypatch):
     import src.database.sessions as sessions
     from src.auth.tokens import mint_token
 
-    _, user = mint_token("rebuild@example.com", kind="ingest", db_path=fresh_db.db_path)
+    _, user = mint_token("update@example.com", kind="ingest", db_path=fresh_db.db_path)
     usage(fresh_db, user.id)
     with Session(fresh_db.database_module.get_engine()) as db:
         sessions.apply_session_project(
@@ -311,7 +311,6 @@ def test_existing_session_avoids_buffer_and_rebuild_keeps_name(fresh_db, monkeyp
     )
     usage(fresh_db, user.id)
     assert project_row(fresh_db).request_count == 2
-    assert sessions.rebuild_sessions_from_usage(fresh_db.db_path) == 1
     assert project_row(fresh_db).project_name == "orchard"
 
 

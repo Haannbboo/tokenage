@@ -132,6 +132,7 @@ def merge_duplicate_usage(
     device_id: str,
     session: Session,
     effort: str | None = None,
+    same_path: bool = True,
 ) -> tuple[Usage, bool] | None:
     """Find a same-shaped usage row and avoid inserting a duplicate.
 
@@ -139,6 +140,9 @@ def merge_duplicate_usage(
     Repeated OTLP events in the same session return the existing row untouched.
     The caller must not attach tools or run follow-up work for a repeat, except
     to republish a correlation it owns (`record_usage`'s *return_on_repeat*).
+
+    Set `same_path` to False when the caller already checks OTLP repeats
+    by event ID. Cross-path shape matching still runs in either case.
 
     `is_otlp` is whether the call currently being recorded is OTLP-sourced;
     the cross-path lookup searches the opposite path (OTLP looks for a proxy row and
@@ -169,7 +173,7 @@ def merge_duplicate_usage(
         func.coalesce(Usage.cache_creation_tokens, 0)
         == func.coalesce(cache_creation_tokens, 0),
     )
-    if is_otlp and session_id is not None:
+    if same_path and is_otlp and session_id is not None:
         repeated = session.scalar(
             select(Usage)
             .where(

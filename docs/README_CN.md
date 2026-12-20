@@ -89,7 +89,7 @@ Dashboard：https://app.tokenage.dev/
 | 延迟和 time to first token | ✅ | ✅ | ✅ | ✅ | 调用工具的步骤由 Hook 测量延迟；未上报 TTFT | ➖ | ✅ |
 | Session 和 project | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 工具调用及耗时 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 失败的请求 | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ | ✅ |
+| 失败的请求 | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ | 仅 HTTP 4xx/5xx（不含中止或无状态码的请求） |
 | 实时更新 | ✅ | ✅ | ✅ | ✅ | 每轮结束后 | 轮次进行中尽量上报，其余在每轮结束后 | 每步结束后 |
 | **🔒 Prompts、responses、transcripts、代码** | | | **永不离开你的机器** | | | | |
 

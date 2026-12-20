@@ -152,7 +152,7 @@ def test_symlink_and_legacy_block(tmp_path, patch):
         f'{dsh.START}\n- insert:\n    - id: tokenage\n      name: "{entry}"\n{dsh.END}\n'
     )
     patch.symlink_to(target)
-    assert dsh.state(tmp_path)
+    assert not dsh.state(tmp_path)
     assert dsh.configure(tmp_path, "") == DONE
     assert "tokenageHome" in target.read_text()
     assert dsh.disable(tmp_path, None) == DONE
@@ -233,3 +233,54 @@ def test_invalid_build_output_is_failure(tmp_path, patch, monkeypatch):
     monkeypatch.setattr(dsh.plugin, "ensure_build", bad_output)
     assert dsh.configure(tmp_path, "") == FAILED
     assert not patch.exists()
+
+
+def test_state_requires_current_tracker_home(tmp_path, patch, monkeypatch):
+    build(tmp_path)
+    assert dsh.configure(tmp_path, "") == DONE
+    monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path / "different"))
+    assert not dsh.state(tmp_path)
+
+
+def test_owned_patch_without_evidence(tmp_path, patch, monkeypatch):
+    build(tmp_path)
+    profiles = patch.parent / "profiles"
+    profiles.mkdir()
+    assert dsh.configure(tmp_path, "") == DONE
+    profiles.rmdir()
+    monkeypatch.delenv("DSH_HOME")
+    assert dsh.config_path() == tmp_path / ".dsh" / patch.name
+    assert patch in setup.plugin_configs().values()
+    assert dsh.disable(tmp_path, None) == DONE
+    assert not patch.exists()
+
+
+@pytest.mark.parametrize("failure", ["pointer", "cleanup"])
+def test_failed_move_keeps_both_paths_for_pruning_and_undo(
+    tmp_path, patch, monkeypatch, failure
+):
+    build(tmp_path)
+    (patch.parent / "profiles").mkdir()
+    assert dsh.configure(tmp_path, "") == DONE
+    monkeypatch.setenv("DSH_HOME", str(tmp_path / "new"))
+    new = dsh.config_path()
+    write = dsh._write_atomic
+
+    def fail_pointer(path, text):
+        if new.exists():
+            raise OSError
+        write(path, text)
+
+    with monkeypatch.context() as m:
+        if failure == "pointer":
+            m.setattr(dsh, "_write_atomic", fail_pointer)
+        else:
+            m.setattr(dsh, "_remove", lambda path: FAILED)
+        assert dsh.configure(tmp_path, "") == FAILED
+    assert all(dsh.START in path.read_text() for path in (patch, new))
+    monkeypatch.delenv("DSH_HOME")
+    (patch.parent / "profiles").rmdir()
+    assert {patch, new, dsh.config_path()} <= set(setup.plugin_configs().values())
+    assert dsh.disable(tmp_path, None) == DONE
+    assert not patch.exists() and not new.exists()
+    assert not dsh._saved_path().exists()

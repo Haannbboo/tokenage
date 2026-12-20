@@ -114,6 +114,7 @@ function emit(target: ReturnType<typeof destination>, message?: OtlpPayloadParam
 
 function finish(state: State, step: Step) {
   const target = destination(state.home)
+  // A step belongs to its first login snapshot. Drop it if the login changed, even across reloads.
   if (!target || target.binding !== step.binding) return
   const records = [...step.records.values()]
   const owner = records.filter(record => record.statusCode == null).at(-1) ?? records.at(-1)
@@ -193,16 +194,24 @@ function observe(id: string, state: State, event: Data) {
   }
 }
 
+// Cordis can replace the plugin mid-step. Only session disposal or process
+// exit ends unfinished work. Claims already survive reloads in shared/dedupe.
+const stateKey = Symbol.for("tokenage.dsh.state")
+const shared = globalThis as typeof globalThis & { [stateKey]?: Map<string, State> }
+
 export function apply(ctx: {
   on(event: string, callback: (session: Data, event: Data) => void): void
-  effect(setup: () => () => void): void
 }, config?: { tokenageHome?: string }) {
   const home = config?.tokenageHome
-  const sessions = new Map<string, State>()
-  ctx.effect(() => () => {
-    for (const state of sessions.values()) flush(state)
-    sessions.clear()
-  })
+  if (!shared[stateKey]) {
+    const sessions = shared[stateKey] = new Map<string, State>()
+    process.once("exit", () => {
+      for (const state of sessions.values()) flush(state)
+      sessions.clear()
+    })
+  }
+  const sessions = shared[stateKey]
+  for (const state of sessions.values()) state.home = home
   ctx.on("session/created", session => {
     if (label(session?.id)) return reportProject("dsh", session.id, session.header?.cwd, home)
   })

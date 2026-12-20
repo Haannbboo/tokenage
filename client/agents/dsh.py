@@ -28,19 +28,43 @@ def _harness_home(home: Path) -> bool:
     return (home / "profiles").is_dir() or (home / ".credentials.yaml").is_file()
 
 
+def _patch(value: object) -> Path | None:
+    if isinstance(value, str):
+        path = Path(value)
+        if path.is_absolute() and path.name == "cordis.patch.yml":
+            return path
+    return None
+
+
+def _saved() -> tuple[Path | None, set[Path]]:
+    try:
+        data = json.loads(_saved_path().read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None, set()
+    if not isinstance(data, dict):
+        return None, set()
+    active = _patch(data.get("patch"))
+    owned = data.get("owned")
+    paths: set[Path] = set()
+    if isinstance(owned, list):
+        paths.update(path for value in owned if (path := _patch(value)))
+    if active:  # Older installs saved only the active path.
+        paths.add(active)
+    return active, paths
+
+
+def _save(active: Path | None, owned: set[Path]) -> None:
+    _saved_path().parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    data = {"patch": str(active) if active else None, "owned": sorted(map(str, owned))}
+    _write_atomic(_saved_path(), json.dumps(data))
+
+
 def saved_patch() -> Path | None:
     try:
-        saved = json.loads(_saved_path().read_text(encoding="utf-8"))["patch"]
-        path = Path(saved)
-        if (
-            path.is_absolute()
-            and path.name == "cordis.patch.yml"
-            and _harness_home(path.parent)
-        ):
-            return path
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return None
+        active, _ = _saved()
+    except OSError:
+        return None
+    return active if active and _harness_home(active.parent) else None
 
 
 def config_path() -> Path:
@@ -51,10 +75,9 @@ def config_path() -> Path:
 
 
 def config_paths() -> list[Path]:
-    paths = [config_path()]
-    if (saved := saved_patch()) and saved not in paths:
-        paths.append(saved)
-    return paths
+    current = config_path()
+    _, owned = _saved()
+    return [current, *sorted(owned - {current})]
 
 
 def _harness_command(command: str | None) -> str | None:
@@ -166,13 +189,20 @@ def configure(
             return result
         # Re-read after npm in case the user edited the patch during the build.
         updated = _updated(path, entry)
-        saved = saved_patch()
+        saved, owned = _saved()
+        # Journal the destination before installing a block. A failed pointer
+        # update or cleanup must leave both builds visible to undo and pruning.
+        if path not in owned:
+            owned.add(path)
+            _save(saved, owned)
         if not path.exists() or path.read_bytes() != updated.encode():
             write_private(path, updated)
-        _saved_path().parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _write_atomic(_saved_path(), json.dumps({"patch": str(path)}))
-        if saved and saved.resolve() != path.resolve() and _remove(saved) == FAILED:
-            return FAILED
+        _save(path, owned)
+        for old in owned - {path}:
+            if old.resolve() != path.resolve() and _remove(old) == FAILED:
+                return FAILED
+        if len(owned) > 1:
+            _save(path, {path})
         _warn_version(_harness_command(shutil.which("dsh")))
         return DONE
     except subprocess.TimeoutExpired:
@@ -184,10 +214,10 @@ def configure(
 
 
 def disable(project_root: str | Path, expected_endpoint: str | None) -> int:
-    codes = [_remove(path) for path in config_paths()]
-    if FAILED in codes:
-        return FAILED
     try:
+        codes = [_remove(path) for path in config_paths()]
+        if FAILED in codes:
+            return FAILED
         _saved_path().unlink(missing_ok=True)
     except OSError:
         return plugin.warn_skip(
@@ -213,9 +243,13 @@ def _remove(path: Path) -> int:
 def state(project_root: str | Path) -> bool:
     try:
         _, block, _ = _parts(config_path())
-        if not block:
+        lines = block.splitlines()
+        if len(lines) != 6:
             return False
-        entry = Path(json.loads(block.splitlines()[3].removeprefix("      name: ")))
+        config = json.loads(lines[4].removeprefix("      config: "))
+        if config.get("tokenageHome") != str(tracker_home().absolute()):
+            return False
+        entry = Path(json.loads(lines[3].removeprefix("      name: ")))
         return (
             entry.parts[-4:] == ("plugins", NAME, "dist", "index.js")
             and entry.is_file()

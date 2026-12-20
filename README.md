@@ -89,7 +89,7 @@ Dashboard: https://app.tokenage.dev/
 | Latency and time to first token | ✅ | ✅ | ✅ | ✅ | Hook-measured latency for tool-calling steps; TTFT not reported | ➖ | ✅ |
 | Sessions and projects | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Tool calls and duration | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Failed requests | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ | ✅ |
+| Failed requests | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ | HTTP 4xx/5xx only (aborts and missing status excluded) |
 | Real-time updates | ✅ | ✅ | ✅ | ✅ | After each turn | During the turn (best-effort), rest after each turn | After each step |
 | **🔒 Prompts, responses, transcripts, code** | | | **Not stored by tokenage** | | | | |
 

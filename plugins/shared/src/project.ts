@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
 import { stat } from "node:fs/promises"
 import { basename, dirname, isAbsolute } from "node:path"
-import { destination, publishProject } from "./spool.js"
+import { destination, projectDestination, publishProject } from "./spool.js"
 import { MAX_TRACKED_MESSAGES } from "./prompt.js"
 
 export function sanitizeProject(value: string): string | undefined {
@@ -36,7 +36,7 @@ const projects = shared[projectKey] ??= new Map<string, ProjectAttempt>()
 
 export async function reportProject(agent: string, sessionID: unknown, directory: unknown, home?: string): Promise<boolean> {
   if (typeof sessionID !== "string" || sessionID.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(sessionID)) return true
-  const target = destination(home)
+  const target = projectDestination(home)
   const sessionKey = `project:${agent}:${sessionID}`
   // Preserve the existing signed-out retry budget for OpenCode and Kilo.
   if (agent !== "dsh" && (projects.get(sessionKey)?.attempts ?? 0) >= 3) return false

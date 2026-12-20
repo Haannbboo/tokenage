@@ -289,3 +289,17 @@ test("same credentials report once in each configured home and reclaim foreign f
     assert.equal(files.filter(file => !file.endsWith(".foreign.json")).length, 1)
   }
 })
+
+test("project destination is reused until credentials change", async () => {
+  const { projectDestination } = await import("../../opencode/dist/shared/src/spool.js")
+  const root = join(home, "cached")
+  await mkdir(root)
+  const credentials = join(root, "credentials.json")
+  await writeFile(credentials, await readFile(join(home, "credentials.json")))
+  const first = projectDestination(root)
+  assert.ok(first)
+  assert.equal(projectDestination(root), first)
+  await writeFile(credentials + ".new", JSON.stringify({ server_url: "https://collector.example", ingest_token: "next" }))
+  await rename(credentials + ".new", credentials)
+  assert.notEqual(projectDestination(root).binding, first.binding)
+})

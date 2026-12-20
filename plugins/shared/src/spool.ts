@@ -1,12 +1,30 @@
 import { createHash, randomUUID } from "node:crypto"
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { chmod, lstat, mkdir, readdir, rename, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 
+function trackerHome(raw = process.env.TOKENAGE_HOME || "~/.tokenage") {
+  return raw === "~" || raw.startsWith("~/") ? join(homedir(), raw.slice(1)) : raw
+}
+
+// Cache only the project dedupe lookup. Always re-read the login before publishing.
+let lastProject: { key: string; target: Target } | undefined
+export function projectDestination(raw?: string) {
+  const home = resolve(trackerHome(raw))
+  try {
+    const file = statSync(join(home, "credentials.json"), { bigint: true })
+    const key = [home, file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(":")
+    if (lastProject?.key === key) return lastProject.target
+    const target = destination(home)
+    if (target) lastProject = { key, target }
+    return target
+  } catch { return }
+}
+
 // Match client.agy_hooks.binding_of. Keep the login snapshot across async work.
-export function destination(raw = process.env.TOKENAGE_HOME || "~/.tokenage") {
-  const home = raw === "~" || raw.startsWith("~/") ? join(homedir(), raw.slice(1)) : raw
+export function destination(raw?: string) {
+  const home = trackerHome(raw)
   try {
     const { server_url, ingest_token } = JSON.parse(readFileSync(join(home, "credentials.json"), "utf8"))
     if (typeof server_url !== "string" || typeof ingest_token !== "string" || !server_url || !ingest_token) return

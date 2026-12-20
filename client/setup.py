@@ -90,7 +90,7 @@ def plugin_configs() -> dict[str, Path]:
         "opencode": home / ".config" / "opencode" / "opencode.json",
         "kilo": home / ".config" / "kilo" / "opencode.json",
         "dsh": paths[0],
-        **({"dsh_saved": paths[1]} if len(paths) > 1 else {}),
+        **{f"dsh_saved_{i}": path for i, path in enumerate(paths[1:])},
     }
 
 

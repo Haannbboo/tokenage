@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs"
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
@@ -25,8 +26,8 @@ async function harness(t, resumed = false) {
   const handlers = {}
   if (resumed) process.env.TOKENAGE_HOME = join(home, "wrong")
   let unload
-  function load() {
-    apply({
+  function load(register = apply) {
+    register({
       on: (key, fn) => { handlers[key] = fn },
       effect: setup => { unload = setup() },
     }, resumed ? { tokenageHome: home } : undefined)
@@ -67,7 +68,11 @@ async function harness(t, resumed = false) {
     }
     return results.sort((a, b) => a[0]["message.id"].localeCompare(b[0]["message.id"]))
   }
-  return { home, session, send, records, reload: () => { unload(); load() }, dispatch: event => handlers["session/event"](session, event), dispose: () => handlers["session/disposed"](session) }
+  async function reload() {
+    unload?.()
+    load((await import(`../dist/index.js?reload=${session.id}`)).apply)
+  }
+  return { home, session, send, records, reload, dispatch: event => handlers["session/event"](session, event), dispose: () => handlers["session/disposed"](session) }
 }
 
 test("native route tools cache privacy and dedupe", async t => {
@@ -253,14 +258,43 @@ test("first event is an assistant message with unknown timings", async t => {
   assert.ok(row["message.id"].length <= 256)
 })
 
-test("replacement flushes a buffered message before step end", async t => {
+test("reload retains tool linkage and duration through step end", async t => {
   const { send, records, reload } = await harness(t)
-  await send(fixtures.pi.slice(0, 3))
+  await send(fixtures.native.slice(0, 3))
+  await reload()
   assert.deepEqual(await records(), [])
-  reload()
+  await send(fixtures.native.slice(3, 6))
+  const [[tool, row]] = await records()
+  assert.equal(tool["message.id"], row["message.id"])
+  assert.deepEqual([tool.tool_name, tool.duration_ms], ["glob", "124"])
+  await reload()
+  await send(fixtures.native.slice(0, 6))
   assert.equal((await records()).length, 1)
-  await send(fixtures.pi.slice(3))
-  assert.equal((await records()).length, 1)
+})
+
+test("reload never rebinds a started step to another login", async t => {
+  const { home, send, records, reload, session } = await harness(t)
+  session.requestHeader = () => fixtures.pi[1].data.header
+  await send(fixtures.pi.slice(0, 2))
+  await reload()
+  await writeFile(join(home, "credentials.json"), JSON.stringify({ server_url: "https://example.org", ingest_token: "different" }))
+  await send(fixtures.pi.slice(2))
+  assert.deepEqual(await records(), [])
+})
+
+test("process exit flushes an unfinished step synchronously", async t => {
+  const { records, session } = await harness(t)
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { apply } from "${new URL("../dist/index.js", import.meta.url)}"
+    const handlers = {}
+    apply({ on: (key, fn) => { handlers[key] = fn } })
+    for (const event of ${JSON.stringify(fixtures.pi.slice(0, 3))}) {
+      handlers["session/event"]({ id: "${session.id}", firstLifecycleSeq: 1 }, event)
+    }
+    process.exit(0)
+  `])
+  const [[row]] = await records()
+  assert.equal(row.input_token_count, 9561)
 })
 
 test("same session reports its project once per login", async t => {
@@ -275,17 +309,23 @@ test("same session reports its project once per login", async t => {
   assert.ok((await readdir(join(spool, "otlp"))).some(name => name.endsWith(`.${other}.json`)))
 })
 
-test("compaction rejects changed login and clears completed bindings", async t => {
-  const { home, send, records } = await harness(t)
+test("compaction across reload requires the same login and clears completed bindings", async t => {
+  const { home, send, records, reload } = await harness(t)
   const credentials = join(home, "credentials.json")
   const original = await readFile(credentials)
   const start = { type: "compaction/start", time: 90, seq: 100, data: { compactionId: "c" } }
   const summary = { type: "compaction/summary", time: 100, seq: 101,
     data: { compactionId: "c", model: "deepseek-flash", usage: { inputTokens: 10, outputTokens: 5 } } }
   await send([start])
+  await reload()
   await writeFile(credentials, JSON.stringify({ server_url: "https://example.org", ingest_token: "different" }))
   await send([summary])
   await writeFile(credentials, original)
   await send([summary, start, { ...start, type: "compaction/end" }, summary])
   assert.deepEqual(await records(), [])
+  await send([start])
+  await reload()
+  await send([summary])
+  const [[row]] = await records()
+  assert.equal(row.input_token_count, 10)
 })

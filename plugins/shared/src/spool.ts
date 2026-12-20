@@ -44,7 +44,7 @@ function parseDestination(home: string, credentials: string) {
   return { directory: resolve(home, "spool"), binding }
 }
 
-type Target = { directory: string; binding: string }
+export type Target = { directory: string; binding: string }
 
 // As in agy_hooks, reclaim only as many previous-login files as needed.
 function foreignPaths(directory: string, binding: string, names: string[]) {
@@ -103,6 +103,7 @@ export function publishOtlp(target: Target, body: string): boolean {
       const foreign = foreignPaths(directory, target.binding, paths)
         .map(path => ({ path, time: lstatSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0 }))
       for (const { path } of oldest(foreign, paths.length - 5000 + 1)) {
+        if (destination(dirname(target.directory))?.binding !== target.binding) return false
         try { unlinkSync(path) } catch { /* Recount after concurrent drains. */ }
       }
       if (files().length >= 5000) return false

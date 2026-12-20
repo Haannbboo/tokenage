@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -117,12 +118,22 @@ def _entry(root: str | Path) -> Path:
     return Path(root).expanduser().resolve() / "plugins" / NAME / "dist" / "index.js"
 
 
+def _yaml_json(value: object) -> str:
+    # PyYAML keeps JSON surrogate pairs separate. Escape only YAML-sensitive
+    # controls and line breaks beyond those already escaped by JSON.
+    return re.sub(
+        r"[\x7f-\x9f\u2028\u2029\ufffe\uffff]",
+        lambda match: f"\\u{ord(match[0]):04x}",
+        json.dumps(value, ensure_ascii=False),
+    )
+
+
 def _block(entry: Path) -> str:
     config = {"tokenageHome": str(tracker_home().absolute())}
     return (
         f"{START}\n- insert:\n    - id: tokenage\n"
-        f"      name: {json.dumps(str(entry))}\n"
-        f"      config: {json.dumps(config)}\n{END}\n"
+        f"      name: {_yaml_json(str(entry))}\n"
+        f"      config: {_yaml_json(config)}\n{END}\n"
     )
 
 
@@ -157,13 +168,21 @@ def _managed_entry(row: yaml.Node) -> dict | None:
     return None
 
 
-def _parts(path: Path) -> tuple[str, dict | None, str]:
+class _ManualRegistration(ValueError):
+    pass
+
+
+def _parts(
+    path: Path, *, updating: bool = False, marked_only: bool = False
+) -> tuple[str, dict | None, str]:
     try:
         text = path.read_bytes().decode()
     except FileNotFoundError:
         return "", None, ""
     lines = text.splitlines(keepends=True)
     markers = [i for i, line in enumerate(lines) if line.rstrip() in (START, END)]
+    if marked_only and [lines[i].rstrip() for i in markers] != [START, END]:
+        return text, None, ""
     node = yaml.compose(text, Loader=yaml.SafeLoader)
     if node is None and not markers:
         return text, None, ""
@@ -173,7 +192,7 @@ def _parts(path: Path) -> tuple[str, dict | None, str]:
         if node.value or markers:
             raise ValueError("expected a block list")
         tail = text[node.end_mark.index :]
-        return text[: node.start_mark.index] + tail.removeprefix("\n"), None, ""
+        return text[: node.start_mark.index], None, tail.removeprefix("\n")
 
     # dsh's settings editor can reformat the insert and move its closing
     # comment past other rows. Locate the row independently of the comments.
@@ -196,7 +215,11 @@ def _parts(path: Path) -> tuple[str, dict | None, str]:
         if markers:
             raise ValueError("orphan tokenage markers")
         return text, None, ""
+    if updating and not markers and path not in _saved()[1]:
+        raise _ManualRegistration
     start, end, entry = found
+    if marked_only and not (markers[0] < start and end <= markers[1]):
+        return text, None, ""
     for i in markers:
         # String(document) inserts a blank line before its closing comment.
         if lines[i].rstrip() == END and i and not lines[i - 1].strip():
@@ -206,7 +229,7 @@ def _parts(path: Path) -> tuple[str, dict | None, str]:
 
 
 def _updated(path: Path, entry: Path) -> str:
-    before, _, after = _parts(path)
+    before, _, after = _parts(path, updating=True)
     if before and not before.endswith("\n"):
         before += "\n"
     text = before + _block(entry) + after
@@ -256,6 +279,10 @@ def configure(
         return DONE
     except subprocess.TimeoutExpired:
         return plugin.warn_skip(LABEL, "plugin build timed out", failed=True)
+    except _ManualRegistration:
+        return plugin.warn_skip(
+            LABEL, "found a manual tokenage registration in the Cordis patch"
+        )
     except (ValueError, yaml.YAMLError):
         return plugin.warn_skip(LABEL, "unsupported Cordis patch layout")
     except OSError:
@@ -264,7 +291,11 @@ def configure(
 
 def disable(project_root: str | Path, expected_endpoint: str | None) -> int:
     try:
-        codes = [_remove(path) for path in config_paths()]
+        _, owned = _saved()
+        codes = [_remove(path) for path in owned]
+        if not owned:
+            # Older installations may have markers but no ownership ledger.
+            codes.append(_remove(config_path(), marked_only=True))
         if FAILED in codes:
             return FAILED
         _saved_path().unlink(missing_ok=True)
@@ -275,10 +306,14 @@ def disable(project_root: str | Path, expected_endpoint: str | None) -> int:
     return DONE if DONE in codes else SKIPPED
 
 
-def _remove(path: Path) -> int:
+def _remove(path: Path, *, marked_only: bool = False) -> int:
     try:
-        before, block, after = _parts(path)
-        if not block:
+        before, block, after = _parts(path, marked_only=marked_only)
+        if not block or (
+            marked_only
+            and block.get("config", {}).get("tokenageHome")
+            != str(tracker_home().absolute())
+        ):
             return SKIPPED
         remaining = before + after
         if not remaining.strip() and not path.is_symlink():
@@ -287,9 +322,11 @@ def _remove(path: Path) -> int:
             if not isinstance(
                 yaml.compose(remaining, Loader=yaml.SafeLoader), yaml.SequenceNode
             ):
-                if remaining and not remaining.endswith("\n"):
-                    remaining += "\n"
-                remaining += "[]\n"
+                remaining = before + "[]\n" + after
+                if not isinstance(
+                    yaml.compose(remaining, Loader=yaml.SafeLoader), yaml.SequenceNode
+                ):
+                    raise ValueError("invalid empty patch")
             write_private(path, remaining)
         return DONE
     except (OSError, ValueError, yaml.YAMLError):

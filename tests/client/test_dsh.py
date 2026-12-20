@@ -143,7 +143,7 @@ def test_saved_patch_and_sweep(tmp_path, patch, monkeypatch):
     current.write_bytes(patch.read_bytes())
     assert {current, patch} <= set(setup.plugin_configs().values())
     assert dsh.disable(tmp_path, None) == DONE
-    assert not patch.exists() and not current.exists()
+    assert not patch.exists() and dsh.START in current.read_text()
 
 
 def test_symlink_and_legacy_block(tmp_path, patch):
@@ -300,9 +300,10 @@ def test_unreadable_ledger_keeps_health_but_blocks_pruning_and_undo(patch, monke
     assert dsh.disable(patch, None) == FAILED
 
 
-def test_unicode_line_separators_in_paths(patch, tmp_path, monkeypatch):
-    root = tmp_path / "root\u2028dir"
-    home = tmp_path / "home\u2029dir"
+@pytest.mark.parametrize("suffix", ["", "🚀\x85\x7f"])
+def test_unicode_line_separators_in_paths(patch, tmp_path, monkeypatch, suffix):
+    root = tmp_path / f"root\u2028dir{suffix}"
+    home = tmp_path / f"home\u2029dir{suffix}"
     monkeypatch.setenv("TOKENAGE_HOME", str(home))
     entry = build(root)
     assert dsh.configure(root, "private") == DONE
@@ -323,6 +324,7 @@ def test_unicode_line_separators_in_paths(patch, tmp_path, monkeypatch):
         "# notes",
         "# notes\n[]\n",
         "---\n[]\n",
+        "---\n[]\n...\n# tail\n",
         "---\n# notes\n[]\n",
     ],
 )
@@ -354,6 +356,7 @@ def test_document_marker_preserves_user_row(patch, tmp_path):
 def test_editor_reformatted_patch(patch, tmp_path, markers):
     entry = build(tmp_path)
     user = "- id: session-log-deepseek\n  config:\n    enabled: true\n"
+    assert dsh.configure(tmp_path, "") == DONE
     # String(document) spaces the flow map and moves the document comment
     # after any new settings appended by dsh-config-editor.
     row = (
@@ -384,3 +387,40 @@ def test_modified_insert_preserves_user_settings(patch, tmp_path):
     assert dsh.configure(tmp_path, "") == SKIPPED
     assert dsh.disable(tmp_path, None) == FAILED
     assert patch.read_text() == edited
+
+
+def test_unowned_insert_survives_configure_and_sweep(patch, tmp_path, capsys):
+    entry = build(tmp_path)
+    manual = f'- insert:\n    - id: tokenage\n      name: "{entry}"\n'
+    patch.write_text(manual)
+    assert dsh.configure(tmp_path, "") == SKIPPED
+    assert "manual tokenage registration" in capsys.readouterr().err
+    assert dsh.disable(tmp_path, None) == SKIPPED
+    assert patch.read_text() == manual
+    assert not dsh._saved_path().exists()
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.parametrize("registration", ["marked", "manual", "other-home"])
+def test_disable_without_valid_ledger(
+    patch, tmp_path, monkeypatch, corrupt, registration
+):
+    entry = build(tmp_path)
+    if corrupt:
+        ledger = dsh._saved_path()
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text("{")
+    if registration == "other-home":
+        monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path / "other"))
+    block = dsh._block(entry)
+    monkeypatch.setenv("TOKENAGE_HOME", str(tmp_path / "tokenage"))
+    if registration == "manual":
+        block = "\n".join(block.splitlines()[1:-1]) + "\n"
+    user = "- id: other\n"
+    patch.write_text(user + block)
+    if registration == "marked":
+        assert dsh.disable(tmp_path, None) == DONE
+        assert patch.read_text() == user
+    else:
+        assert dsh.disable(tmp_path, None) == SKIPPED
+        assert patch.read_text() == user + block

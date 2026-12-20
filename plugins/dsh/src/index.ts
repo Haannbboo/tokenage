@@ -108,6 +108,7 @@ function emit(target: ReturnType<typeof destination>, message?: OtlpPayloadParam
       records.splice(-1, 0, record)
     }
     published = publishOtlp(target, JSON.stringify(payload))
+    if (published) return target
   } catch { /* Tracking must never interrupt dsh or log session data. */ }
   finally { if (!published) release(key) }
 }
@@ -118,15 +119,21 @@ function finish(state: State, step: Step) {
   if (!target || target.binding !== step.binding) return
   const records = [...step.records.values()]
   const owner = records.filter(record => record.statusCode == null).at(-1) ?? records.at(-1)
-  for (const record of records) emit(target, record, record === owner ? step.tools : undefined)
+  let published
+  for (const record of records) {
+    published = emit(target, record, record === owner ? step.tools : undefined) ?? published
+  }
+  return published
 }
 
 function flush(state: State, turn?: number) {
+  let published
   for (const [key, step] of state.steps) {
     if (turn != null && step.turn !== turn) continue
     state.steps.delete(key)
-    finish(state, step)
+    published = finish(state, step) ?? published
   }
+  return published
 }
 
 const observedTypes = new Set([
@@ -154,7 +161,7 @@ function observe(id: string, state: State, event: Data) {
     const target = destination(state.home)
     if (!target) return
     if (type === "compaction/start") state.compactions.set(key, target.binding)
-    else if (binding === target.binding) emit(target, completion(id, event, route(data)))
+    else if (binding === target.binding) return emit(target, completion(id, event, route(data)))
     return
   }
   if (!count(data.turn)) return
@@ -221,26 +228,24 @@ export function apply(ctx: {
   } else previous.flush = flush
   const { sessions } = shared[stateKey]!
   for (const state of sessions.values()) state.home = home
-  ctx.on("session/created", session => {
-    if (label(session?.id)) return reportProject("dsh", session.id, session.header?.cwd, home, { retryAfterLogin: true })
-  })
+  function report(session: Data, usageTarget: ReturnType<typeof destination>) {
+    if (usageTarget) return reportProject("dsh", session.id, session.header?.cwd, home, { retryAfterLogin: true, usageTarget })
+  }
   ctx.on("session/event", (session, event) => {
     try {
       if (!label(session?.id) || !count(event?.seq) || event.seq < session.firstLifecycleSeq) return
-      const project = reportProject("dsh", session.id, session.header?.cwd, home, { retryAfterLogin: true })
       let state = sessions.get(session.id)
       if (!state) {
         state = { home, route: route(session.requestHeader?.()?.config), steps: new Map(), compactions: new Map() }
         sessions.set(session.id, state)
       }
-      observe(session.id, state, event)
-      return project
+      return report(session, observe(session.id, state, event))
     } catch { /* Ignore incompatible event shapes. */ }
   })
   ctx.on("session/disposed", session => {
     const state = sessions.get(session?.id)
     if (!state) return
     sessions.delete(session.id)
-    return flush(state)
+    return report(session, flush(state))
   })
 }

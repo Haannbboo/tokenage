@@ -33,17 +33,13 @@ async function harness(t, resumed = false) {
     }, resumed ? { tokenageHome: home } : undefined)
   }
   load()
-  assert.deepEqual(Object.keys(handlers).sort(), ["session/created", "session/disposed", "session/event"])
+  assert.deepEqual(Object.keys(handlers).sort(), ["session/disposed", "session/event"])
   const session = { id: t.name.replace(/ /g, "-"), firstLifecycleSeq: 1, header: { cwd: home } }
   if (resumed) {
     session.requestHeader = () => fixtures.pi[1].data.header
     await handlers["session/event"](session, fixtures.pi[0])
-  } else await handlers["session/created"](session)
+  }
   const spool = join(home, "spool")
-  const [project] = await readdir(spool)
-  const raw = await readFile(join(spool, project), "utf8")
-  assert.equal(raw.includes(secret), false)
-  assert.equal(JSON.parse(raw).agent, "dsh")
   async function send(events) {
     for (const e of events) await handlers["session/event"](session, e)
   }
@@ -216,6 +212,8 @@ test("account change drops buffered usage and allows replay", async t => {
   await send(fixtures.pi.slice(0, 3))
   await writeFile(credentials, JSON.stringify({ server_url: "https://example.org", ingest_token: "different" }))
   await send(fixtures.pi.slice(3))
+  await send([{ type: "unknown", seq: 99, time: 123, data: {} }])
+  assert.deepEqual(await readdir(join(home, "spool")).catch(() => []), [])
   assert.deepEqual(await records(), [])
   await writeFile(credentials, original)
   await send(fixtures.pi)
@@ -225,7 +223,7 @@ test("account change drops buffered usage and allows replay", async t => {
 test("full spool releases claim and foreign file makes room synchronously", async t => {
   const { home, send, dispatch } = await harness(t)
   const dir = join(home, "spool", "otlp")
-  mkdirSync(dir)
+  mkdirSync(dir, { recursive: true })
   for (let i = 0; i < 5000; i++) writeFileSync(join(dir, `${i}.${binding}.json`), "")
   await send(fixtures.pi)
   assert.equal(readdirSync(dir).length, 5000)
@@ -327,6 +325,11 @@ test("same session reports its project once per login", async t => {
   await send(fixtures.native)
   const spool = join(home, "spool")
   const projects = (await readdir(spool)).filter(name => name.endsWith(".json"))
+  for (const project of projects) {
+    const raw = await readFile(join(spool, project), "utf8")
+    assert.equal(raw.includes(secret), false)
+    assert.equal(JSON.parse(raw).agent, "dsh")
+  }
   const other = createHash("sha256").update("https://example.org\ndifferent").digest("hex")
   assert.deepEqual(projects.map(name => name.split(".")[1]).sort(), [binding, other].sort())
   assert.ok((await readdir(join(spool, "otlp"))).some(name => name.endsWith(`.${other}.json`)))
@@ -351,4 +354,18 @@ test("compaction across reload requires the same login and clears completed bind
   await send([summary])
   const [[row]] = await records()
   assert.equal(row.input_token_count, 10)
+})
+
+test("stale OTLP writer cannot evict current usage at capacity", async t => {
+  const { destination, publishOtlp } = await import("../dist/shared/src/spool.js")
+  const { home } = await harness(t)
+  const stale = destination(home)
+  await writeFile(join(home, "credentials.json"), JSON.stringify({ server_url: "https://example.org", ingest_token: "new" }))
+  const current = destination(home)
+  const dir = join(current.directory, "otlp")
+  mkdirSync(dir, { recursive: true })
+  const names = Array.from({ length: 5000 }, (_, i) => `${i}.${current.binding}.json`)
+  for (const name of names) writeFileSync(join(dir, name), "")
+  assert.equal(publishOtlp(stale, "{}"), false)
+  assert.deepEqual(readdirSync(dir).sort(), names.sort())
 })

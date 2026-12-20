@@ -88,6 +88,7 @@ _codex_starts = SharedMapping("otlp:codex-start", ttl=7 * 86400, cap=100_000)
 # Tool-name buffers: keyed by correlation ID, values are lists of {tool_name, tool_use_id, ts}
 _claude_tool_buffer = SharedMapping("otlp:claude-tools")
 _codex_tool_buffer = SharedMapping("otlp:codex-tools")
+_dsh_tool_buffer = SharedMapping("otlp:dsh-tools")
 _opencode_tool_buffer = SharedMapping("otlp:opencode-tools")  # keyed by message.id
 _agy_tool_buffer = SharedMapping(
     "otlp:agy-tools"
@@ -661,8 +662,9 @@ def _extract_opencode_fields(
     message_id = _attr(attrs, "message.id")
     tool_info: list[dict] = []
     message_key = scoped_id(message_id, user_id) if message_id else None
-    if message_key and message_key in _opencode_tool_buffer:
-        tool_info = _opencode_tool_buffer.pop(message_key)
+    buffer = _dsh_tool_buffer if client_source == "dsh" else _opencode_tool_buffer
+    if message_key and message_key in buffer:
+        tool_info = buffer.pop(message_key)
 
     return {
         "ts": ts,
@@ -1251,7 +1253,7 @@ def _parse_log_record(
         tool_name = _attr(attrs, "tool_name") or ""
         if message_id and tool_name:
             _buffer_tool_call(
-                _opencode_tool_buffer,
+                _dsh_tool_buffer if service_name == "dsh" else _opencode_tool_buffer,
                 scoped_id(message_id, user_id),
                 tool_name=tool_name,
                 tool_use_id=_attr(attrs, "call_id") or _fallback_tool_use_id(),

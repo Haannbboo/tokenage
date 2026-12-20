@@ -283,7 +283,7 @@ test("same credentials report once in each configured home and reclaim foreign f
     if (name === "second") {
       await Promise.all(Array.from({ length: 1000 }, (_, i) => writeFile(join(spool, `${i}.foreign.json`), "")))
     }
-    for (let i = 0; i < 2; i++) assert.equal(await reportProject("dsh", "moved", directory, root), true)
+    for (let i = 0; i < 2; i++) assert.equal(await reportProject("dsh", "moved", directory, root, { retryAfterLogin: true }), true)
     const files = await readdir(spool)
     assert.equal(files.length, name === "first" ? 1 : 1000)
     assert.equal(files.filter(file => !file.endsWith(".foreign.json")).length, 1)
@@ -337,4 +337,27 @@ test("a stale writer cannot evict the new login's project reports", async () => 
   await Promise.all(names.map(name => writeFile(join(current.directory, name), "")))
   assert.equal(await publishProject(stale, "{}"), false)
   assert.deepEqual((await readdir(current.directory)).sort(), names.sort())
+})
+
+test("OpenCode and Kilo never repeat successful project reports after login changes", async () => {
+  const root = join(home, "successor")
+  await mkdir(root)
+  for (const ingest_token of ["first", "second"]) {
+    await writeFile(join(root, "credentials.json"), JSON.stringify({ server_url: "https://collector.example", ingest_token }))
+    for (const agent of ["opencode", "kilo"]) {
+      assert.equal(await reportProject(agent, "successor", directory, root), true)
+    }
+  }
+  assert.equal((await readdir(join(root, "spool"))).length, 2)
+})
+
+test("a signed-out OpenCode burst leaves a retry for sign-in", async () => {
+  const root = join(home, "burst")
+  await mkdir(root)
+  const report = () => reportProject("opencode", "burst", directory, root)
+  assert.deepEqual(await Promise.all([report(), report(), report()]), [false, false, false])
+  await writeFile(join(root, "credentials.json"), await readFile(join(home, "credentials.json")))
+  assert.equal(await report(), true)
+  assert.equal(await report(), true)
+  assert.equal((await readdir(join(root, "spool"))).length, 1)
 })

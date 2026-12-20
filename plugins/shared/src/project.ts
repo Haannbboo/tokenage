@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
 import { stat } from "node:fs/promises"
 import { basename, dirname, isAbsolute } from "node:path"
-import { currentDestination, projectDestination, publishProject } from "./spool.js"
+import { currentDestination, projectDestination, publishProject, type Target } from "./spool.js"
 import { MAX_TRACKED_MESSAGES } from "./prompt.js"
 
 export function sanitizeProject(value: string): string | undefined {
@@ -34,14 +34,16 @@ const projectKey = Symbol.for("tokenage.plugin.projects")
 const shared = globalThis as typeof globalThis & { [projectKey]?: Map<string, ProjectAttempt> }
 const projects = shared[projectKey] ??= new Map<string, ProjectAttempt>()
 
+type ProjectOptions = { retryAfterLogin?: boolean; usageTarget?: Target }
+
 export async function reportProject(agent: string, sessionID: unknown, directory: unknown, home?: string,
-  { retryAfterLogin = false } = {}): Promise<boolean> {
+  { retryAfterLogin = false, usageTarget }: ProjectOptions = {}): Promise<boolean> {
   if (typeof sessionID !== "string" || sessionID.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(sessionID)) return true
   const sessionKey = `project:${agent}:${sessionID}`
-  // Preserve the existing signed-out retry budget for OpenCode and Kilo.
-  if (!retryAfterLogin && (projects.get(sessionKey)?.attempts ?? 0) >= 3) return false
-  const target = await projectDestination(home)
-  const key = target ? JSON.stringify([sessionKey, target.directory, target.binding]) : sessionKey
+  // Only login-specific keys need a destination before claiming the attempt.
+  let target = usageTarget
+  if (retryAfterLogin) target ??= await projectDestination(home)
+  const key = retryAfterLogin && target ? JSON.stringify([sessionKey, target.directory, target.binding]) : sessionKey
   const state = projects.get(key) ?? { attempts: 0, inFlight: false, done: false }
   if (state.done) return true
   if (state.inFlight || state.attempts >= 3) return false
@@ -51,6 +53,7 @@ export async function reportProject(agent: string, sessionID: unknown, directory
   if (projects.size > MAX_TRACKED_MESSAGES) projects.delete(projects.keys().next().value!)
   try {
     if (typeof directory !== "string" || !isAbsolute(directory)) return state.done = true
+    if (!retryAfterLogin) target ??= await projectDestination(home)
     if (!target) return false
     if (!(await stat(directory)).isDirectory()) return state.done = true
     const project = await projectName(directory)

@@ -2883,3 +2883,33 @@ def test_dsh_message_identity_and_reused_call_id(otlp_module, fresh_db):
         tools = session.scalars(db.select(ToolCall)).all()
         assert sorted(row.session_id for row in rows) == ["one", "one", "two"]
         assert sorted(tool.usage_id for tool in tools) == sorted(row.id for row in rows)
+
+
+@pytest.mark.parametrize("first,second", [("dsh", "opencode"), ("kilo", "dsh")])
+def test_dsh_tool_buffer_isolated(otlp_module, monkeypatch, first, second):
+    tools = []
+    _stub_tool_recording(otlp_module, monkeypatch, tools)
+
+    def send(agent, event, **fields):
+        attrs = {"event.name": f"{agent}.{event}", "message.id": "same-id", **fields}
+        ingest_write(
+            otlp_module._parse_log_record,
+            {"attributes": _attrs(attrs)},
+            agent,
+            "session-1",
+            user_id="test-user",
+            device_id="test-device",
+        )
+
+    for agent in (first, second):
+        send(agent, "tool_decision", call_id=agent, tool_name=agent)
+    for agent in (first, second):
+        send(
+            agent,
+            "message_completed",
+            model="deepseek-flash",
+            input_token_count=10,
+            output_token_count=5,
+        )
+        assert [tool["tool_name"] for tool in tools] == [agent]
+        tools.clear()

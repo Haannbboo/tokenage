@@ -131,7 +131,7 @@ function flush(state: State, turn?: number) {
 
 const observedTypes = new Set([
   "request/header", "compaction/start", "compaction/summary", "compaction/end", "turn/end", "step/start", "step/end",
-  "assistant/attempt", "assistant/message", "tool/call", "tool/result",
+  "llm/retry-started", "assistant/attempt", "assistant/message", "tool/call", "tool/result",
 ])
 
 function observe(id: string, state: State, event: Data) {
@@ -170,6 +170,9 @@ function observe(id: string, state: State, event: Data) {
     state.steps.set(key, step)
   }
   switch (type) {
+    case "llm/retry-started":
+      step.start = Math.max(step.start ?? time, time)
+      break
     case "assistant/attempt":
     case "assistant/message": {
       if (step.records.has(event.seq)) return
@@ -184,6 +187,7 @@ function observe(id: string, state: State, event: Data) {
       }
       break
     case "tool/result": {
+      // Like dsh toolMs, tool/call to tool/result includes approval waits and in-order commit queueing.
       const tool = step.tools.get(data.message?.toolCallId)
       if (tool && time >= tool.timestampMs) tool.durationMs = time - tool.timestampMs
       break

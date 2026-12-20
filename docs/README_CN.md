@@ -95,7 +95,7 @@ Dashboard：https://app.tokenage.dev/
 
 <sub>➖ 该 agent 不上报这项数据。数据通过各 agent 内置的 OpenTelemetry export（Claude Code、Codex）或 tokenage plugin（OpenCode、Kilo、Antigravity、MiniMax Code、DeepSeek Harness）采集；`tokenage login` 会完成配置。</sub>
 
-<sub>DeepSeek Harness（`dsh`）通过 `$DSH_HOME/cordis.patch.yml` 加载插件。推理 token 已计入输出，标题生成等辅助调用不计入统计。插件只将用量元数据写入本地队列，不会更改 dsh 自身向 DeepSeek 上传会话日志的设置。</sub>
+<sub>DeepSeek Harness（`dsh`）通过 `$DSH_HOME/cordis.patch.yml`（默认路径为 `~/.dsh/cordis.patch.yml`）加载插件。推理 token 已计入输出，标题生成等辅助调用不计入统计。插件只将用量元数据写入本地队列，不会更改 dsh 自身向 DeepSeek 上传会话日志的设置。</sub>
 
 <sub>🔒 只要各 agent 自身的内容日志保持关闭（这是它们的默认设置，也是 `tokenage login` 所假定的状态）就成立。如果你自己打开了其中任何一项（例如在 Claude Code 里开启 `OTEL_LOG_USER_PROMPTS`、`OTEL_LOG_TOOL_DETAILS`、`OTEL_LOG_RAW_API_BODIES` 或 response logging；在 Codex 里开启 `log_user_prompt`），agent 也会把那些内容一起发出来：prompts、responses、工具参数或请求体。tokenage 只保留使用量字段，其余在到达时丢弃，但请关闭这些设置，让这些内容留在你的机器上。</sub>
 

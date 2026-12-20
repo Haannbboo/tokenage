@@ -119,8 +119,8 @@ def _block(entry: Path) -> str:
     config = {"tokenageHome": str(tracker_home().absolute())}
     return (
         f"{START}\n- insert:\n    - id: tokenage\n"
-        f"      name: {json.dumps(str(entry), ensure_ascii=False)}\n"
-        f"      config: {json.dumps(config, ensure_ascii=False)}\n{END}\n"
+        f"      name: {json.dumps(str(entry))}\n"
+        f"      config: {json.dumps(config)}\n{END}\n"
     )
 
 

@@ -284,3 +284,28 @@ def test_failed_move_keeps_both_paths_for_pruning_and_undo(
     assert dsh.disable(tmp_path, None) == DONE
     assert not patch.exists() and not new.exists()
     assert not dsh._saved_path().exists()
+
+
+def test_unreadable_ledger_keeps_health_but_blocks_pruning_and_undo(patch, monkeypatch):
+    def unreadable():
+        raise PermissionError
+
+    monkeypatch.setattr(dsh, "_saved", unreadable)
+    assert "opencode" in setup.read_agent_states("private")
+    with pytest.raises(PermissionError):
+        setup.plugin_configs()
+    assert dsh.disable(patch, None) == FAILED
+
+
+def test_unicode_line_separators_in_paths(patch, tmp_path, monkeypatch):
+    root = tmp_path / "root\u2028dir"
+    home = tmp_path / "home\u2029dir"
+    monkeypatch.setenv("TOKENAGE_HOME", str(home))
+    entry = build(root)
+    assert dsh.configure(root, "private") == DONE
+    row = yaml.safe_load(patch.read_text())[0]["insert"][0]
+    assert row["name"] == str(entry)
+    assert row["config"]["tokenageHome"] == str(home)
+    assert dsh.state(root)
+    assert dsh.disable(root, None) == DONE
+    assert not patch.exists()

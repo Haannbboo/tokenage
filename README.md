@@ -95,7 +95,7 @@ Dashboard: https://app.tokenage.dev/
 
 <sub>➖ The agent doesn't report it. Captured through each agent's built-in OpenTelemetry export (Claude Code, Codex, Trae CLI) or the tokenage plugin (OpenCode, Kilo, Antigravity, MiniMax Code, DeepSeek Harness); `tokenage login` sets it up.</sub>
 
-<sub>DeepSeek Harness (`dsh`) loads the plugin from `$DSH_HOME/cordis.patch.yml`. Output includes reasoning tokens. Auxiliary calls such as title generation are excluded. The plugin queues usage metadata locally and leaves dsh’s own session-log upload settings for DeepSeek unchanged.</sub>
+<sub>DeepSeek Harness (`dsh`) loads the plugin from `$DSH_HOME/cordis.patch.yml` (defaults to `~/.dsh/cordis.patch.yml`). Output includes reasoning tokens. Auxiliary calls such as title generation are excluded. The plugin queues usage metadata locally and leaves dsh’s own session-log upload settings for DeepSeek unchanged.</sub>
 
 <sub>🔒 Claude Code, Codex and Trae CLI can include content such as tool arguments and results in OTLP logs. The local relay strips content on your machine. For direct exports, the server strips it on arrival and never stores it. Agents may export directly if the relay was off during setup, the client service is stopped, or you use an older client. Codex and Trae CLI may also export directly behind an HTTP proxy.</sub>
 

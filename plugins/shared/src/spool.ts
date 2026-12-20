@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto"
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
-import { chmod, lstat, mkdir, readdir, rename, unlink, writeFile } from "node:fs/promises"
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmod, lstat, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 
 function trackerHome(raw = process.env.TOKENAGE_HOME || "~/.tokenage") {
   return raw === "~" || raw.startsWith("~/") ? join(homedir(), raw.slice(1)) : raw
@@ -10,13 +10,13 @@ function trackerHome(raw = process.env.TOKENAGE_HOME || "~/.tokenage") {
 
 // Cache only the project dedupe lookup. Always re-read the login before publishing.
 let lastProject: { key: string; target: Target } | undefined
-export function projectDestination(raw?: string) {
+export async function projectDestination(raw?: string) {
   const home = resolve(trackerHome(raw))
   try {
-    const file = statSync(join(home, "credentials.json"), { bigint: true })
+    const file = await stat(join(home, "credentials.json"), { bigint: true })
     const key = [home, file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(":")
     if (lastProject?.key === key) return lastProject.target
-    const target = destination(home)
+    const target = await currentDestination(home)
     if (target) lastProject = { key, target }
     return target
   } catch { return }
@@ -26,11 +26,22 @@ export function projectDestination(raw?: string) {
 export function destination(raw?: string) {
   const home = trackerHome(raw)
   try {
-    const { server_url, ingest_token } = JSON.parse(readFileSync(join(home, "credentials.json"), "utf8"))
-    if (typeof server_url !== "string" || typeof ingest_token !== "string" || !server_url || !ingest_token) return
-    const binding = createHash("sha256").update(`${server_url}\n${ingest_token}`).digest("hex")
-    return { directory: resolve(home, "spool"), binding }
+    return parseDestination(home, readFileSync(join(home, "credentials.json"), "utf8"))
   } catch { return }
+}
+
+export async function currentDestination(raw?: string) {
+  const home = trackerHome(raw)
+  try {
+    return parseDestination(home, await readFile(join(home, "credentials.json"), "utf8"))
+  } catch { return }
+}
+
+function parseDestination(home: string, credentials: string) {
+  const { server_url, ingest_token } = JSON.parse(credentials)
+  if (typeof server_url !== "string" || typeof ingest_token !== "string" || !server_url || !ingest_token) return
+  const binding = createHash("sha256").update(`${server_url}\n${ingest_token}`).digest("hex")
+  return { directory: resolve(home, "spool"), binding }
 }
 
 type Target = { directory: string; binding: string }
@@ -58,6 +69,8 @@ export async function publishProject({ directory, binding }: Target, body: strin
         path, time: (await lstat(path).catch(() => undefined))?.mtimeMs ?? 0,
       })))
       for (const { path } of oldest(foreign, paths.length - 1000 + 1)) {
+        // A login change while listing files can make this writer stale.
+        if ((await currentDestination(dirname(directory)))?.binding !== binding) return false
         await unlink(path).catch(() => {})
       }
       if ((await files()).length >= 1000) return false

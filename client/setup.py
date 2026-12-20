@@ -82,13 +82,19 @@ def agent_targets() -> dict[str, str]:
     }
 
 
-def plugin_configs() -> dict[str, Path]:
-    """Files install.sh checks before pruning a referenced plugin build."""
+def _json_plugin_configs() -> dict[str, Path]:
     home = Path.home()
-    paths = dsh.config_paths()
     return {
         "opencode": home / ".config" / "opencode" / "opencode.json",
         "kilo": home / ".config" / "kilo" / "opencode.json",
+    }
+
+
+def plugin_configs() -> dict[str, Path]:
+    """Files install.sh checks before pruning a referenced plugin build."""
+    paths = dsh.config_paths()
+    return {
+        **_json_plugin_configs(),
         "dsh": paths[0],
         **{f"dsh_saved_{i}": path for i, path in enumerate(paths[1:])},
     }
@@ -344,7 +350,7 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
         )
         for name, (configured, endpoint) in native.items()
     }
-    configs = plugin_configs()
+    configs = _json_plugin_configs()
     for name, suffixes in PLUGIN_SUFFIX.items():
         endpoint = _plugin_endpoint(_read_json(configs[name]), suffixes)
         states[name] = _health(endpoint is not None, endpoint, expected_endpoint)

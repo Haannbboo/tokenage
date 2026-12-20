@@ -182,6 +182,20 @@ test("retry retains both attempts in one step", async t => {
   assert.equal(success.input_token_count, 9561)
 })
 
+test("retry timing excludes backoff", async t => {
+  const { send, records } = await harness(t)
+  const [start, header, message, end] = structuredClone(fixtures.pi)
+  const failure = fixtures.billedFailure
+  const { turn, step } = failure.data
+  const retry = { type: "llm/retry-started", seq: 18, time: failure.time + 5000, data: { turn, step } }
+  message.seq = 19
+  message.time = failure.time + 6000
+  message.data.stream = [{ type: "text-chunks", time0: failure.time + 5500 }]
+  await send([start, header, failure, retry, message, { ...end, seq: 20, time: message.time }])
+  const [, [success]] = await records()
+  assert.deepEqual([success.duration_ms, success.ttft_ms], [1000, 500])
+})
+
 test("bounded batch retains completion", async t => {
   const { send, records } = await harness(t)
   const [start, header, message, call] = fixtures.native

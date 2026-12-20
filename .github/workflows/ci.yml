@@ -85,20 +85,15 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install OpenCode plugin dependencies
-        run: npm ci
-        working-directory: plugins/opencode
-
-      - name: Install Kilo plugin dependencies
-        run: npm ci
-        working-directory: plugins/kilo
-
-      - name: Build plugins
-        run: npm run build --prefix plugins/opencode && npm run build --prefix plugins/kilo
-
-      - name: Test DeepSeek Harness plugin
-        run: npm ci && npm test
-        working-directory: plugins/dsh
+      - name: Build and test plugins
+        run: |
+          set -e
+          for d in plugins/*/; do
+            [ "$d" = plugins/shared/ ] && continue
+            npm ci --prefix "$d"
+            npm run build --prefix "$d"
+            npm test --if-present --prefix "$d"
+          done
 
       - name: Test plugin headers
         run: node --test plugins/shared/test/*.test.mjs
@@ -229,16 +224,15 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install OpenCode plugin dependencies
-        run: npm ci
-        working-directory: plugins/opencode
-
-      - name: Install Kilo plugin dependencies
-        run: npm ci
-        working-directory: plugins/kilo
-
-      - name: Build plugins from source
-        run: npm run build --prefix plugins/opencode && npm run build --prefix plugins/kilo
+      - name: Build and test plugins
+        run: |
+          set -e
+          for d in plugins/*/; do
+            [ "$d" = plugins/shared/ ] && continue
+            npm ci --prefix "$d"
+            npm run build --prefix "$d"
+            npm test --if-present --prefix "$d"
+          done
 
       - name: Install client test dependencies
         run: python -m pip install uv && uv pip install --system -r client/pyproject.toml pytest

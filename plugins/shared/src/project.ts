@@ -34,11 +34,12 @@ const projectKey = Symbol.for("tokenage.plugin.projects")
 const shared = globalThis as typeof globalThis & { [projectKey]?: Map<string, ProjectAttempt> }
 const projects = shared[projectKey] ??= new Map<string, ProjectAttempt>()
 
-export async function reportProject(agent: string, sessionID: unknown, directory: unknown, home?: string): Promise<boolean> {
+export async function reportProject(agent: string, sessionID: unknown, directory: unknown, home?: string,
+  { retryAfterLogin = false } = {}): Promise<boolean> {
   if (typeof sessionID !== "string" || sessionID.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(sessionID)) return true
   const sessionKey = `project:${agent}:${sessionID}`
   // Preserve the existing signed-out retry budget for OpenCode and Kilo.
-  if (agent !== "dsh" && (projects.get(sessionKey)?.attempts ?? 0) >= 3) return false
+  if (!retryAfterLogin && (projects.get(sessionKey)?.attempts ?? 0) >= 3) return false
   const target = await projectDestination(home)
   const key = target ? JSON.stringify([sessionKey, target.directory, target.binding]) : sessionKey
   const state = projects.get(key) ?? { attempts: 0, inFlight: false, done: false }

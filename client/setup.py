@@ -606,11 +606,20 @@ def stop_untracked_agents(
     detected = installed_agents()
     detected += [name for name in PLUGIN_AGENTS if name not in detected]
     for name in detected:
-        plugin_targets = dsh.config_paths() if name == "dsh" else [Path(targets[name])]
+        if name in chosen:
+            continue
+        plugin_targets = [Path(targets[name])]
+        if name == "dsh":
+            try:
+                plugin_targets = dsh.config_paths()
+            except OSError:
+                # Let disable report the unreadable ledger and continue the sweep.
+                plugin_targets = []
         if name == "mcode" and (saved := mcode.saved_plugin()):
             plugin_targets.append(saved)  # disable sweeps it too.
-        if name not in chosen and (
-            (
+        if (
+            not plugin_targets
+            or (
                 name in PLUGIN_AGENTS
                 and any(path.exists() or path.is_symlink() for path in plugin_targets)
             )

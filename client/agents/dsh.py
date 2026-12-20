@@ -13,7 +13,7 @@ import yaml
 
 from client.agents import DONE, FAILED, SKIPPED, plugin, write_private
 from client.agy_hooks import _write_atomic
-from client.paths import tracker_home
+from client.paths import PACKAGE_ROOT, tracker_home
 
 NAME, LABEL = "dsh", "DeepSeek Harness"
 START = "# >>> tokenage (managed by `tokenage setup`; removed by undo)"
@@ -99,14 +99,16 @@ def _warn_version(command: str | None) -> None:
     if not command:
         return
     try:
+        manifest = PACKAGE_ROOT / "plugins" / NAME / "package.json"
+        supported = json.loads(manifest.read_text(encoding="utf-8"))["engines"][NAME]
         result = subprocess.run(
             [command, "--version"], capture_output=True, text=True, timeout=5
         )
-    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         return
-    if result.returncode == 0 and result.stdout.strip() != "0.3.0-rc.2":
+    if result.returncode == 0 and result.stdout.strip() != supported:
         print(
-            "WARNING: the DeepSeek Harness plugin supports only dsh 0.3.0-rc.2",
+            f"WARNING: the DeepSeek Harness plugin supports only dsh {supported}",
             file=sys.stderr,
         )
 
@@ -124,36 +126,83 @@ def _block(entry: Path) -> str:
     )
 
 
-def _parts(path: Path) -> tuple[str, str, str]:
+def _managed_entry(row: yaml.Node) -> dict | None:
+    # Inspect nodes first: unrelated settings may contain dsh-specific !!js tags.
+    if not isinstance(row, yaml.MappingNode):
+        return None
+    for key, inserts in row.value:
+        if key.value != "insert" or not isinstance(inserts, yaml.SequenceNode):
+            continue
+        for item in inserts.value:
+            if not isinstance(item, yaml.MappingNode) or not any(
+                k.value == "id" and v.value == "tokenage" for k, v in item.value
+            ):
+                continue
+            entry = yaml.safe_load(yaml.serialize(item))
+            if not isinstance(entry, dict):
+                raise ValueError("expected a plugin mapping")
+            name = entry.get("name")
+            config = entry.get("config", {})
+            if (
+                len(row.value) != 1
+                or len(inserts.value) != 1
+                or not isinstance(name, str)
+                or Path(name).parts[-4:] != ("plugins", NAME, "dist", "index.js")
+                or entry.keys() - {"id", "name", "config"}
+                or not isinstance(config, dict)
+                or config.keys() - {"tokenageHome"}
+            ):
+                raise ValueError("modified tokenage insert")
+            return entry
+    return None
+
+
+def _parts(path: Path) -> tuple[str, dict | None, str]:
     try:
         text = path.read_bytes().decode()
     except FileNotFoundError:
-        return "", "", ""
+        return "", None, ""
     lines = text.splitlines(keepends=True)
-    markers = [
-        (i, line.rstrip())
-        for i, line in enumerate(lines)
-        if line.rstrip() in (START, END)
-    ]
-    if not markers:
-        return text, "", ""
-    if [mark for _, mark in markers] != [START, END]:
-        raise ValueError("ambiguous tokenage markers")
-    start, end = markers[0][0], markers[1][0] + 1
-    block = "".join(lines[start:end])
-    # Never delete a user row added between the markers.
-    if (
-        end - start not in (5, 6)
-        or (
-            end - start == 6
-            and not lines[start + 4].startswith('      config: {"tokenageHome": ')
-        )
-        or lines[start + 1].rstrip() != "- insert:"
-        or lines[start + 2].rstrip() != "    - id: tokenage"
-        or not lines[start + 3].startswith("      name: ")
-    ):
-        raise ValueError("modified tokenage block")
-    return "".join(lines[:start]), block, "".join(lines[end:])
+    markers = [i for i, line in enumerate(lines) if line.rstrip() in (START, END)]
+    node = yaml.compose(text, Loader=yaml.SafeLoader)
+    if node is None and not markers:
+        return text, None, ""
+    if not isinstance(node, yaml.SequenceNode) or node.start_mark.column:
+        raise ValueError("expected a patch list")
+    if node.flow_style:
+        if node.value or markers:
+            raise ValueError("expected a block list")
+        tail = text[node.end_mark.index :]
+        return text[: node.start_mark.index] + tail.removeprefix("\n"), None, ""
+
+    # dsh's settings editor can reformat the insert and move its closing
+    # comment past other rows. Locate the row independently of the comments.
+    found = None
+    for row in node.value:
+        entry = _managed_entry(row)
+        if entry is None:
+            continue
+        start = row.start_mark.line
+        if found or not lines[start].startswith("- ") or row.flow_style:
+            raise ValueError("ambiguous tokenage insert")
+        # Block node spans include comments and whitespace before the next row.
+        end = row.end_mark.line + int(bool(row.end_mark.column))
+        while end > start and (
+            not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")
+        ):
+            end -= 1
+        found = start, end, entry
+    if not found:
+        if markers:
+            raise ValueError("orphan tokenage markers")
+        return text, None, ""
+    start, end, entry = found
+    for i in markers:
+        # String(document) inserts a blank line before its closing comment.
+        if lines[i].rstrip() == END and i and not lines[i - 1].strip():
+            lines[i - 1] = ""
+        lines[i] = ""
+    return "".join(lines[:start]), entry, "".join(lines[end:])
 
 
 def _updated(path: Path, entry: Path) -> str:
@@ -231,28 +280,28 @@ def _remove(path: Path) -> int:
         before, block, after = _parts(path)
         if not block:
             return SKIPPED
-        if (before + after).strip() or path.is_symlink():
-            write_private(path, before + after)
-        else:
+        remaining = before + after
+        if not remaining.strip() and not path.is_symlink():
             path.unlink()
+        else:
+            if yaml.compose(remaining, Loader=yaml.SafeLoader) is None:
+                if remaining and not remaining.endswith("\n"):
+                    remaining += "\n"
+                remaining += "[]\n"
+            write_private(path, remaining)
         return DONE
-    except (OSError, ValueError):
+    except (OSError, ValueError, yaml.YAMLError):
         return plugin.warn_skip(LABEL, "cannot remove Cordis plugin", failed=True)
 
 
 def state(project_root: str | Path) -> bool:
     try:
-        _, block, _ = _parts(config_path())
-        lines = block.splitlines()
-        if len(lines) != 6:
-            return False
-        config = json.loads(lines[4].removeprefix("      config: "))
-        if config.get("tokenageHome") != str(tracker_home().absolute()):
-            return False
-        entry = Path(json.loads(lines[3].removeprefix("      name: ")))
-        return (
-            entry.parts[-4:] == ("plugins", NAME, "dist", "index.js")
-            and entry.is_file()
+        _, entry, _ = _parts(config_path())
+        return bool(
+            entry
+            and entry.get("config", {}).get("tokenageHome")
+            == str(tracker_home().absolute())
+            and Path(entry["name"]).is_file()
         )
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, yaml.YAMLError):
         return False

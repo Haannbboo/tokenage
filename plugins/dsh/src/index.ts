@@ -201,28 +201,33 @@ function observe(id: string, state: State, event: Data) {
 // Cordis can replace the plugin mid-step. Only session disposal or process
 // exit ends unfinished work. Claims already survive reloads in shared/dedupe.
 const stateKey = Symbol.for("tokenage.dsh.state")
-const shared = globalThis as typeof globalThis & { [stateKey]?: Map<string, State> }
+type Slot = { sessions: Map<string, State>; flush: typeof flush }
+const shared = globalThis as typeof globalThis & { [stateKey]?: Slot }
 
 export function apply(ctx: {
   on(event: string, callback: (session: Data, event: Data) => void): void
 }, config?: { tokenageHome?: string }) {
   const home = config?.tokenageHome
-  if (!shared[stateKey]) {
-    const sessions = shared[stateKey] = new Map<string, State>()
+  const previous = shared[stateKey]
+  if (!previous || previous instanceof Map) {
+    // Older builds captured their Map directly in the exit handler.
+    const sessions = new Map<string, State>(previous instanceof Map ? previous : [])
+    if (previous instanceof Map) previous.clear()
+    const slot: Slot = shared[stateKey] = { sessions, flush }
     process.once("exit", () => {
-      for (const state of sessions.values()) flush(state)
-      sessions.clear()
+      for (const state of slot.sessions.values()) slot.flush(state)
+      slot.sessions.clear()
     })
-  }
-  const sessions = shared[stateKey]
+  } else previous.flush = flush
+  const { sessions } = shared[stateKey]!
   for (const state of sessions.values()) state.home = home
   ctx.on("session/created", session => {
-    if (label(session?.id)) return reportProject("dsh", session.id, session.header?.cwd, home)
+    if (label(session?.id)) return reportProject("dsh", session.id, session.header?.cwd, home, { retryAfterLogin: true })
   })
   ctx.on("session/event", (session, event) => {
     try {
       if (!label(session?.id) || !count(event?.seq) || event.seq < session.firstLifecycleSeq) return
-      const project = reportProject("dsh", session.id, session.header?.cwd, home)
+      const project = reportProject("dsh", session.id, session.header?.cwd, home, { retryAfterLogin: true })
       let state = sessions.get(session.id)
       if (!state) {
         state = { home, route: route(session.requestHeader?.()?.config), steps: new Map(), compactions: new Map() }

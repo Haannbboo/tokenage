@@ -84,9 +84,10 @@ def test_missing_patch_and_build(patch, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "text", ["[]", "key: value", "- invalid: [", dsh.START, "- id: a\n...\n"]
+    "text", ["[{id: a}]", "key: value", "- invalid: [", dsh.START, "- id: a\n...\n"]
 )
 def test_unsupported_layout(patch, tmp_path, text):
+    build(tmp_path)
     patch.write_text(text)
     assert dsh.configure(tmp_path, "private") == SKIPPED
     assert patch.read_text() == text
@@ -121,9 +122,9 @@ def test_modified_block_does_not_erase_user_rows(tmp_path, patch):
     assert dsh.configure(tmp_path, "") == DONE
     edited = patch.read_text().replace(dsh.END, "- id: other\n" + dsh.END)
     patch.write_text(edited)
-    assert dsh.configure(tmp_path, "") == SKIPPED
-    assert dsh.disable(tmp_path, None) != DONE
-    assert patch.read_text() == edited
+    assert dsh.configure(tmp_path, "") == DONE
+    assert dsh.disable(tmp_path, None) == DONE
+    assert patch.read_text() == "- id: other\n"
 
 
 def test_saved_patch_and_sweep(tmp_path, patch, monkeypatch):
@@ -156,7 +157,7 @@ def test_symlink_and_legacy_block(tmp_path, patch):
     assert dsh.configure(tmp_path, "") == DONE
     assert "tokenageHome" in target.read_text()
     assert dsh.disable(tmp_path, None) == DONE
-    assert patch.is_symlink() and target.read_bytes() == b""
+    assert patch.is_symlink() and target.read_bytes() == b"[]\n"
 
 
 @pytest.mark.parametrize("version", ["0.3.0-rc.2", "0.3.0-rc.3"])
@@ -292,6 +293,8 @@ def test_unreadable_ledger_keeps_health_but_blocks_pruning_and_undo(patch, monke
 
     monkeypatch.setattr(dsh, "_saved", unreadable)
     assert "opencode" in setup.read_agent_states("private")
+    setup.stop_untracked_agents(["dsh"], "private")
+    setup.stop_untracked_agents([], "private")
     with pytest.raises(PermissionError):
         setup.plugin_configs()
     assert dsh.disable(patch, None) == FAILED
@@ -309,3 +312,53 @@ def test_unicode_line_separators_in_paths(patch, tmp_path, monkeypatch):
     assert dsh.state(root)
     assert dsh.disable(root, None) == DONE
     assert not patch.exists()
+
+
+@pytest.mark.parametrize("initial", ["", "[]", "[]\n", "# notes", "# notes\n[]\n"])
+def test_empty_patch_round_trip(patch, tmp_path, initial):
+    build(tmp_path)
+    patch.write_text(initial)
+    for _ in range(2):
+        assert dsh.configure(tmp_path, "") == DONE
+        assert dsh.state(tmp_path)
+        assert dsh.disable(tmp_path, None) == DONE
+        if initial.startswith("#"):
+            assert patch.read_text().startswith("# notes\n")
+        if patch.exists():
+            assert yaml.safe_load(patch.read_text()) == []
+
+
+@pytest.mark.parametrize("markers", [True, False])
+def test_editor_reformatted_patch(patch, tmp_path, markers):
+    entry = build(tmp_path)
+    user = "- id: session-log-deepseek\n  config:\n    enabled: true\n"
+    # String(document) spaces the flow map and moves the document comment
+    # after any new settings appended by dsh-config-editor.
+    row = (
+        f'- insert:\n    - id: tokenage\n      name: "{entry}"\n'
+        f'      config: {{ "tokenageHome": "{tmp_path / "tokenage"}" }}\n'
+    )
+    extra = "- id: other\n  config: !!js custom\n"
+    if markers:
+        row = dsh.START + "\n" + row
+    patch.write_text(user + row + extra + ("\n" + dsh.END + "\n" if markers else ""))
+    assert dsh.state(tmp_path)
+    new = tmp_path / "upgrade"
+    updated = build(new)
+    assert dsh.configure(new, "") == DONE
+    assert dsh.state(new)
+    assert str(updated) in patch.read_text()
+    assert patch.read_text().count("id: tokenage") == 1
+    assert dsh.disable(new, None) == DONE
+    assert patch.read_text() == user + extra
+
+
+def test_modified_insert_preserves_user_settings(patch, tmp_path):
+    build(tmp_path)
+    assert dsh.configure(tmp_path, "") == DONE
+    edited = patch.read_text().replace(dsh.END, "      disabled: true\n" + dsh.END)
+    patch.write_text(edited)
+    assert not dsh.state(tmp_path)
+    assert dsh.configure(tmp_path, "") == SKIPPED
+    assert dsh.disable(tmp_path, None) == FAILED
+    assert patch.read_text() == edited

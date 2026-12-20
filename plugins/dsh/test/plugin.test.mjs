@@ -296,7 +296,7 @@ test("reload never rebinds a started step to another login", async t => {
   assert.deepEqual(await records(), [])
 })
 
-test("process exit flushes an unfinished step synchronously", async t => {
+test("process exit flushes an unfinished step synchronously with the latest generation", async t => {
   const { records, session } = await harness(t)
   execFileSync(process.execPath, ["--input-type=module", "-e", `
     import { apply } from "${new URL("../dist/index.js", import.meta.url)}"
@@ -305,6 +305,15 @@ test("process exit flushes an unfinished step synchronously", async t => {
     for (const event of ${JSON.stringify(fixtures.pi.slice(0, 3))}) {
       handlers["session/event"]({ id: "${session.id}", firstLifecycleSeq: 1 }, event)
     }
+    const slot = globalThis[Symbol.for("tokenage.dsh.state")]
+    const first = slot.flush
+    const next = await import("${new URL("../dist/index.js?next", import.meta.url)}")
+    next.apply({ on() {} })
+    if (slot.flush === first) throw Error("stale flush")
+    const latest = slot.flush
+    let called = false
+    slot.flush = state => { called = true; latest(state) }
+    process.once("exit", () => { if (!called) throw Error("exit bypassed current flush") })
     process.exit(0)
   `])
   const [[row]] = await records()

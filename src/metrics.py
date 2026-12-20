@@ -139,6 +139,7 @@ class Metrics:
                 "gemini",
                 "gemini-cli",
                 "kilo",
+                "dsh",
                 "mcode",
                 "opencode",
                 "proxy",

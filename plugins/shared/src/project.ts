@@ -1,8 +1,7 @@
 import { execFile } from "node:child_process"
-import { createHash, randomUUID } from "node:crypto"
-import { chmod, lstat, mkdir, open, readFile, readdir, rename, stat, unlink } from "node:fs/promises"
-import { homedir } from "node:os"
-import { basename, dirname, isAbsolute, join } from "node:path"
+import { stat } from "node:fs/promises"
+import { basename, dirname, isAbsolute } from "node:path"
+import { currentDestination, projectDestination, publishProject, type Target } from "./spool.js"
 import { MAX_TRACKED_MESSAGES } from "./prompt.js"
 
 export function sanitizeProject(value: string): string | undefined {
@@ -35,9 +34,16 @@ const projectKey = Symbol.for("tokenage.plugin.projects")
 const shared = globalThis as typeof globalThis & { [projectKey]?: Map<string, ProjectAttempt> }
 const projects = shared[projectKey] ??= new Map<string, ProjectAttempt>()
 
-export async function reportProject(agent: string, sessionID: unknown, directory: unknown): Promise<boolean> {
+type ProjectOptions = { retryAfterLogin?: boolean; usageTarget?: Target }
+
+export async function reportProject(agent: string, sessionID: unknown, directory: unknown, home?: string,
+  { retryAfterLogin = false, usageTarget }: ProjectOptions = {}): Promise<boolean> {
   if (typeof sessionID !== "string" || sessionID.length > 256 || !/^[A-Za-z0-9_.:-]+$/.test(sessionID)) return true
-  const key = `project:${agent}:${sessionID}`
+  const sessionKey = `project:${agent}:${sessionID}`
+  // Only login-specific keys need a destination before claiming the attempt.
+  let target = usageTarget
+  if (retryAfterLogin) target ??= await projectDestination(home)
+  const key = retryAfterLogin && target ? JSON.stringify([sessionKey, target.directory, target.binding]) : sessionKey
   const state = projects.get(key) ?? { attempts: 0, inFlight: false, done: false }
   if (state.done) return true
   if (state.inFlight || state.attempts >= 3) return false
@@ -45,33 +51,17 @@ export async function reportProject(agent: string, sessionID: unknown, directory
   state.inFlight = true
   projects.set(key, state)
   if (projects.size > MAX_TRACKED_MESSAGES) projects.delete(projects.keys().next().value!)
-  let temporary: string | undefined
   try {
     if (typeof directory !== "string" || !isAbsolute(directory)) return state.done = true
-    const raw = process.env.TOKENAGE_HOME || "~/.tokenage"
-    const home = raw === "~" || raw.startsWith("~/") ? join(homedir(), raw.slice(1)) : raw
-    const credentials = JSON.parse(await readFile(join(home, "credentials.json"), "utf8"))
-    if (typeof credentials.server_url !== "string" || typeof credentials.ingest_token !== "string" || !credentials.server_url || !credentials.ingest_token) return false
+    if (!retryAfterLogin) target ??= await projectDestination(home)
+    if (!target) return false
     if (!(await stat(directory)).isDirectory()) return state.done = true
     const project = await projectName(directory)
     if (!project) return state.done = true
-    const binding = createHash("sha256").update(`${credentials.server_url}\n${credentials.ingest_token}`).digest("hex")
-    const spool = join(home, "spool")
-    await mkdir(spool, { recursive: true, mode: 0o700 })
-    if ((await lstat(spool)).isSymbolicLink()) return false
-    await chmod(spool, 0o700)
-    if ((await readdir(spool)).filter(name => name.endsWith(".json")).length >= 1000) return false
-    const name = `${randomUUID()}.${binding}`
-    temporary = join(spool, `.${name}.tmp`)
-    const file = await open(temporary, "wx", 0o600)
-    try {
-      await file.writeFile(JSON.stringify({ schema_version: 1, agent, session_id: sessionID, project, ts: Date.now() * 1000 }))
-    } finally { await file.close() }
-    await rename(temporary, join(spool, `${name}.json`))
-    return state.done = true
+    const current = await currentDestination(home)
+    if (current?.binding !== target.binding || current.directory !== target.directory) return false
+    const body = JSON.stringify({ schema_version: 1, agent, session_id: sessionID, project, ts: Date.now() * 1000 })
+    return state.done = await publishProject(target, body)
   } catch { return false /* Fail open; metadata is never printed. */ }
-  finally {
-    state.inFlight = false
-    if (temporary) await unlink(temporary).catch(() => {})
-  }
+  finally { state.inFlight = false }
 }

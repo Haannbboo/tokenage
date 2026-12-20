@@ -405,7 +405,7 @@ export function providerColor(provider: string) {
 
 const SOURCE_HUES: [string, string][] = [
   ['claude', 'orange'], ['codex', 'slate'], ['traex', 'teal'], ['gemini', 'blue'], ['opencode', 'green'], ['open-code', 'green'],
-  ['kilo', 'cyan'], ['hermes', 'purple'], ['agy', 'indigo'], ['mcode', 'rose'], ['proxy', 'violet'],
+  ['kilo', 'cyan'], ['dsh', 'blue'], ['hermes', 'purple'], ['agy', 'indigo'], ['mcode', 'rose'], ['proxy', 'violet'],
 ]
 
 export function sourceColor(source: string) {
@@ -548,6 +548,7 @@ export function getSourceIcon(source: string, theme: Theme = getTheme()) {
   const s = source.toLowerCase()
   const style = ICON_STYLE
   const dark = theme === 'dark'
+  if (s === 'dsh') return <img src="/models/deepseek.svg" alt="" style={style} />
   if (s === 'agy') return <img src="/models/google-antigravity.png" alt="" style={style} />
   if (s === 'mcode') return <img src="/models/minimax-color.svg" alt="" style={style} />
   if (s.includes('hermes')) return <img src={dark ? '/models/hermesagent-dark.png' : '/models/hermesagent.svg'} alt="" style={style} />
@@ -563,7 +564,7 @@ export function shortSessionId(id: string) {
   return id.length > 8 ? `${id.slice(0, 8)}…` : id
 }
 
-const SOURCE_DISPLAY_NAMES = new Map([['agy', 'Antigravity'], ['mcode', 'MiniMax Code'], ['traex', 'TRAE']])
+const SOURCE_DISPLAY_NAMES = new Map([['dsh', 'DeepSeek Harness'], ['agy', 'Antigravity'], ['mcode', 'MiniMax Code'], ['traex', 'TRAE']])
 
 export function getSourceDisplayName(source: string) {
   return SOURCE_DISPLAY_NAMES.get(source.toLowerCase()) ?? source

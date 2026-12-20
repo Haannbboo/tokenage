@@ -6,7 +6,7 @@ import type { UsageRow } from '../types'
 
 const GITHUB_INSTALL = 'curl -fsSL https://raw.githubusercontent.com/Haannbboo/tokenage/main/install.sh | sh'
 const DOCKER_README = 'https://github.com/Haannbboo/tokenage/blob/main/docker/README.md'
-const AGENTS = ['claude', 'codex', 'traex', 'opencode', 'kilo', 'agy', 'mcode']
+const AGENTS = ['claude', 'codex', 'traex', 'opencode', 'kilo', 'dsh', 'agy', 'mcode']
 
 function parseServerUrl(serverUrl: string) {
   try {

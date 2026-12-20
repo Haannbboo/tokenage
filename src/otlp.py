@@ -58,6 +58,7 @@ CLAUDE_EVENT = "claude_code.api_request"
 CODEX_EVENT = "codex.sse_event"
 CODEX_API_REQUEST_EVENT = "codex.api_request"
 OPENCODE_EVENT = "opencode.message_completed"
+DSH_EVENT = "dsh.message_completed"
 KILO_EVENT = "kilo.message_completed"
 AGY_EVENT = "agy.invocation_completed"
 AGY_TOOL_DECISION_EVENT = "agy.tool_decision"
@@ -87,6 +88,7 @@ _codex_starts = SharedMapping("otlp:codex-start", ttl=7 * 86400, cap=100_000)
 # Tool-name buffers: keyed by correlation ID, values are lists of {tool_name, tool_use_id, ts}
 _claude_tool_buffer = SharedMapping("otlp:claude-tools")
 _codex_tool_buffer = SharedMapping("otlp:codex-tools")
+_dsh_tool_buffer = SharedMapping("otlp:dsh-tools")
 _opencode_tool_buffer = SharedMapping("otlp:opencode-tools")  # keyed by message.id
 _agy_tool_buffer = SharedMapping(
     "otlp:agy-tools"
@@ -621,7 +623,7 @@ def _extract_opencode_fields(
     *,
     user_id: str,
 ) -> dict:
-    """Extract normalized usage fields from an OpenCode or Kilo OTLP record."""
+    """Extract normalized usage fields from an OpenCode-compatible OTLP record."""
     ts = _usage_ts_us(record)
 
     input_tokens = _attr(attrs, "input_token_count")
@@ -660,8 +662,9 @@ def _extract_opencode_fields(
     message_id = _attr(attrs, "message.id")
     tool_info: list[dict] = []
     message_key = scoped_id(message_id, user_id) if message_id else None
-    if message_key and message_key in _opencode_tool_buffer:
-        tool_info = _opencode_tool_buffer.pop(message_key)
+    buffer = _dsh_tool_buffer if client_source == "dsh" else _opencode_tool_buffer
+    if message_key and message_key in buffer:
+        tool_info = buffer.pop(message_key)
 
     return {
         "ts": ts,
@@ -708,11 +711,26 @@ def _parse_opencode_record(
         user_id=user_id,
     )
     tool_calls = fields.pop("_tool_info", [])
+    message_id = _attr(attrs, "message.id")
+    if (
+        client_source == "dsh"
+        and isinstance(message_id, str)
+        and 0 < len(message_id) <= AGY_MAX_ID_LEN
+    ):
+        fields["idempotency_key"] = message_id
     usage = record_usage(**fields, device_id=device_id, session=session)
     if usage:
         for tool_info in tool_calls:
+            call_id = tool_info["tool_use_id"]
+            if client_source == "dsh":
+                key = _agy_tool_key(
+                    json.dumps([message_id, call_id]), user_id, device_id, session_id
+                )
+                tool_id = "dsh:" + hashlib.sha256(key.encode()).hexdigest()
+            else:
+                tool_id = scoped_id(call_id, user_id)
             record_tool_call(
-                tool_use_id=scoped_id(tool_info["tool_use_id"], user_id),
+                tool_use_id=tool_id,
                 usage_id=usage.id,
                 session_id=usage.session_id,
                 tool_name=tool_info["tool_name"],
@@ -1228,14 +1246,14 @@ def _parse_log_record(
                 session=session,
             )
     elif (
-        service_name in ({"opencode"} | KILO_SERVICE_NAMES)
+        service_name in ({"opencode", "dsh"} | KILO_SERVICE_NAMES)
         and event_name == f"{service_name}.tool_decision"
     ):
         message_id = _attr(attrs, "message.id")
         tool_name = _attr(attrs, "tool_name") or ""
         if message_id and tool_name:
             _buffer_tool_call(
-                _opencode_tool_buffer,
+                _dsh_tool_buffer if service_name == "dsh" else _opencode_tool_buffer,
                 scoped_id(message_id, user_id),
                 tool_name=tool_name,
                 tool_use_id=_attr(attrs, "call_id") or _fallback_tool_use_id(),
@@ -1390,12 +1408,14 @@ def _parse_log_record(
             device_id=device_id,
             session=session,
         )
-    elif event_name == KILO_EVENT and service_name in KILO_SERVICE_NAMES:
+    elif (event_name == KILO_EVENT and service_name in KILO_SERVICE_NAMES) or (
+        event_name == DSH_EVENT and service_name == "dsh"
+    ):
         _parse_opencode_record(
             record,
             attrs,
             usage_session_id or "",
-            client_source="kilo",
+            client_source=service_name,
             user_id=user_id,
             device_id=device_id,
             session=session,

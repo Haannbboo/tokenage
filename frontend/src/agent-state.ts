@@ -34,7 +34,7 @@ export function agentVerdict(row: AgentRow): AgentVerdict {
     case 'wrong_endpoint':
       return { tone: 'badge-error', label: 'Wrong endpoint', endpoints: true }
     case 'missing_config':
-      return { tone: 'badge-error', label: 'Missing config', endpoints: true }
+      return { tone: 'badge-error', label: 'Missing config', endpoints: row.key !== 'dsh' }
     case 'configured':
       return { tone: 'badge-neutral', label: 'Configured', endpoints: false }
     case 'unsupported':

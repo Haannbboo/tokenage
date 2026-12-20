@@ -28,6 +28,7 @@
 <img src="../frontend/public/models/codex-color.svg" height="20" align="absmiddle" alt=""> Codex &nbsp;&nbsp;
 <picture><source media="(prefers-color-scheme: dark)" srcset="../frontend/public/models/opencode-dark.png"><img src="../frontend/public/models/opencode.svg" height="20" align="absmiddle" alt=""></picture> OpenCode &nbsp;&nbsp;
 <picture><source media="(prefers-color-scheme: dark)" srcset="../frontend/public/models/kilocode-dark.png"><img src="../frontend/public/models/kilocode.png" height="20" align="absmiddle" alt=""></picture> Kilo &nbsp;&nbsp;
+<img src="../frontend/public/models/deepseek.svg" height="20" align="absmiddle" alt=""> DeepSeek Harness &nbsp;&nbsp;
 <img src="../frontend/public/models/google-antigravity.png" height="20" align="absmiddle" alt=""> Antigravity &nbsp;&nbsp;
 <img src="../frontend/public/models/minimax-color.svg" height="20" align="absmiddle" alt=""> MiniMax Code
 
@@ -78,25 +79,27 @@ Dashboard：https://app.tokenage.dev/
 
 ## 支持的 Agent 与追踪内容
 
-| | Claude Code | Codex | OpenCode | Kilo | Antigravity | MiniMax Code |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Input、output token 和费用 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 缓存读取 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 缓存写入 | ✅ | ➖ | ✅ | ✅ | 未上报 | ✅ |
-| Reasoning token | ➖ | ✅ | ✅ | ✅ | ➖ | ✅ |
-| Reasoning effort | ✅ | ✅ | ✅ | ✅ | ✅（模型后缀） | ➖ |
-| 延迟和 time to first token | ✅ | ✅ | ✅ | ✅ | 调用工具的步骤由 Hook 测量延迟；未上报 TTFT | ➖ |
-| Session 和 project | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 工具调用及耗时 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 失败的请求 | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ |
-| 实时更新 | ✅ | ✅ | ✅ | ✅ | 每轮结束后 | 轮次进行中尽量上报，其余在每轮结束后 |
-| **🔒 Prompts、responses、transcripts、代码** | | | **永不离开你的机器** | | | |
+| | Claude Code | Codex | OpenCode | Kilo | Antigravity | MiniMax Code | DeepSeek Harness |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| Input、output token 和费用 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 缓存读取 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 缓存写入 | ✅ | ➖ | ✅ | ✅ | 未上报 | ✅ | 上报时记录 |
+| Reasoning token | ➖ | ✅ | ✅ | ✅ | ➖ | ✅ | ➖ |
+| Reasoning effort | ✅ | ✅ | ✅ | ✅ | ✅（模型后缀） | ➖ | ✅ |
+| 延迟和 time to first token | ✅ | ✅ | ✅ | ✅ | 调用工具的步骤由 Hook 测量延迟；未上报 TTFT | ➖ | ✅ |
+| Session 和 project | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 工具调用及耗时 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 失败的请求 | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ | 仅 HTTP 4xx/5xx（不含中止或无状态码的请求） |
+| 实时更新 | ✅ | ✅ | ✅ | ✅ | 每轮结束后 | 轮次进行中尽量上报，其余在每轮结束后 | 每步结束后 |
+| **🔒 Prompts、responses、transcripts、代码** | | | **永不离开你的机器** | | | | |
 
-<sub>➖ 该 agent 不上报这项数据。数据通过各 agent 内置的 OpenTelemetry export（Claude Code、Codex）或 tokenage plugin（OpenCode、Kilo、Antigravity、MiniMax Code）采集；`tokenage login` 会完成配置。</sub>
+<sub>➖ 该 agent 不上报这项数据。数据通过各 agent 内置的 OpenTelemetry export（Claude Code、Codex）或 tokenage plugin（OpenCode、Kilo、Antigravity、MiniMax Code、DeepSeek Harness）采集；`tokenage login` 会完成配置。</sub>
+
+<sub>DeepSeek Harness（`dsh`）通过 `$DSH_HOME/cordis.patch.yml`（默认路径为 `~/.dsh/cordis.patch.yml`）加载插件。推理 token 已计入输出，标题生成等辅助调用不计入统计。插件只将用量元数据写入本地队列，不会更改 dsh 自身向 DeepSeek 上传会话日志的设置。</sub>
 
 <sub>🔒 只要各 agent 自身的内容日志保持关闭（这是它们的默认设置，也是 `tokenage login` 所假定的状态）就成立。如果你自己打开了其中任何一项（例如在 Claude Code 里开启 `OTEL_LOG_USER_PROMPTS`、`OTEL_LOG_TOOL_DETAILS`、`OTEL_LOG_RAW_API_BODIES` 或 response logging；在 Codex 里开启 `log_user_prompt`），agent 也会把那些内容一起发出来：prompts、responses、工具参数或请求体。tokenage 只保留使用量字段，其余在到达时丢弃，但请关闭这些设置，让这些内容留在你的机器上。</sub>
 
-<sub>🌐 每条请求还会带上它的 provider；当你把某个 agent 指向公共的自定义 API endpoint 且 host 上报开启时，还会带上该 endpoint 的 host（例如 `openrouter.ai`），以便 dashboard 区分不同的 gateway。绝不上报路径、key 或凭证，也绝不把 IP 地址或本地/内网名称作为 host 上报；声明的 provider 名称是 IP 地址或私有后缀域名时同样不上报——这些都显示为 `local`。在 `~/.tokenage/client.yaml` 里设置 `report_base_url: false` 可以完全不上报 host；它只控制 host，不影响你在 OpenCode 或 Codex 中声明的 provider 名称。该改动对所有 agent 新开的 session 生效；已经在运行的 Claude Code、Codex、OpenCode 或 Kilo session 会保持原设置，直到重启。</sub>
+<sub>🌐 每条请求还会带上它的 provider；当你把某个 agent 指向公共的自定义 API endpoint 且 host 上报开启时，还会带上该 endpoint 的 host（例如 `openrouter.ai`），以便 dashboard 区分不同的 gateway。DeepSeek Harness（`dsh`）不上报 endpoint 的 host。绝不上报路径、key 或凭证，也绝不把 IP 地址或本地/内网名称作为 host 上报；声明的 provider 名称是 IP 地址或私有后缀域名时同样不上报——这些都显示为 `local`。在 `~/.tokenage/client.yaml` 里设置 `report_base_url: false` 可以完全不上报 host；它只控制 host，不影响你在 OpenCode 或 Codex 中声明的 provider 名称。该改动对所有 agent 新开的 session 生效；已经在运行的 Claude Code、Codex、OpenCode 或 Kilo session 会保持原设置，直到重启。</sub>
 
 ## 工作原理
 

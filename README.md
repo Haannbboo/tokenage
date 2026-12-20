@@ -28,6 +28,7 @@ Real-time, privacy-first usage and cost tracking for your coding agents.
 <img src="frontend/public/models/codex-color.svg" height="20" align="absmiddle" alt=""> Codex &nbsp;&nbsp;
 <picture><source media="(prefers-color-scheme: dark)" srcset="frontend/public/models/opencode-dark.png"><img src="frontend/public/models/opencode.svg" height="20" align="absmiddle" alt=""></picture> OpenCode &nbsp;&nbsp;
 <picture><source media="(prefers-color-scheme: dark)" srcset="frontend/public/models/kilocode-dark.png"><img src="frontend/public/models/kilocode.png" height="20" align="absmiddle" alt=""></picture> Kilo &nbsp;&nbsp;
+<img src="frontend/public/models/deepseek.svg" height="20" align="absmiddle" alt=""> DeepSeek Harness &nbsp;&nbsp;
 <img src="frontend/public/models/google-antigravity.png" height="20" align="absmiddle" alt=""> Antigravity &nbsp;&nbsp;
 <img src="frontend/public/models/minimax-color.svg" height="20" align="absmiddle" alt=""> MiniMax Code
 
@@ -78,25 +79,27 @@ Dashboard: https://app.tokenage.dev/
 
 ## Supported agents and what's tracked
 
-| | Claude Code | Codex and Trae CLI | OpenCode | Kilo | Antigravity | MiniMax Code |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Input, output tokens and cost | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Cache reads | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Cache writes | ✅ | ➖ | ✅ | ✅ | Not reported | ✅ |
-| Reasoning tokens | ➖ | ✅ | ✅ | ✅ | ➖ | ✅ |
-| Reasoning effort | ✅ | ✅ | ✅ | ✅ | ✅ (model suffix) | ➖ |
-| Latency and time to first token | ✅ | ✅ | ✅ | ✅ | Hook-measured latency for tool-calling steps; TTFT not reported | ➖ |
-| Sessions and projects | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Tool calls and duration | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Failed requests | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ |
-| Real-time updates | ✅ | ✅ | ✅ | ✅ | After each turn | During the turn (best-effort), rest after each turn |
-| **🔒 Prompts, responses, transcripts, code** | | | **Not stored by tokenage** | | | |
+| | Claude Code | Codex and Trae CLI | OpenCode | Kilo | Antigravity | MiniMax Code | DeepSeek Harness |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| Input, output tokens and cost | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Cache reads | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Cache writes | ✅ | ➖ | ✅ | ✅ | Not reported | ✅ | When reported |
+| Reasoning tokens | ➖ | ✅ | ✅ | ✅ | ➖ | ✅ | ➖ |
+| Reasoning effort | ✅ | ✅ | ✅ | ✅ | ✅ (model suffix) | ➖ | ✅ |
+| Latency and time to first token | ✅ | ✅ | ✅ | ✅ | Hook-measured latency for tool-calling steps; TTFT not reported | ➖ | ✅ |
+| Sessions and projects | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Tool calls and duration | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Failed requests | ➖ | ➖ | ✅ | ✅ | ➖ | ➖ | HTTP 4xx/5xx only (aborts and missing status excluded) |
+| Real-time updates | ✅ | ✅ | ✅ | ✅ | After each turn | During the turn (best-effort), rest after each turn | After each step |
+| **🔒 Prompts, responses, transcripts, code** | | | **Not stored by tokenage** | | | | |
 
-<sub>➖ The agent doesn't report it. Captured through each agent's built-in OpenTelemetry export (Claude Code, Codex, Trae CLI) or the tokenage plugin (OpenCode, Kilo, Antigravity, MiniMax Code); `tokenage login` sets it up.</sub>
+<sub>➖ The agent doesn't report it. Captured through each agent's built-in OpenTelemetry export (Claude Code, Codex, Trae CLI) or the tokenage plugin (OpenCode, Kilo, Antigravity, MiniMax Code, DeepSeek Harness); `tokenage login` sets it up.</sub>
+
+<sub>DeepSeek Harness (`dsh`) loads the plugin from `$DSH_HOME/cordis.patch.yml` (defaults to `~/.dsh/cordis.patch.yml`). Output includes reasoning tokens. Auxiliary calls such as title generation are excluded. The plugin queues usage metadata locally and leaves dsh’s own session-log upload settings for DeepSeek unchanged.</sub>
 
 <sub>🔒 Claude Code, Codex and Trae CLI can include content such as tool arguments and results in OTLP logs. The local relay strips content on your machine. For direct exports, the server strips it on arrival and never stores it. Agents may export directly if the relay was off during setup, the client service is stopped, or you use an older client. Codex and Trae CLI may also export directly behind an HTTP proxy.</sub>
 
-<sub>🌐 Each request also carries its provider and, when you point an agent at a public custom API endpoint and host reporting is on, that endpoint's host (for example `openrouter.ai`), so the dashboard can tell gateways apart. Never its path, keys or credentials, and never an IP address or a local or private name as a host, nor an IP address or private-suffix name as a declared provider name — those show as `local`. `report_base_url: false` in `~/.tokenage/client.yaml` sends no host at all; it controls only the host, never a provider name you declared in OpenCode, Codex or Trae CLI. The change reaches every agent's new sessions; a Claude Code, Codex, Trae CLI, OpenCode or Kilo session that is already running keeps its setting until it is restarted.</sub>
+<sub>🌐 Each request also carries its provider and, when you point an agent at a public custom API endpoint and host reporting is on, that endpoint's host (for example `openrouter.ai`), so the dashboard can tell gateways apart. DeepSeek Harness (`dsh`) never reports the endpoint host. Never its path, keys or credentials, and never an IP address or a local or private name as a host, nor an IP address or private-suffix name as a declared provider name — those show as `local`. `report_base_url: false` in `~/.tokenage/client.yaml` sends no host at all; it controls only the host, never a provider name you declared in OpenCode, Codex or Trae CLI. The change reaches every agent's new sessions; a Claude Code, Codex, Trae CLI, OpenCode or Kilo session that is already running keeps its setting until it is restarted.</sub>
 
 ## How it works
 

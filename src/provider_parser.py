@@ -42,6 +42,7 @@ AGENT_DEFAULTS: dict[str, str] = {
     "codex": "openai",
     "traex": "traex",
     "opencode": "unknown",
+    "dsh": "deepseek",
     "kilo": "unknown",
     "agy": "google",
     "mcode": "minimax",

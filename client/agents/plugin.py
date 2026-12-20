@@ -216,6 +216,38 @@ def _configure(
     project_root = Path(project_root).expanduser().resolve()
     load_json(config_path, label)  # refuse a bad config before building
     plugin_dir = project_root / "plugins" / name
+    result = ensure_build(label, plugin_dir)
+    if result != DONE:
+        return result
+    dist_dir = plugin_dir / "dist"
+
+    # Builds can take minutes; merge into the latest user settings, not the
+    # snapshot used to validate the file before npm ran.
+    config = load_json(config_path, label)
+    plugins = config.get("plugin")
+    if not isinstance(plugins, list):
+        plugins = []
+
+    plugin_options: dict[str, Any] = {"endpoint": endpoint}
+    if token:
+        plugin_options["token"] = token
+    _set_report_option(plugin_options)
+
+    # The agent loads every configured plugin. Keep one tracker build so stale
+    # worktree entries cannot emit duplicate or unauthenticated telemetry.
+    plugins = [entry for entry in plugins if not _is_tracker_entry(entry, name)]
+    # OpenCode 2 only loads a directory (it rejects a file path); OpenCode 1
+    # accepts either. A directory is therefore the form both can share.
+    entry_path = dist_dir if register_directory else dist_dir / "index.js"
+    plugins.append([str(entry_path), plugin_options])
+
+    config["plugin"] = plugins
+    save_json(config_path, config)
+    _info(f"tokenage plugin registered in {config_path}")
+    return DONE
+
+
+def ensure_build(label: str, plugin_dir: Path) -> int:
     dist_dir = plugin_dir / "dist"
 
     if not (dist_dir / "index.js").exists():
@@ -245,27 +277,4 @@ def _configure(
     else:
         _info("Plugin already built")
 
-    # Builds can take minutes; merge into the latest user settings, not the
-    # snapshot used to validate the file before npm ran.
-    config = load_json(config_path, label)
-    plugins = config.get("plugin")
-    if not isinstance(plugins, list):
-        plugins = []
-
-    plugin_options: dict[str, Any] = {"endpoint": endpoint}
-    if token:
-        plugin_options["token"] = token
-    _set_report_option(plugin_options)
-
-    # The agent loads every configured plugin. Keep one tracker build so stale
-    # worktree entries cannot emit duplicate or unauthenticated telemetry.
-    plugins = [entry for entry in plugins if not _is_tracker_entry(entry, name)]
-    # OpenCode 2 only loads a directory (it rejects a file path); OpenCode 1
-    # accepts either. A directory is therefore the form both can share.
-    entry_path = dist_dir if register_directory else dist_dir / "index.js"
-    plugins.append([str(entry_path), plugin_options])
-
-    config["plugin"] = plugins
-    save_json(config_path, config)
-    _info(f"tokenage plugin registered in {config_path}")
     return DONE

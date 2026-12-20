@@ -273,3 +273,91 @@ console.log("false\\n/tmp/" + "😀".repeat(101) + "/.git\\n/tmp/top")
     else process.env.GIT_CEILING_DIRECTORIES = oldGit
   }
 })
+
+test("same credentials report once in each configured home and reclaim foreign files", async () => {
+  for (const name of ["first", "second"]) {
+    const root = join(home, name)
+    const spool = join(root, "spool")
+    await mkdir(spool, { recursive: true })
+    await writeFile(join(root, "credentials.json"), await readFile(join(home, "credentials.json")))
+    if (name === "second") {
+      await Promise.all(Array.from({ length: 1000 }, (_, i) => writeFile(join(spool, `${i}.foreign.json`), "")))
+    }
+    for (let i = 0; i < 2; i++) assert.equal(await reportProject("dsh", "moved", directory, root, { retryAfterLogin: true }), true)
+    const files = await readdir(spool)
+    assert.equal(files.length, name === "first" ? 1 : 1000)
+    assert.equal(files.filter(file => !file.endsWith(".foreign.json")).length, 1)
+  }
+})
+
+test("project destination is reused until credentials change", async () => {
+  const { projectDestination } = await import("../../opencode/dist/shared/src/spool.js")
+  const root = join(home, "cached")
+  await mkdir(root)
+  const credentials = join(root, "credentials.json")
+  await writeFile(credentials, await readFile(join(home, "credentials.json")))
+  const first = await projectDestination(root)
+  assert.ok(first)
+  assert.equal(await projectDestination(root), first)
+  await writeFile(credentials + ".new", JSON.stringify({ server_url: "https://collector.example", ingest_token: "next" }))
+  await rename(credentials + ".new", credentials)
+  assert.notEqual((await projectDestination(root)).binding, first.binding)
+})
+
+test("project reports avoid synchronous credential I/O", async t => {
+  const { default: fs } = await import("node:fs")
+  const { syncBuiltinESMExports } = await import("node:module")
+  const stat = t.mock.method(fs, "statSync")
+  const read = t.mock.method(fs, "readFileSync")
+  syncBuiltinESMExports()
+  try {
+    for (const agent of ["opencode", "kilo"]) {
+      assert.equal(await reportProject(agent, "async-lookup", directory), true)
+    }
+    for (const method of [stat, read]) {
+      assert.equal(method.mock.calls.some(call => call.arguments[0] === join(home, "credentials.json")), false)
+    }
+  } finally {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+  }
+})
+
+test("a stale writer cannot evict the new login's project reports", async () => {
+  const { projectDestination, publishProject } = await import("../../opencode/dist/shared/src/spool.js")
+  const root = join(home, "switched")
+  await mkdir(root)
+  const credentials = join(root, "credentials.json")
+  await writeFile(credentials, await readFile(join(home, "credentials.json")))
+  const stale = await projectDestination(root)
+  await writeFile(credentials, JSON.stringify({ server_url: "https://collector.example", ingest_token: "new" }))
+  const current = await projectDestination(root)
+  await mkdir(current.directory)
+  const names = Array.from({ length: 1000 }, (_, i) => `${i}.${current.binding}.json`)
+  await Promise.all(names.map(name => writeFile(join(current.directory, name), "")))
+  assert.equal(await publishProject(stale, "{}"), false)
+  assert.deepEqual((await readdir(current.directory)).sort(), names.sort())
+})
+
+test("OpenCode and Kilo never repeat successful project reports after login changes", async () => {
+  const root = join(home, "successor")
+  await mkdir(root)
+  for (const ingest_token of ["first", "second"]) {
+    await writeFile(join(root, "credentials.json"), JSON.stringify({ server_url: "https://collector.example", ingest_token }))
+    for (const agent of ["opencode", "kilo"]) {
+      assert.equal(await reportProject(agent, "successor", directory, root), true)
+    }
+  }
+  assert.equal((await readdir(join(root, "spool"))).length, 2)
+})
+
+test("a signed-out OpenCode burst leaves a retry for sign-in", async () => {
+  const root = join(home, "burst")
+  await mkdir(root)
+  const report = () => reportProject("opencode", "burst", directory, root)
+  assert.deepEqual(await Promise.all([report(), report(), report()]), [false, false, false])
+  await writeFile(join(root, "credentials.json"), await readFile(join(home, "credentials.json")))
+  assert.equal(await report(), true)
+  assert.equal(await report(), true)
+  assert.equal((await readdir(join(root, "spool"))).length, 1)
+})

@@ -36,17 +36,31 @@ keys. When no database path is configured, SQLite uses `/data/usage.db`.
 ### Automatic client updates
 
 By default, deploying the server leaves clients on their installed versions.
-To push a release, set `client.recommended_version` in `config.yaml` to a
-`MAJOR.MINOR.PATCH` string with an available `client-vMAJOR.MINOR.PATCH` tag.
-Use the same `client.*` settings on every server node. Clients never downgrade
-automatically. Selecting an older tag prompts users to run
-`tokenage update --version X.Y.Z` on each device. If that release predates
-automatic updates, users must upgrade manually to receive future pushes.
-Update failures are visible locally in `tokenage status` and the client log.
-Set `client.min_version` independently to warn users below that version,
-including those who have disabled automatic updates. Restart every node after
-changes. The environment overrides are `TOKENAGE_CLIENT__RECOMMENDED_VERSION`
-and `TOKENAGE_CLIENT__MIN_VERSION`.
+Run `tokenage server client-version` on any node to see the current settings.
+In Docker, use the equivalent commands below. Choose a published
+`client-vMAJOR.MINOR.PATCH` tag and pass just the version number.
+
+```sh
+docker compose exec tokenage python -m src.cli client-version
+docker compose exec tokenage python -m src.cli client-version set 0.2.5 --min 0.2.0
+```
+
+Each node caches the settings for up to a minute and refreshes them on the
+next client report. Clients typically see changes within about two minutes
+without a restart. If a node cannot read the database for five minutes, it
+stops advertising a recommendation.
+
+The optional minimum warns users below that version even if they disabled
+automatic updates.
+It cannot exceed the recommendation. Omitting `--min` clears the warning.
+
+To stop the rollout, remove both settings with
+`docker compose exec tokenage python -m src.cli client-version clear` or set
+an older recommendation. Neither action automatically downgrades clients.
+Selecting an older tag prompts users to run `tokenage update --version X.Y.Z`
+on each device. If that release predates automatic updates, users must upgrade
+manually to receive future pushes. Update failures are visible locally in
+`tokenage status` and the client log.
 
 ### Database and scaling
 

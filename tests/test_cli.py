@@ -87,6 +87,42 @@ def test_run_token_command_prints_the_token_once(cli_module, isolated_home, caps
     assert resolve_token(token) is not None
 
 
+def test_client_version_command(cli_module, isolated_home, capsys):
+    def run(*args, code=0):
+        assert cli_module.main(["client-version", *args]) == code
+        output = capsys.readouterr()
+        return output.err if code else output.out
+
+    empty = "recommended: unset, min: unset\n"
+    assert run() == empty
+    run("set", "1.2.10", "--min", "1.2.3")
+    current = "recommended: 1.2.10, min: 1.2.3\n"
+    assert run() == current
+    assert "MAJOR.MINOR.PATCH" in run("set", "bad", code=2)
+    assert "MAJOR.MINOR.PATCH" in run("set", "2.0.0", "--min", "bad", code=2)
+    assert "exceeds" in run("set", "1.2.3", "--min", "1.2.10", code=2)
+    assert run() == current
+    run("set", "2.0.0")
+    assert run() == "recommended: 2.0.0, min: unset\n"
+    run("clear")
+    assert run() == empty
+
+
+def test_client_version_writes_skip_readback(
+    cli_module, isolated_home, monkeypatch, capsys
+):
+    from src import client_versions
+
+    def unexpected_read():
+        pytest.fail("unexpected read after commit")
+
+    monkeypatch.setattr(client_versions, "read_versions", unexpected_read)
+    assert cli_module.main(["client-version", "set", "1.2.3", "--min", "1.0.0"]) == 0
+    assert capsys.readouterr().out == "recommended: 1.2.3, min: 1.0.0\n"
+    assert cli_module.main(["client-version", "clear"]) == 0
+    assert capsys.readouterr().out == "recommended: unset, min: unset\n"
+
+
 def test_main_without_a_command_prints_usage(cli_module, isolated_home, capsys):
     assert cli_module.main([]) == 2
     assert (
@@ -190,7 +226,10 @@ def test_tokenage_server_routes_bootstrap_to_the_script(tmp_path):
 
     assert 'exec bash "${root}/src/scripts/${name}.sh" "$@"' in content
     assert 'bootstrap) shift; run_server_script bootstrap "$@"' in content
-    assert "start|update|token|login-link) shift; run_server_python" in content
+    assert (
+        "start|update|token|client-version|login-link) shift; run_server_python"
+        in content
+    )
 
     result = _run_launcher(tmp_path, "server")
     assert result.returncode == 2
@@ -621,4 +660,53 @@ def test_token_revoke_invalidates_a_pending_login_link(
             f"/auth/local/login?code={fresh}", follow_redirects=False
         ).status_code
         == 302
+    )
+
+
+def test_invalid_client_version_skips_init_db(cli_module, isolated_home, monkeypatch):
+    import src.database
+
+    monkeypatch.setattr(src.database, "init_db", lambda: pytest.fail("unexpected init"))
+    assert cli_module.main(["client-version", "set", "bad"]) == 2
+
+
+def test_client_version_concurrent_write(
+    cli_module, isolated_home, monkeypatch, capsys
+):
+    from sqlalchemy.exc import IntegrityError
+
+    from src import client_versions
+
+    def conflict(*args):
+        raise IntegrityError("private", {}, Exception())
+
+    monkeypatch.setattr(client_versions, "write_versions", conflict)
+    assert cli_module.main(["client-version", "set", "1.2.3"]) == 1
+    error = capsys.readouterr().err
+    assert "changed concurrently, run again" in error
+    assert "private" not in error
+
+
+@pytest.mark.parametrize(
+    "args,operation",
+    [
+        ([], "read_versions"),
+        (["set", "1.2.3"], "write_versions"),
+        (["clear"], "write_versions"),
+    ],
+)
+def test_client_version_database_error(
+    cli_module, isolated_home, monkeypatch, capsys, args, operation
+):
+    from sqlalchemy.exc import OperationalError
+
+    from src import client_versions
+
+    def fail(*args):
+        raise OperationalError("private", {}, Exception("secret"))
+
+    monkeypatch.setattr(client_versions, operation, fail)
+    assert cli_module.main(["client-version", *args]) == 1
+    assert (
+        capsys.readouterr().err == "Client version database error (OperationalError).\n"
     )

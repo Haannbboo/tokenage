@@ -43,7 +43,7 @@ commands:
                             (start, stop, restart, status, run)
   server <command>          manage the server, if installed
                             (bootstrap, start, stop, restart, status, update,
-                            token, login-link)
+                            token, client-version, login-link)
 
 run `tokenage <command> --help` for a command's options
 """

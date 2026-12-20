@@ -171,6 +171,8 @@ Manage the server component.
   status                 show server state and ports
   update [--check|--dry-run]
                          update the server, then bootstrap and restart
+  client-version [set X.Y.Z [--min A.B.C] | clear]
+                         show or change pushed client versions
   token create ...       mint an operator token
   login-link             print a one-time browser sign-in link (local auth)
 EOF
@@ -208,7 +210,7 @@ run_server() {
       fi
       run_server_python "$sub"
       ;;
-    start|update|token|login-link) shift; run_server_python "$sub" "$@" ;;
+    start|update|token|client-version|login-link) shift; run_server_python "$sub" "$@" ;;
     *)
       printf 'tokenage: unknown server command: %s\n' "$sub" >&2
       return 2

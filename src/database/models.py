@@ -27,6 +27,13 @@ class Base(DeclarativeBase):
 metadata = Base.metadata
 
 
+class ServerSetting(Base):
+    __tablename__ = "server_settings"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+
+
 class User(Base):
     __tablename__ = "users"
 

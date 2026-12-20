@@ -284,7 +284,9 @@ def _remove(path: Path) -> int:
         if not remaining.strip() and not path.is_symlink():
             path.unlink()
         else:
-            if yaml.compose(remaining, Loader=yaml.SafeLoader) is None:
+            if not isinstance(
+                yaml.compose(remaining, Loader=yaml.SafeLoader), yaml.SequenceNode
+            ):
                 if remaining and not remaining.endswith("\n"):
                     remaining += "\n"
                 remaining += "[]\n"

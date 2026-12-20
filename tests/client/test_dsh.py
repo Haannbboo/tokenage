@@ -314,7 +314,18 @@ def test_unicode_line_separators_in_paths(patch, tmp_path, monkeypatch):
     assert not patch.exists()
 
 
-@pytest.mark.parametrize("initial", ["", "[]", "[]\n", "# notes", "# notes\n[]\n"])
+@pytest.mark.parametrize(
+    "initial",
+    [
+        "",
+        "[]",
+        "[]\n",
+        "# notes",
+        "# notes\n[]\n",
+        "---\n[]\n",
+        "---\n# notes\n[]\n",
+    ],
+)
 def test_empty_patch_round_trip(patch, tmp_path, initial):
     build(tmp_path)
     patch.write_text(initial)
@@ -325,7 +336,18 @@ def test_empty_patch_round_trip(patch, tmp_path, initial):
         if initial.startswith("#"):
             assert patch.read_text().startswith("# notes\n")
         if patch.exists():
-            assert yaml.safe_load(patch.read_text()) == []
+            node = yaml.compose(patch.read_text(), Loader=yaml.SafeLoader)
+            assert isinstance(node, yaml.SequenceNode)
+            assert not node.value
+
+
+def test_document_marker_preserves_user_row(patch, tmp_path):
+    user = "- id: other\n"
+    build(tmp_path)
+    patch.write_text("---\n" + user)
+    assert dsh.configure(tmp_path, "") == DONE
+    assert dsh.disable(tmp_path, None) == DONE
+    assert patch.read_text() == "---\n" + user
 
 
 @pytest.mark.parametrize("markers", [True, False])

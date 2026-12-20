@@ -31,6 +31,7 @@ def test_configure_move_undo(patch, tmp_path):
     patch.write_text(user)
     build(tmp_path)
     assert "dsh" in setup.installed_agents()
+    assert setup.plugin_configs()["dsh"] == patch
     for _ in range(2):
         assert dsh.configure(tmp_path, "private", "secret") == DONE
     assert setup.read_agent_states("private")["dsh"]["status"] == "ready"

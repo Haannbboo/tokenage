@@ -83,10 +83,12 @@ def agent_targets() -> dict[str, str]:
 
 
 def plugin_configs() -> dict[str, Path]:
+    """Files install.sh checks before pruning a referenced plugin build."""
     home = Path.home()
     return {
         "opencode": home / ".config" / "opencode" / "opencode.json",
         "kilo": home / ".config" / "kilo" / "opencode.json",
+        "dsh": dsh.config_path(),
     }
 
 
@@ -340,8 +342,9 @@ def read_agent_states(expected_endpoint: str | None) -> dict[str, dict[str, Any]
         )
         for name, (configured, endpoint) in native.items()
     }
-    for name, path in plugin_configs().items():
-        endpoint = _plugin_endpoint(_read_json(path), PLUGIN_SUFFIX[name])
+    configs = plugin_configs()
+    for name, suffixes in PLUGIN_SUFFIX.items():
+        endpoint = _plugin_endpoint(_read_json(configs[name]), suffixes)
         states[name] = _health(endpoint is not None, endpoint, expected_endpoint)
     # The plugin holds no endpoint: its hooks spool for whichever collector the
     # client is signed in to, so an enabled plugin is wired for this one.

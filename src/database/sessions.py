@@ -26,7 +26,6 @@ from sqlalchemy import (
     literal_column,
     or_,
     select,
-    text,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -369,70 +368,6 @@ def upsert_session_from_tool_call(tool_call: ToolCall, *, session: Session) -> N
     existing.tool_calls_json = json.dumps(tools)
     existing.updated_at = datetime.now(UTC).isoformat()
     session.flush()
-
-
-def rebuild_sessions_from_usage(db_path: str | None = None) -> int:
-    """Clear and rebuild sessions table from usage rows. Returns count of sessions."""
-    engine = get_engine(db_path)
-
-    with engine.begin() as conn:
-        names = {
-            (row.session_id, row.user_id): row.project_name
-            for row in conn.execute(
-                select(
-                    SessionRecord.session_id,
-                    SessionRecord.user_id,
-                    SessionRecord.project_name,
-                )
-            )
-        }
-        conn.execute(text("DELETE FROM sessions"))
-
-    with Session(engine) as session:
-        rows = (
-            session.execute(
-                select(Usage)
-                .where(Usage.session_id.isnot(None), Usage.session_id != "")
-                .order_by(Usage.session_id, Usage.ts)
-            )
-            .scalars()
-            .all()
-        )
-        tool_call_rows = session.execute(
-            select(ToolCall.session_id, ToolCall.tool_name).where(
-                ToolCall.session_id.isnot(None), ToolCall.session_id != ""
-            )
-        ).all()
-
-    grouped: dict[str, list[Usage]] = {}
-    for row in rows:
-        grouped.setdefault(row.session_id, []).append(row)  # type: ignore[arg-type]
-
-    # Recompute tool_calls_json from the tool_calls table (not from Usage) so
-    # calls recorded before their session existed aren't lost on rebuild.
-    tool_calls_by_session: dict[str, dict[str, int]] = {}
-    for session_id, tool_name in tool_call_rows:
-        if session_id is None:
-            continue
-        counts = tool_calls_by_session.setdefault(session_id, {})
-        counts[tool_name] = counts.get(tool_name, 0) + 1
-
-    now = datetime.now(UTC).isoformat()
-    count = 0
-
-    with Session(engine) as session:
-        for sid, usages in grouped.items():
-            kwargs = _session_record_kwargs(sid, usages, now=now)
-            kwargs["project_name"] = names.get((sid, usages[0].user_id))
-            tool_counts = tool_calls_by_session.get(sid)
-            if tool_counts:
-                kwargs["tool_calls_json"] = json.dumps(tool_counts)
-            session.add(SessionRecord(**kwargs))
-            count += 1
-
-        session.commit()
-
-    return count
 
 
 # Allowed sort columns for fetch_sessions (maps frontend names to SessionRecord columns)

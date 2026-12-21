@@ -712,11 +712,7 @@ def _parse_opencode_record(
     )
     tool_calls = fields.pop("_tool_info", [])
     message_id = _attr(attrs, "message.id")
-    if (
-        client_source == "dsh"
-        and isinstance(message_id, str)
-        and 0 < len(message_id) <= AGY_MAX_ID_LEN
-    ):
+    if isinstance(message_id, str) and 0 < len(message_id) <= AGY_MAX_ID_LEN:
         fields["idempotency_key"] = message_id
     usage = record_usage(**fields, device_id=device_id, session=session)
     if usage:

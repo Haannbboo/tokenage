@@ -6,6 +6,7 @@ resolution, Usage construction, and persistence.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
@@ -40,6 +41,9 @@ from .utils import (
 )
 
 log = logging.getLogger(__name__)
+
+# Preserve UUIDs written before keys were scoped by client source.
+_UNSCOPED_IDEMPOTENCY_SOURCES = frozenset({"agy", "dsh", "mcode"})
 
 
 def record_usage(
@@ -84,10 +88,10 @@ def record_usage(
     the claude ``api_request`` path sets it; a replay must never re-attach
     buffered tools to an older row.
 
-    *idempotency_key* makes the usage row's primary key deterministic for a
-    producer that has a stable per-event identity (agy's ``message.id``), so a
-    replay is deduplicated exactly and distinct events with identical token
-    counts never collapse into one another.
+    *idempotency_key* identifies an event within a user, device, session and
+    client source. New rows use a deterministic UUID instead of same-path
+    shape matching. A cross-path merge keeps the proxy row's original ID
+    and does not persist the event key.
     """
     # Skip if successful and no token counts are available (None or zero).
     if status == 200 and not (
@@ -98,16 +102,16 @@ def record_usage(
     provider = normalize_provider_name(provider)
     model = normalize_model_name(model)
     usage_ts = ts if ts is not None else time.time_ns() // 1000
-    usage_id = (
-        str(
-            uuid.uuid5(
-                uuid.NAMESPACE_URL,
-                f"{user_id}\0{device_id}\0{session_id}\0{idempotency_key}",
+    usage_id = None
+    if idempotency_key is not None:
+        if client_source in _UNSCOPED_IDEMPOTENCY_SOURCES:
+            name = f"{user_id}\0{device_id}\0{session_id}\0{idempotency_key}"
+        else:
+            # JSON escapes NULs and distinguishes a missing session from "None".
+            name = json.dumps(
+                [user_id, device_id, session_id, client_source, idempotency_key]
             )
-        )
-        if idempotency_key is not None
-        else None
-    )
+        usage_id = str(uuid.uuid5(uuid.NAMESPACE_URL, name))
 
     # The proxy reports the provider's raw tool ids, which are unique only inside
     # one user's traffic: scope them like the OTLP path so a request seen by both
@@ -120,52 +124,49 @@ def record_usage(
     tool_calls = tuple(deduped_tools.items())
 
     if usage_id is not None:
-        # The key is the identity: a replay maps to the same row even when its
-        # fallback timestamp changed, and two distinct steps never share one.
-        if session.get(Usage, usage_id) is not None:
-            return None
-    else:
-        # Repeated OTLP events are dropped without follow-up work.
-        # Proxy and OTLP are independent collection paths for the same agent;
-        # either can land first, so check for a same-shaped row already recorded
-        # by the other path, enrich it, and return it instead of inserting a
-        # duplicate (the caller can still attach tool calls to its id).
-        match = merge_duplicate_usage(
-            client_source=client_source,
-            is_otlp=(endpoint == "otlp"),
-            model=model,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cached_tokens=cached_tokens,
-            total_tokens=total_tokens,
-            cache_creation_tokens=cache_creation_tokens,
-            reasoning_tokens=reasoning_tokens,
-            tool_tokens=tool_tokens,
-            latency_ms=latency_ms,
-            status=status,
-            ts=usage_ts,
-            session_id=session_id,
-            effort=effort,
-            user_id=user_id,
-            device_id=device_id,
-            session=session,
-        )
-        if match is not None:
-            duplicate, repeated = match
-            if repeated:
-                # The row is already recorded. Hand it back only to a caller that
-                # asked for it, so it can republish its correlation; nothing is
-                # inserted, and a redelivered event's own tool_calls stay unapplied.
-                return duplicate if return_on_repeat else None
-            if tool_calls:
-                # Same upsert as a fresh row: the proxy's ids may link an
-                # OTLP-written row that was left unlinked.
-                upsert_tool_calls(
-                    session,
-                    duplicate.id,
-                    _tool_call_rows(tool_calls, user_id, client_source, duplicate.ts),
-                )
-            return duplicate
+        existing = session.get(Usage, usage_id)
+        if existing is not None:
+            return existing if return_on_repeat else None
+
+    # A stable key replaces same-path shape matching, but a proxy row
+    # can still have arrived first without the message ID.
+    match = merge_duplicate_usage(
+        client_source=client_source,
+        same_path=usage_id is None,
+        is_otlp=(endpoint == "otlp"),
+        model=model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cached_tokens=cached_tokens,
+        total_tokens=total_tokens,
+        cache_creation_tokens=cache_creation_tokens,
+        reasoning_tokens=reasoning_tokens,
+        tool_tokens=tool_tokens,
+        latency_ms=latency_ms,
+        status=status,
+        ts=usage_ts,
+        session_id=session_id,
+        effort=effort,
+        user_id=user_id,
+        device_id=device_id,
+        session=session,
+    )
+    if match is not None:
+        duplicate, repeated = match
+        if repeated:
+            # The row is already recorded. Hand it back only to a caller that
+            # asked for it, so it can republish its correlation; nothing is
+            # inserted, and a redelivered event's own tool_calls stay unapplied.
+            return duplicate if return_on_repeat else None
+        if tool_calls:
+            # Same upsert as a fresh row: the proxy's ids may link an
+            # OTLP-written row that was left unlinked.
+            upsert_tool_calls(
+                session,
+                duplicate.id,
+                _tool_call_rows(tool_calls, user_id, client_source, duplicate.ts),
+            )
+        return duplicate
 
     # ponytail: one overrides query per recorded row; cache per user if it shows up.
     overrides = load_model_price_overrides(user_id=user_id, session=session)
@@ -225,8 +226,10 @@ def record_usage(
                     usage, tool_calls, user_id, client_source, usage_ts, session
                 )
         except IntegrityError:
-            # A concurrent replay of the same event won the primary-key insert.
-            return None
+            existing = session.get(Usage, usage_id)
+            if existing is None:
+                raise
+            return existing if return_on_repeat else None
     metrics.stage_usage(session, client_source)
     return usage
 

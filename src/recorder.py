@@ -102,6 +102,9 @@ def record_usage(
     model = normalize_model_name(model)
     usage_ts = ts if ts is not None else time.time_ns() // 1000
     usage_id = None
+    # A NUL in a legacy key can mimic the source separator.
+    if idempotency_key is not None and "\0" in idempotency_key:
+        idempotency_key = None
     if idempotency_key is not None:
         if client_source not in _UNSCOPED_IDEMPOTENCY_SOURCES:
             idempotency_key = f"{client_source}\0{idempotency_key}"

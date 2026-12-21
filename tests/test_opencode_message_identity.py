@@ -14,7 +14,9 @@ def source(request):
     return request.param
 
 
-def _deliver(source, mid="msg_a", offset=0, latency=300, *, error=False):
+def _deliver(
+    source, mid="msg_a", offset=0, latency=300, *, error=False, input_tokens=10
+):
     from src import otlp
 
     attrs = {
@@ -27,9 +29,9 @@ def _deliver(source, mid="msg_a", offset=0, latency=300, *, error=False):
         attrs["http.response.status_code"] = 429
     else:
         attrs.update(
-            input_token_count=10,
+            input_token_count=input_tokens,
             output_token_count=2,
-            total_token_count=12,
+            total_token_count=input_tokens + 2,
             cached_token_count=0,
             duration_ms=latency,
         )
@@ -148,3 +150,9 @@ def test_legacy_key_with_colon_does_not_alias_scoped_key(fresh_db):
     _deliver("opencode", "msg_a")
     _deliver("dsh", "opencode:msg_a")
     assert len({row.id for row in _rows(fresh_db)}) == 2
+
+
+def test_legacy_key_with_nul_does_not_alias_scoped_key(fresh_db):
+    _deliver("dsh", "opencode\0msg_a", input_tokens=20)
+    _deliver("opencode", "msg_a")
+    assert len(_rows(fresh_db)) == 2

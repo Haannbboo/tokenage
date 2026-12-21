@@ -15,16 +15,24 @@ def source(request):
 
 
 def _deliver(
-    source, mid="msg_a", offset=0, latency=300, *, error=False, input_tokens=10
+    source,
+    mid="msg_a",
+    offset=0,
+    latency=300,
+    *,
+    error=False,
+    input_tokens=10,
+    session_id="ses_test",
 ):
     from src import otlp
 
     attrs = {
         "event.name": f"{source}.message_completed",
-        "session.id": "ses_test",
         "model": "test-model",
         "provider": "openai",
     }
+    if session_id is not None:
+        attrs["session.id"] = session_id
     if error:
         attrs["http.response.status_code"] = 429
     else:
@@ -154,5 +162,23 @@ def test_legacy_key_with_colon_does_not_alias_scoped_key(fresh_db):
 
 def test_legacy_key_with_nul_does_not_alias_scoped_key(fresh_db):
     _deliver("dsh", "opencode\0msg_a", input_tokens=20)
+    _deliver("dsh", "opencode\0msg_a", input_tokens=21)
     _deliver("opencode", "msg_a")
+    assert len(_rows(fresh_db)) == 2
+
+
+def test_missing_session_does_not_alias_literal_none(fresh_db):
+    _deliver("opencode", session_id=None)
+    _deliver("opencode", session_id="None")
+    assert len(_rows(fresh_db)) == 2
+
+
+def test_nul_in_session_does_not_alias_nul_in_message_id(fresh_db):
+    engine = fresh_db.database_module.get_engine(fresh_db.db_path)
+    if engine.dialect.name == "postgresql":
+        pytest.skip("PostgreSQL text columns cannot store NUL in a session ID")
+    _deliver("opencode", "msg_a", session_id="ses_test\0opencode")
+    _deliver("opencode", "opencode\0msg_a")
+    assert len(_rows(fresh_db)) == 2
+    _deliver("opencode", "opencode\0msg_a", input_tokens=20)
     assert len(_rows(fresh_db)) == 2

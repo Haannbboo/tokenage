@@ -6,6 +6,7 @@ resolution, Usage construction, and persistence.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
@@ -102,13 +103,14 @@ def record_usage(
     model = normalize_model_name(model)
     usage_ts = ts if ts is not None else time.time_ns() // 1000
     usage_id = None
-    # A NUL in a legacy key can mimic the source separator.
-    if idempotency_key is not None and "\0" in idempotency_key:
-        idempotency_key = None
     if idempotency_key is not None:
-        if client_source not in _UNSCOPED_IDEMPOTENCY_SOURCES:
-            idempotency_key = f"{client_source}\0{idempotency_key}"
-        name = f"{user_id}\0{device_id}\0{session_id}\0{idempotency_key}"
+        if client_source in _UNSCOPED_IDEMPOTENCY_SOURCES:
+            name = f"{user_id}\0{device_id}\0{session_id}\0{idempotency_key}"
+        else:
+            # JSON escapes NULs and distinguishes a missing session from "None".
+            name = json.dumps(
+                [user_id, device_id, session_id, client_source, idempotency_key]
+            )
         usage_id = str(uuid.uuid5(uuid.NAMESPACE_URL, name))
 
     # The proxy reports the provider's raw tool ids, which are unique only inside

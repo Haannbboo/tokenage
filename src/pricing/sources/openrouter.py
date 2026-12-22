@@ -13,7 +13,7 @@ import logging
 from typing import Any
 
 from ...utils import normalize_model_name
-from ..models import ModelCost, ModelTier, TimeRate
+from ..models import ModelCost, ModelTier, TimeRate, resolve_write_1h
 from .base import (
     REQUEST_TIMEOUT,
     SourceEntry,
@@ -114,9 +114,9 @@ def _parse_window(
             output=output_cost or 0.0,
             cache_read=cache_read or 0.0,
             cache_write=(cache_write if cache_write is not None else base_cache_write),
-            cache_write_1h=cache_write_1h
-            if cache_write_1h is not None
-            else base_cache_write_1h,
+            cache_write_1h=resolve_write_1h(
+                cache_write, cache_write_1h, base_cache_write_1h
+            ),
         ),
     )
 
@@ -149,15 +149,12 @@ def _build_token_tiers(
         amount = _per_million(value)
         return amount if amount is not None else base or 0.0
 
-    def opt_rate(value: Any, base: float | None) -> float | None:
-        amount = _per_million(value)
-        return amount if amount is not None else base
-
     # Pad with the base rates so the first tier falls out of the same loop.
     padded = [(0, {})] + steps
     tiers = []
     for index, (min_tokens, raw) in enumerate(padded):
         max_tokens = padded[index + 1][0] if index + 1 < len(padded) else None
+        write = _per_million(raw.get("input_cache_write"))
         tiers.append(
             ModelTier(
                 min_tokens=min_tokens,
@@ -165,9 +162,11 @@ def _build_token_tiers(
                 input=rate(raw.get("prompt"), base_input),
                 output=rate(raw.get("completion"), base_output),
                 cache_read=rate(raw.get("input_cache_read"), base_cache_read),
-                cache_write=opt_rate(raw.get("input_cache_write"), base_cache_write),
-                cache_write_1h=opt_rate(
-                    raw.get("input_cache_write_1h"), base_cache_write_1h
+                cache_write=write if write is not None else base_cache_write,
+                cache_write_1h=resolve_write_1h(
+                    write,
+                    _per_million(raw.get("input_cache_write_1h")),
+                    base_cache_write_1h,
                 ),
             )
         )

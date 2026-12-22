@@ -130,8 +130,10 @@ def record_usage(
             return existing if return_on_repeat else None
 
     if cache_creation_1h_tokens is not None:
-        cache_creation_1h_tokens = max(
-            0, min(cache_creation_1h_tokens, cache_creation_tokens or 0)
+        cache_creation_1h_tokens = (
+            None
+            if cache_creation_1h_tokens < 0
+            else min(cache_creation_1h_tokens, max(0, cache_creation_tokens or 0))
         )
 
     # A stable key replaces same-path shape matching, but a proxy row

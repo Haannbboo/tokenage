@@ -345,6 +345,7 @@ def build_pricing_detail(
         "output": effective.output,
         "cache_read": effective.cache_read,
         "cache_write": effective.cache_write,
+        "cache_write_1h": effective.cache_write_1h,
         "tier": None
         if tier is None
         else {"min_tokens": tier.min_tokens, "max_tokens": tier.max_tokens},
@@ -385,6 +386,5 @@ def enrich_rows(rows: list[dict], db_path: str | None = None) -> list[dict]:
             pricing = build_pricing_detail(cost, source, row, snapshot_id=snapshot_id)
             estimated = snapshot_id is None
         enriched = {**row, **split, "pricing": pricing, "cost_estimated": estimated}
-        enriched.pop("cache_creation_1h_tokens", None)
         result.append(enriched)
     return result

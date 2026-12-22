@@ -38,7 +38,7 @@ class UsageReport(BaseModel):
     completion_tokens: int | None = _Count
     cached_tokens: int | None = _Count
     cache_creation_tokens: int | None = _Count
-    cache_creation_1h_tokens: int | None = _Count
+    cache_creation_1h_tokens: int | None = None
     reasoning_tokens: int | None = _Count
     tool_tokens: int | None = _Count
     total_tokens: int | None = _Count
@@ -49,6 +49,11 @@ class UsageReport(BaseModel):
     base_url: str | None = Field(default=None, max_length=512)
     tool_calls: list[ToolCallReport] = Field(default_factory=list, max_length=1000)
     effort: str | None = None
+
+    @field_validator("cache_creation_1h_tokens")
+    @classmethod
+    def _hourly_count(cls, value: int | None) -> int | None:
+        return None if value is not None and value < 0 else value
 
     # An unknown level from an older or newer client is dropped, not rejected.
     _effort = field_validator("effort", mode="before")(normalize_effort)

@@ -25,6 +25,7 @@ from client.proxy.usage import (
     compute_prompt_length,
     extract_tool_calls,
     find_stream_usage,
+    merge_stream_usage,
     parse_client_source,
     request_effort,
 )
@@ -198,19 +199,7 @@ class ProxyApp:
                             payload = json.loads(line[5:].strip())
                             stream_usage = find_stream_usage(payload)
                             if stream_usage is not None:
-                                creation = raw_usage.get("cache_creation")
-                                raw_usage.update(stream_usage)
-                                if isinstance(creation, dict):
-                                    detail = stream_usage.get("cache_creation")
-                                    if isinstance(detail, dict):
-                                        creation.update(
-                                            {
-                                                k: v
-                                                for k, v in detail.items()
-                                                if v is not None
-                                            }
-                                        )
-                                    raw_usage["cache_creation"] = creation
+                                merge_stream_usage(raw_usage, stream_usage)
                             tool_accumulator.accumulate(payload)
                     except Exception:
                         continue

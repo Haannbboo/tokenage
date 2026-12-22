@@ -17,6 +17,7 @@ from .models import (
     ModelTier,
     build_segment_index,
     resolve_effective_cost,
+    resolve_write_1h,
 )
 
 MISS_TIMES: dict[tuple[str, str], float] = {}
@@ -157,9 +158,9 @@ def _tier_prices(cost: ModelCost, tokens: int) -> ModelCost:
         cache_write=tier.cache_write
         if tier.cache_write is not None
         else cost.cache_write,
-        cache_write_1h=tier.cache_write_1h
-        if tier.cache_write_1h is not None
-        else cost.cache_write_1h,
+        cache_write_1h=resolve_write_1h(
+            tier.cache_write, tier.cache_write_1h, cost.cache_write_1h
+        ),
     )
 
 

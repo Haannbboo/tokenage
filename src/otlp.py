@@ -575,6 +575,8 @@ def _extract_claude_fields(
     cache_read = _attr(attrs, "cache_read_tokens")
     cache_create = _attr(attrs, "cache_creation_tokens")
     cache_1h = _optional_int_attr(attrs, "cache_creation_1h_tokens")
+    if cache_1h is not None and cache_1h < 0:
+        cache_1h = None
     status = _optional_int_attr(attrs, "status_code")
     ttft_ms = _optional_int_attr(attrs, "ttft_ms")
     if ttft_ms is not None and ttft_ms <= 0:

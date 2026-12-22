@@ -9,6 +9,7 @@ import calendar
 import json
 import logging
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -610,15 +611,25 @@ def _reprice_usage_rows(
         key = (date, usage.model, source, serialize_rates(resolved.cost))
         if key not in snapshot_ids:
             try:
-                snapshot_ids[key] = ensure_price_snapshot(
-                    date=date,
-                    model=usage.model,
-                    source=source,
-                    cost=resolved.cost,
-                    db_path=db_path,
-                    session=snapshot_session,
-                )
-            except Exception:
+                with (
+                    snapshot_session.begin_nested()
+                    if snapshot_session is not None
+                    else nullcontext()
+                ):
+                    snapshot_ids[key] = ensure_price_snapshot(
+                        date=date,
+                        model=usage.model,
+                        source=source,
+                        cost=resolved.cost,
+                        db_path=db_path,
+                        session=snapshot_session,
+                    )
+            except Exception as exc:
+                # On a shared session the caller's transaction must be retried.
+                if snapshot_session is not None and isinstance(
+                    exc, TRANSIENT_DB_ERRORS
+                ):
+                    raise
                 snapshot_ids[key] = None
                 logger.warning(
                     "reprice: failed to record price snapshot for model=%s",

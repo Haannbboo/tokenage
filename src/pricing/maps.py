@@ -19,6 +19,7 @@ from .models import (
     ModelTier,
     ResolvedCost,
     build_segment_index,
+    resolve_write_1h,
 )
 from .sources.base import FetchedSource
 
@@ -26,10 +27,12 @@ logger = logging.getLogger(__name__)
 
 
 def _cache_write_1h(raw: dict, base: ModelCost | None) -> float | None:
-    if raw.get("cacheWrite1h") is not None:
-        return float(raw["cacheWrite1h"])
-    # A generic write override covers both lifetimes.
-    return base.cache_write_1h if base and raw.get("cacheWrite") is None else None
+    hourly = raw.get("cacheWrite1h")
+    return resolve_write_1h(
+        raw.get("cacheWrite"),
+        float(hourly) if hourly is not None else None,
+        base.cache_write_1h if base else None,
+    )
 
 
 def _parse_tiered_cost(cost: dict[str, Any], flat: ModelCost) -> tuple[ModelTier, ...]:
@@ -68,11 +71,7 @@ def _parse_tiered_cost(cost: dict[str, Any], flat: ModelCost) -> tuple[ModelTier
                         if tier_cache_read is None
                         else float(tier_cache_read)
                     ),
-                    cache_write_1h=float(tier_cache_write)
-                    if flat.cache_write_1h is not None
-                    and tier_cache_write is not None
-                    and raw.get("cacheWrite1h") is None
-                    else _cache_write_1h(raw, flat),
+                    cache_write_1h=_cache_write_1h(raw, flat),
                     cache_write=(
                         flat.cache_write
                         if tier_cache_write is None
@@ -144,8 +143,8 @@ def _parse_model_cost(
             tiers = tuple(
                 replace(t, cache_write=None, cache_write_1h=None) for t in tiers
             )
-        elif "cacheWrite1h" in cost:
-            tiers = tuple(replace(t, cache_write_1h=None) for t in tiers)
+        elif cost.get("cacheWrite1h") is not None:
+            tiers = tuple(replace(t, cache_write_1h=flat.cache_write_1h) for t in tiers)
     if effective_flat is not flat:
         flat = effective_flat
 

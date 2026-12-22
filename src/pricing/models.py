@@ -10,6 +10,13 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 
+def resolve_write_1h(
+    write: float | None, hourly: float | None, base_hourly: float | None
+) -> float | None:
+    """A local write price covers both lifetimes unless explicitly split."""
+    return hourly if hourly is not None or write is not None else base_hourly
+
+
 @dataclass(frozen=True)
 class ModelTier:
     """Pricing tier applied when token counts fall within [min_tokens, max_tokens).

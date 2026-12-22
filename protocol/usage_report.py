@@ -38,6 +38,7 @@ class UsageReport(BaseModel):
     completion_tokens: int | None = _Count
     cached_tokens: int | None = _Count
     cache_creation_tokens: int | None = _Count
+    cache_creation_1h_tokens: int | None = _Count
     reasoning_tokens: int | None = _Count
     tool_tokens: int | None = _Count
     total_tokens: int | None = _Count

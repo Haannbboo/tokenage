@@ -30,7 +30,12 @@ from sqlalchemy import (
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 
-from ..pricing.costs import calculate_costs, compute_input_split, resolve_pricing
+from ..pricing.costs import (
+    ResolvedPricing,
+    calculate_costs,
+    compute_input_split,
+    resolve_pricing,
+)
 from ..shared_state import StoreUnavailable
 from ..utils import (
     micros_to_secs,
@@ -43,7 +48,7 @@ from .aggregates import rollup_sum
 from .engine import get_engine
 from .errors import TRANSIENT_DB_ERRORS
 from .model_prices import load_model_price_overrides
-from .models import BaseUrl, Device, ToolCall, Usage, UsageHourly
+from .models import BaseUrl, Device, PriceSnapshot, ToolCall, Usage, UsageHourly
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +137,7 @@ def merge_duplicate_usage(
     device_id: str,
     session: Session,
     effort: str | None = None,
+    cache_creation_1h_tokens: int | None = None,
     same_path: bool = True,
 ) -> tuple[Usage, bool] | None:
     """Find a same-shaped usage row and avoid inserting a duplicate.
@@ -149,16 +155,9 @@ def merge_duplicate_usage(
     vice versa) so a request captured by both never double-counts. The match
     includes the device: identical events from two machines never merge.
 
-    Only `session_id` and `effort` are merged onto the existing row. OTLP
-    is treated as authoritative for both (it carries the agent's real
-    session, which the proxy never has, and the effort the agent applied
-    rather than the one requested): an incoming OTLP call can
-    overwrite these fields, an incoming proxy call only fills them in if the
-    existing row doesn't already have them. Other fields (tokens, cost,
-    latency, status, provider, ...) are left untouched even on a match:
-    they're already folded into `usage_hourly`/`sessions` running sums the
-    moment the existing row was inserted, so changing them here would desync
-    those aggregates without a matching correction.
+    Merge session and effort metadata. If the second path supplies missing
+    cache lifetime detail, update cost and both rollups before attaching a
+    new session so it receives the corrected cost exactly once.
     """
     shape_filters = (
         Usage.user_id == user_id,
@@ -216,6 +215,14 @@ def merge_duplicate_usage(
     )
     if existing is None:
         return None
+
+    if (
+        existing.cache_creation_1h_tokens is None
+        and cache_creation_1h_tokens is not None
+    ):
+        existing.cache_creation_1h_tokens = cache_creation_1h_tokens
+        if cache_creation_1h_tokens:
+            _reprice_cache_merge(session, existing)
 
     # Effort is not in any rollup, so it is safe to set on a merge.
     # Proxy effort reflects the request sent and wins whenever present.
@@ -518,6 +525,53 @@ _REPRICE_CHUNK = 500
 _COST_SCALE = Decimal("0.00000001")
 
 
+def _reprice_cache_merge(session: Session, usage: Usage) -> None:
+    """Keep the original rates, including any user override, on a late split."""
+    from ..pricing.snapshots import parse_rates
+
+    snapshot = (
+        session.get(PriceSnapshot, usage.price_snapshot_id)
+        if usage.price_snapshot_id is not None
+        else None
+    )
+    if snapshot is None:
+        _reprice_usage_rows(
+            session,
+            [usage],
+            model_costs=None,
+            model_cost_sources=None,
+            overrides=load_model_price_overrides(
+                user_id=usage.user_id, session=session
+            ),
+            db_path=None,
+            snapshot_session=session,
+        )
+        return
+    cost = parse_rates(snapshot.rates_json)
+    if cost.cache_write_1h is not None or any(
+        t.cache_write_1h is not None for t in cost.tiers
+    ):
+        resolved = ResolvedPricing(match=None, cost=cost, source=snapshot.source)
+        _apply_cost_changes(session, [_priced_row(usage, resolved)])
+
+
+def _priced_row(usage: Usage, resolved: ResolvedPricing) -> _RowReprice:
+    old_costs = {
+        "input_cost_usd": Decimal(str(usage.input_cost_usd)),
+        "output_cost_usd": Decimal(str(usage.output_cost_usd)),
+        "total_cost_usd": Decimal(str(usage.total_cost_usd)),
+    }
+    new_costs = calculate_costs(
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        cached_tokens=usage.cached_tokens,
+        cache_creation_tokens=usage.cache_creation_tokens,
+        cache_creation_1h_tokens=usage.cache_creation_1h_tokens,
+        model_cost=resolved.cost,
+    )
+    return _RowReprice(usage, resolved, old_costs, new_costs)
+
+
 def _reprice_usage_rows(
     session: Session,
     usages: Sequence[Usage],
@@ -535,12 +589,6 @@ def _reprice_usage_rows(
     Returns one entry per row.
     """
     from ..pricing.snapshots import ensure_price_snapshot, serialize_rates
-    from .sessions import (
-        _add_usage_to_cost_maps,
-        _load_cost_map,
-        _primary_by_cost,
-        get_session_record,
-    )
 
     # Bind snapshots before rollup writes. SQLite bulk repricing holds a
     # write lock already, so its snapshot inserts must share the transaction.
@@ -553,18 +601,6 @@ def _reprice_usage_rows(
         if resolved.match is None:
             examined.append(_RowReprice(usage))
             continue
-        old_costs = {
-            "input_cost_usd": Decimal(str(usage.input_cost_usd)),
-            "output_cost_usd": Decimal(str(usage.output_cost_usd)),
-            "total_cost_usd": Decimal(str(usage.total_cost_usd)),
-        }
-        new_costs = calculate_costs(
-            prompt_tokens=usage.prompt_tokens,
-            completion_tokens=usage.completion_tokens,
-            cached_tokens=usage.cached_tokens,
-            cache_creation_tokens=usage.cache_creation_tokens,
-            model_cost=resolved.cost,
-        )
         # Rebind the row to the exact rates just used so the displayed split
         # matches the recalculated totals. Best-effort: a snapshot failure
         # clears the binding (reads then mark the row estimated) but the
@@ -589,7 +625,19 @@ def _reprice_usage_rows(
                     usage.model,
                 )
         usage.price_snapshot_id = snapshot_ids[key]
-        examined.append(_RowReprice(usage, resolved, old_costs, new_costs))
+        examined.append(_priced_row(usage, resolved))
+
+    _apply_cost_changes(session, examined)
+    return examined
+
+
+def _apply_cost_changes(session: Session, examined: list[_RowReprice]) -> None:
+    from .sessions import (
+        _add_usage_to_cost_maps,
+        _load_cost_map,
+        _primary_by_cost,
+        get_session_record,
+    )
 
     hourly: dict[tuple[Any, ...], tuple[Usage, int, dict[str, Decimal]]] = {}
     session_rows: dict[tuple[str, str], list[tuple[Usage, Decimal]]] = {}
@@ -688,7 +736,6 @@ def _reprice_usage_rows(
         session_row.primary_model = _primary_by_cost(models_costs)
         session_row.primary_provider = _primary_by_cost(providers_costs)
         session_row.updated_at = datetime.now(UTC).isoformat()
-    return examined
 
 
 def recalculate_usage_cost(
@@ -735,6 +782,7 @@ def recalculate_usage_cost(
             prompt_tokens=usage.prompt_tokens,
             cached_tokens=usage.cached_tokens,
             cache_creation_tokens=usage.cache_creation_tokens,
+            cache_creation_1h_tokens=usage.cache_creation_1h_tokens,
             cost=row.resolved.cost,
         )
         from ..pricing.snapshots import build_pricing_detail
@@ -1413,6 +1461,7 @@ def fetch_recent_usage(
             Usage.ttft_ms,
             Usage.tool_tokens,
             Usage.cache_creation_tokens,
+            Usage.cache_creation_1h_tokens,
             Usage.input_cost_usd,
             Usage.output_cost_usd,
             Usage.total_cost_usd,

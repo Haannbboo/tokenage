@@ -198,7 +198,19 @@ class ProxyApp:
                             payload = json.loads(line[5:].strip())
                             stream_usage = find_stream_usage(payload)
                             if stream_usage is not None:
+                                creation = raw_usage.get("cache_creation")
                                 raw_usage.update(stream_usage)
+                                if isinstance(creation, dict):
+                                    detail = stream_usage.get("cache_creation")
+                                    if isinstance(detail, dict):
+                                        creation.update(
+                                            {
+                                                k: v
+                                                for k, v in detail.items()
+                                                if v is not None
+                                            }
+                                        )
+                                    raw_usage["cache_creation"] = creation
                             tool_accumulator.accumulate(payload)
                     except Exception:
                         continue

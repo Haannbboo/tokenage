@@ -66,7 +66,7 @@ _PROVIDER_PREFIX_RE = re.compile(
 # (audio/image/character) never match.
 _ABOVE_THRESHOLD_RE = re.compile(
     r"^(input_cost_per_token|output_cost_per_token"
-    r"|cache_read_input_token_cost|cache_creation_input_token_cost)"
+    r"|cache_read_input_token_cost|cache_creation_input_token_cost(?:_above_1hr)?)"
     r"_above_(\d+)k_tokens$"
 )
 
@@ -96,6 +96,13 @@ def _is_chat_model(entry: dict[str, Any]) -> bool:
     """Check if a token-priced model entry we should track."""
     mode = entry.get("mode", "chat")
     return mode in ("chat", "text", "reasoning", "responses")
+
+
+_WRITE_1H = "cache_creation_input_token_cost_above_1hr"
+
+
+def _optional_rate(value: Any) -> float | None:
+    return None if value is None else round(float(value) * 1_000_000, 6)
 
 
 def _parse_tiered_pricing(entry: dict[str, Any]) -> tuple[ModelTier, ...] | None:
@@ -138,10 +145,9 @@ def _parse_tiered_pricing(entry: dict[str, Any]) -> tuple[ModelTier, ...] | None
                     input=round(float(tier_input or 0) * 1_000_000, 6),
                     output=round(float(tier_output or 0) * 1_000_000, 6),
                     cache_read=round(float(tier_cache or 0) * 1_000_000, 6),
-                    cache_write=(
-                        round(float(tier_cache_write) * 1_000_000, 6)
-                        if tier_cache_write is not None
-                        else None
+                    cache_write=_optional_rate(tier_cache_write),
+                    cache_write_1h=_optional_rate(
+                        raw.get(_WRITE_1H, entry.get(_WRITE_1H))
                     ),
                 )
             )
@@ -183,9 +189,6 @@ def _parse_above_threshold_tiers(
     def per_million(value: Any) -> float:
         return round(float(value or 0) * 1_000_000, 6)
 
-    def opt_million(value: Any) -> float | None:
-        return None if value is None else per_million(value)
-
     def tier_rate(base_field: str, low: float) -> float:
         found = above.get(base_field)
         return per_million(found[1]) if found is not None else low
@@ -196,20 +199,21 @@ def _parse_above_threshold_tiers(
         input=per_million(entry.get("input_cost_per_token")),
         output=per_million(entry.get("output_cost_per_token")),
         cache_read=per_million(entry.get("cache_read_input_token_cost")),
-        cache_write=opt_million(entry.get("cache_creation_input_token_cost")),
+        cache_write=_optional_rate(entry.get("cache_creation_input_token_cost")),
+        cache_write_1h=_optional_rate(entry.get(_WRITE_1H)),
     )
-    above_cache_write = above.get("cache_creation_input_token_cost")
+
+    def write_rate(field: str, base: float | None) -> float | None:
+        return per_million(above[field][1]) if field in above else base
+
     high = ModelTier(
         min_tokens=threshold,
         max_tokens=None,
         input=tier_rate("input_cost_per_token", low.input),
         output=tier_rate("output_cost_per_token", low.output),
         cache_read=tier_rate("cache_read_input_token_cost", low.cache_read),
-        cache_write=(
-            per_million(above_cache_write[1])
-            if above_cache_write is not None
-            else low.cache_write
-        ),
+        cache_write=write_rate("cache_creation_input_token_cost", low.cache_write),
+        cache_write_1h=write_rate(_WRITE_1H, low.cache_write_1h),
     )
     return (low, high)
 
@@ -249,15 +253,13 @@ def _parse_model_entry(
     input_per_million = round(float(input_cost or 0) * 1_000_000, 6)
     output_per_million = round(float(output_cost or 0) * 1_000_000, 6)
     cache_read_per_million = round(float(cache_read or 0) * 1_000_000, 6)
-    cache_write_per_million = (
-        round(float(cache_write) * 1_000_000, 6) if cache_write is not None else None
-    )
 
     cost = ModelCost(
         input=input_per_million,
         output=output_per_million,
         cache_read=cache_read_per_million,
-        cache_write=cache_write_per_million,
+        cache_write=_optional_rate(cache_write),
+        cache_write_1h=_optional_rate(entry.get(_WRITE_1H)),
         tiers=tuple(tiers) if tiers else (),
     )
 

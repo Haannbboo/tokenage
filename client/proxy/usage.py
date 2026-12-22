@@ -68,7 +68,7 @@ def extract_usage(usage: dict[str, Any]) -> dict[str, int]:
         or {}
     )
 
-    return {
+    result = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "reasoning_tokens": output_details.get("reasoning_tokens", 0),
@@ -76,6 +76,14 @@ def extract_usage(usage: dict[str, Any]) -> dict[str, int]:
         "cache_creation_tokens": cache_creation_tokens,
         "total_tokens": total_tokens,
     }
+    creation = usage.get("cache_creation")
+    if isinstance(creation, dict):
+        hourly = creation.get("ephemeral_1h_input_tokens")
+        if isinstance(hourly, int):
+            result["cache_creation_1h_tokens"] = max(
+                0, min(hourly, cache_creation_tokens)
+            )
+    return result
 
 
 def find_stream_usage(message: dict[str, Any]) -> dict[str, Any] | None:

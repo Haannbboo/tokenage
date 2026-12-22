@@ -23,6 +23,7 @@ class ModelTier:
     output: float
     cache_read: float
     cache_write: float | None = None
+    cache_write_1h: float | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class ModelCost:
     cache_write: float | None = None
     tiers: tuple[ModelTier, ...] = ()
     time_rates: tuple[TimeRate, ...] = ()
+    cache_write_1h: float | None = None
 
 
 @dataclass(frozen=True)
@@ -122,10 +124,4 @@ def resolve_effective_cost(cost: ModelCost, ts_micros: int) -> ModelCost:
 
     if matched is None:
         return replace(cost, time_rates=())
-    return ModelCost(
-        input=matched.cost.input,
-        output=matched.cost.output,
-        cache_read=matched.cost.cache_read,
-        cache_write=matched.cost.cache_write,
-        tiers=matched.cost.tiers,
-    )
+    return replace(matched.cost, time_rates=())

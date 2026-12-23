@@ -11,7 +11,7 @@ import re
 import threading
 from typing import Any
 
-from src.pricing.models import ModelCost, ModelTier
+from src.pricing.models import ModelCost, ModelTier, resolve_write_1h
 from src.utils import normalize_model_name
 
 from .base import (
@@ -62,11 +62,11 @@ _PROVIDER_PREFIX_RE = re.compile(
 )
 
 # Context-window rate steps: input_cost_per_token_above_200k_tokens, etc.
-# Anchored so suffixed variants (_priority/_flex/_1hr) and non-token fields
+# Anchored so suffixed variants (_priority/_flex) and non-token fields
 # (audio/image/character) never match.
 _ABOVE_THRESHOLD_RE = re.compile(
     r"^(input_cost_per_token|output_cost_per_token"
-    r"|cache_read_input_token_cost|cache_creation_input_token_cost)"
+    r"|cache_read_input_token_cost|cache_creation_input_token_cost(?:_above_1hr)?)"
     r"_above_(\d+)k_tokens$"
 )
 
@@ -98,6 +98,13 @@ def _is_chat_model(entry: dict[str, Any]) -> bool:
     return mode in ("chat", "text", "reasoning", "responses")
 
 
+_WRITE_1H = "cache_creation_input_token_cost_above_1hr"
+
+
+def _optional_rate(value: Any) -> float | None:
+    return None if value is None else round(float(value) * 1_000_000, 6)
+
+
 def _parse_tiered_pricing(entry: dict[str, Any]) -> tuple[ModelTier, ...] | None:
     """Parse litellm `tiered_pricing` into per-million ModelTier entries."""
     raw_tiers = entry.get("tiered_pricing")
@@ -120,15 +127,24 @@ def _parse_tiered_pricing(entry: dict[str, Any]) -> tuple[ModelTier, ...] | None
             tier_input = raw.get("input_cost_per_token")
             tier_output = raw.get("output_cost_per_token")
             tier_cache = raw.get("cache_read_input_token_cost")
-            tier_cache_write = raw.get("cache_creation_input_token_cost")
+            tier_cache_write = _optional_rate(
+                raw.get("cache_creation_input_token_cost")
+            )
             if tier_input is None:
                 tier_input = entry.get("input_cost_per_token")
             if tier_output is None:
                 tier_output = entry.get("output_cost_per_token")
             if tier_cache is None:
                 tier_cache = entry.get("cache_read_input_token_cost")
+            hourly = resolve_write_1h(
+                tier_cache_write,
+                _optional_rate(raw.get(_WRITE_1H)),
+                _optional_rate(entry.get(_WRITE_1H)),
+            )
             if tier_cache_write is None:
-                tier_cache_write = entry.get("cache_creation_input_token_cost")
+                tier_cache_write = _optional_rate(
+                    entry.get("cache_creation_input_token_cost")
+                )
             if tier_input is None and tier_output is None:
                 continue
             tiers.append(
@@ -138,11 +154,8 @@ def _parse_tiered_pricing(entry: dict[str, Any]) -> tuple[ModelTier, ...] | None
                     input=round(float(tier_input or 0) * 1_000_000, 6),
                     output=round(float(tier_output or 0) * 1_000_000, 6),
                     cache_read=round(float(tier_cache or 0) * 1_000_000, 6),
-                    cache_write=(
-                        round(float(tier_cache_write) * 1_000_000, 6)
-                        if tier_cache_write is not None
-                        else None
-                    ),
+                    cache_write=tier_cache_write,
+                    cache_write_1h=hourly,
                 )
             )
         except (TypeError, ValueError):
@@ -161,13 +174,18 @@ def _parse_above_threshold_tiers(
     another above it. Missing above-threshold fields fall back to base rates.
     """
     above: dict[str, tuple[int, Any]] = {}
+    hourly_steps: dict[int, Any] = {}
     for field, value in entry.items():
         match = _ABOVE_THRESHOLD_RE.match(field)
         if match and value is not None:
-            above[match.group(1)] = (int(match.group(2)) * 1000, value)
-    if not above:
-        return None
-    thresholds = {threshold for threshold, _ in above.values()}
+            name = match.group(1)
+            threshold = int(match.group(2)) * 1000
+            if name == _WRITE_1H:
+                hourly_steps[threshold] = value
+            else:
+                above[name] = (threshold, value)
+    # An unrelated hourly step must not displace the other context rates.
+    thresholds = {threshold for threshold, _ in above.values()} or set(hourly_steps)
     if len(thresholds) != 1:
         return None
     (threshold,) = thresholds
@@ -183,9 +201,6 @@ def _parse_above_threshold_tiers(
     def per_million(value: Any) -> float:
         return round(float(value or 0) * 1_000_000, 6)
 
-    def opt_million(value: Any) -> float | None:
-        return None if value is None else per_million(value)
-
     def tier_rate(base_field: str, low: float) -> float:
         found = above.get(base_field)
         return per_million(found[1]) if found is not None else low
@@ -196,20 +211,22 @@ def _parse_above_threshold_tiers(
         input=per_million(entry.get("input_cost_per_token")),
         output=per_million(entry.get("output_cost_per_token")),
         cache_read=per_million(entry.get("cache_read_input_token_cost")),
-        cache_write=opt_million(entry.get("cache_creation_input_token_cost")),
+        cache_write=_optional_rate(entry.get("cache_creation_input_token_cost")),
+        cache_write_1h=_optional_rate(entry.get(_WRITE_1H)),
     )
-    above_cache_write = above.get("cache_creation_input_token_cost")
+
+    write_step = above.get("cache_creation_input_token_cost")
+    write = per_million(write_step[1]) if write_step else None
+    hourly_rate = _optional_rate(hourly_steps.get(threshold))
+
     high = ModelTier(
         min_tokens=threshold,
         max_tokens=None,
         input=tier_rate("input_cost_per_token", low.input),
         output=tier_rate("output_cost_per_token", low.output),
         cache_read=tier_rate("cache_read_input_token_cost", low.cache_read),
-        cache_write=(
-            per_million(above_cache_write[1])
-            if above_cache_write is not None
-            else low.cache_write
-        ),
+        cache_write=write if write is not None else low.cache_write,
+        cache_write_1h=resolve_write_1h(write, hourly_rate, low.cache_write_1h),
     )
     return (low, high)
 
@@ -249,15 +266,13 @@ def _parse_model_entry(
     input_per_million = round(float(input_cost or 0) * 1_000_000, 6)
     output_per_million = round(float(output_cost or 0) * 1_000_000, 6)
     cache_read_per_million = round(float(cache_read or 0) * 1_000_000, 6)
-    cache_write_per_million = (
-        round(float(cache_write) * 1_000_000, 6) if cache_write is not None else None
-    )
 
     cost = ModelCost(
         input=input_per_million,
         output=output_per_million,
         cache_read=cache_read_per_million,
-        cache_write=cache_write_per_million,
+        cache_write=_optional_rate(cache_write),
+        cache_write_1h=_optional_rate(entry.get(_WRITE_1H)),
         tiers=tuple(tiers) if tiers else (),
     )
 

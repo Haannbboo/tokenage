@@ -30,6 +30,7 @@ export type PricingDetail = {
   output: number
   cache_read: number
   cache_write: number | null
+  cache_write_1h: number | null
   tier: { min_tokens: number; max_tokens: number | null } | null
   snapshot_id: number | null
   estimated: boolean
@@ -49,6 +50,7 @@ export type UsageRow = {
   reasoning_tokens: number | null
   cached_tokens: number | null
   cache_creation_tokens: number | null
+  cache_creation_1h_tokens: number | null
   total_tokens: number | null
   latency_ms: number | null
   ttft_ms: number | null

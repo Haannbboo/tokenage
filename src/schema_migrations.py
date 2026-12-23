@@ -334,16 +334,21 @@ def migrate_database(db_path: str | None = None) -> list[str]:
 
     # Nullable, no default: a catalog-only change. The lock timeout keeps the
     # brief exclusive lock from queueing live ingest behind a long transaction.
-    if not any(c["name"] == "effort" for c in insp.get_columns("usage")):
+    for column, sql_type in (
+        ("effort", "VARCHAR(32)"),
+        ("cache_creation_1h_tokens", "INTEGER"),
+    ):
+        if any(c["name"] == column for c in insp.get_columns("usage")):
+            continue
         with engine.begin() as connection:
             guard = ""
             if engine.dialect.name == "postgresql":
                 connection.execute(text("SET LOCAL lock_timeout = '5s'"))
                 guard = "IF NOT EXISTS "
             connection.execute(
-                text(f"ALTER TABLE usage ADD COLUMN {guard}effort VARCHAR(32)")
+                text(f"ALTER TABLE usage ADD COLUMN {guard}{column} {sql_type}")
             )
-        applied.append("usage.effort")
+        applied.append(f"usage.{column}")
         insp = inspect(engine)
 
     if not any(c["name"] == "picture" for c in insp.get_columns("users")):

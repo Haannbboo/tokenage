@@ -17,6 +17,7 @@ from .models import (
     ModelTier,
     build_segment_index,
     resolve_effective_cost,
+    resolve_write_1h,
 )
 
 MISS_TIMES: dict[tuple[str, str], float] = {}
@@ -157,6 +158,9 @@ def _tier_prices(cost: ModelCost, tokens: int) -> ModelCost:
         cache_write=tier.cache_write
         if tier.cache_write is not None
         else cost.cache_write,
+        cache_write_1h=resolve_write_1h(
+            tier.cache_write, tier.cache_write_1h, cost.cache_write_1h
+        ),
     )
 
 
@@ -179,6 +183,7 @@ def compute_input_split(
     prompt_tokens: int | None,
     cached_tokens: int | None,
     cache_creation_tokens: int | None,
+    cache_creation_1h_tokens: int | None = None,
     cost: ModelCost,
 ) -> dict[str, Decimal]:
     """Split input cost into normal (cache-miss), cache-read, and cache-write.
@@ -201,10 +206,15 @@ def compute_input_split(
     )
     # Cache-write tokens (Anthropic's cache_creation_input_tokens) have no
     # dedicated cost column, so they're folded into the input-cost bucket.
-    cache_write_cost = (
-        Decimal(cache_created)
-        * Decimal(str(effective.cache_write or 0.0))
-        / Decimal(1_000_000)
+    hourly = max(0, min(cache_creation_1h_tokens or 0, cache_created))
+    write = Decimal(str(effective.cache_write or 0.0))
+    write_1h = (
+        write
+        if effective.cache_write_1h is None
+        else Decimal(str(effective.cache_write_1h))
+    )
+    cache_write_cost = ((cache_created - hourly) * write + hourly * write_1h) / Decimal(
+        1_000_000
     )
     return {
         "normal_input_cost_usd": normal_cost,
@@ -219,6 +229,7 @@ def calculate_costs(
     completion_tokens: int | None,
     cached_tokens: int | None,
     cache_creation_tokens: int | None = None,
+    cache_creation_1h_tokens: int | None = None,
     model: str | None = None,
     model_cost: ModelCost | None = None,
 ) -> dict[str, Decimal]:
@@ -238,6 +249,7 @@ def calculate_costs(
         prompt_tokens=prompt_tokens,
         cached_tokens=cached_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        cache_creation_1h_tokens=cache_creation_1h_tokens,
         cost=cost,
     )
 

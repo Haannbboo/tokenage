@@ -28,6 +28,7 @@ from client.proxy.usage import (
     compute_prompt_length,
     extract_usage,
     find_stream_usage,
+    merge_stream_usage,
     parse_client_source,
 )
 
@@ -343,14 +344,27 @@ def test_streaming_passthrough_split_chunks_anthropic_merge(cfg):
     data = sse(
         {
             "type": "message_start",
-            "message": {"usage": {"input_tokens": 7, "cache_read_input_tokens": 3}},
+            "message": {
+                "usage": {
+                    "input_tokens": 7,
+                    "cache_read_input_tokens": 3,
+                    "cache_creation_input_tokens": 8,
+                    "cache_creation": {"ephemeral_1h_input_tokens": 6},
+                }
+            },
         },
         {
             "type": "content_block_start",
             "index": 1,
             "content_block": {"type": "tool_use", "id": "tu1", "name": "bash"},
         },
-        {"type": "message_delta", "usage": {"output_tokens": 9}},
+        {
+            "type": "message_delta",
+            "usage": {
+                "output_tokens": 9,
+                "cache_creation": {"ephemeral_5m_input_tokens": 2},
+            },
+        },
     )
     up = Upstream(lambda r: httpx.Response(200, content=split_stream(data, 5)))
     reports = []
@@ -361,6 +375,11 @@ def test_streaming_passthrough_split_chunks_anthropic_merge(cfg):
     assert "stream_options" not in json.loads(up.requests[0].content)
     (rep,) = reports
     assert (rep.prompt_tokens, rep.cached_tokens, rep.completion_tokens) == (10, 3, 9)
+    assert (
+        rep.cache_creation_tokens,
+        rep.cache_creation_1h_tokens,
+        rep.total_tokens,
+    ) == (8, 6, 27)
     assert rep.ttft_ms is not None
     assert [(t.tool_use_id, t.tool_name) for t in rep.tool_calls] == [("tu1", "bash")]
 
@@ -1001,3 +1020,34 @@ def test_find_stream_usage_merges_across_anthropic_events():
         "cache_creation_tokens": 8,
         "total_tokens": 51,
     }
+
+
+@pytest.mark.parametrize("count", [-1, True, False])
+def test_invalid_hourly_writes_are_unknown(count):
+    assert "cache_creation_1h_tokens" not in extract_usage(
+        {
+            "cache_creation_input_tokens": 10,
+            "cache_creation": {"ephemeral_1h_input_tokens": count},
+        }
+    )
+
+
+def test_merge_stream_usage_keeps_cache_counts():
+    usage = {
+        "cache_creation_input_tokens": 10,
+        "cache_creation": {"ephemeral_1h_input_tokens": 6},
+    }
+    merge_stream_usage(
+        usage,
+        {
+            "cache_creation_input_tokens": 0,
+            "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 4,
+            },
+            "output_tokens": 2,
+        },
+    )
+    assert usage["cache_creation"]["ephemeral_5m_input_tokens"] == 4
+    assert extract_usage(usage)["cache_creation_1h_tokens"] == 6
+    assert extract_usage(usage)["completion_tokens"] == 2

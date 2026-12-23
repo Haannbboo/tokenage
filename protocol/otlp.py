@@ -91,6 +91,7 @@ _QUEUE_ATTRIBUTES = frozenset(
     [
         "cache_creation_token_count",
         "cache_creation_tokens",
+        "cache_creation_1h_tokens",
         "cache_read_tokens",
         "cached_token_count",
         "call_id",

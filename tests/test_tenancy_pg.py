@@ -106,6 +106,26 @@ def test_fresh_migrate_creates_tenancy_shapes(pg_db, pg_engine):
     assert migrate_database(pg_db) == []
 
 
+def test_migrate_adds_hourly_cache_count_once(pg_db, pg_engine):
+    from src.schema_migrations import migrate_database
+
+    _seed_users(pg_engine, "u0")
+    with pg_engine.begin() as conn:
+        conn.execute(text("ALTER TABLE usage DROP COLUMN cache_creation_1h_tokens"))
+        conn.execute(
+            text(
+                "INSERT INTO usage (id, user_id, ts, provider, model, endpoint, cache_creation_tokens) "
+                "VALUES ('old', 'u0', 0, 'p', 'm', 'otlp', 10)"
+            )
+        )
+    assert migrate_database(pg_db) == ["usage.cache_creation_1h_tokens"]
+    with pg_engine.connect() as conn:
+        assert conn.execute(
+            text("SELECT cache_creation_tokens, cache_creation_1h_tokens FROM usage")
+        ).one() == (10, None)
+    assert migrate_database(pg_db) == []
+
+
 def test_migrate_tightens_a_nullable_tenancy_schema(pg_db, pg_engine):
     """A pre-NOT-NULL database: nullable user_id, no sessions FK. migrate_database converges it and is then a no-op."""
     from src.schema_migrations import migrate_database

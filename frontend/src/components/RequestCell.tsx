@@ -154,6 +154,7 @@ export function renderRequestCell(row: UsageRow, columnId: RequestLogColumnId | 
               const prompt = value(row.prompt_tokens);
               const cached = value(row.cached_tokens);
               const cacheCreation = value(row.cache_creation_tokens);
+              const hourlyWrites = value(row.cache_creation_1h_tokens);
               const outputCost = value(row.output_cost_usd);
 
               // The backend splits input cost by component at record time using
@@ -229,7 +230,14 @@ export function renderRequestCell(row: UsageRow, columnId: RequestLogColumnId | 
                           <span className="cost-tooltip-label">{t('Cache write:')}</span>
                           <div className="cost-tooltip-amount">
                             <div style={{ color: 'var(--color-yellow)' }}>{formatCost(cacheWriteCost)}</div>
-                            {pricing && pricing.cache_write !== null && (
+                            {pricing && hourlyWrites > 0 ? (
+                              <>
+                                {cacheCreation > hourlyWrites && (
+                                  <div className="cost-tooltip-detail">5m {formatNumber(cacheCreation - hourlyWrites)} tokens x {formatRate(pricing.cache_write ?? 0)}</div>
+                                )}
+                                <div className="cost-tooltip-detail">1h {formatNumber(hourlyWrites)} tokens x {formatRate(pricing.cache_write_1h ?? pricing.cache_write ?? 0)}</div>
+                              </>
+                            ) : pricing && pricing.cache_write !== null && (
                               <div className="cost-tooltip-detail">{formatNumber(cacheCreation)} tokens x {formatRate(pricing.cache_write)}</div>
                             )}
                           </div>

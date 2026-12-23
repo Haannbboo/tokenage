@@ -53,6 +53,11 @@ def serialize_rates(cost: ModelCost) -> str:
             "output": cost.output,
             "cache_read": cost.cache_read,
             "cache_write": cost.cache_write,
+            **(
+                {"cache_write_1h": cost.cache_write_1h}
+                if cost.cache_write_1h is not None
+                else {}
+            ),
             "tiers": [
                 {
                     "min_tokens": tier.min_tokens,
@@ -61,6 +66,11 @@ def serialize_rates(cost: ModelCost) -> str:
                     "output": tier.output,
                     "cache_read": tier.cache_read,
                     "cache_write": tier.cache_write,
+                    **(
+                        {"cache_write_1h": tier.cache_write_1h}
+                        if tier.cache_write_1h is not None
+                        else {}
+                    ),
                 }
                 for tier in cost.tiers
             ],
@@ -85,6 +95,7 @@ def parse_rates(payload: str) -> ModelCost:
             output=tier["output"],
             cache_read=tier["cache_read"],
             cache_write=tier.get("cache_write"),
+            cache_write_1h=tier.get("cache_write_1h"),
         )
         for tier in data.get("tiers", [])
     )
@@ -93,6 +104,7 @@ def parse_rates(payload: str) -> ModelCost:
         output=data["output"],
         cache_read=data["cache_read"],
         cache_write=data.get("cache_write"),
+        cache_write_1h=data.get("cache_write_1h"),
         tiers=tiers,
     )
 
@@ -257,6 +269,7 @@ def _split(cost: ModelCost, row: dict) -> dict[str, float]:
         prompt_tokens=row.get("prompt_tokens"),
         cached_tokens=row.get("cached_tokens"),
         cache_creation_tokens=row.get("cache_creation_tokens"),
+        cache_creation_1h_tokens=row.get("cache_creation_1h_tokens"),
         cost=cost,
     )
     return {key: float(value) for key, value in split.items()}
@@ -332,6 +345,7 @@ def build_pricing_detail(
         "output": effective.output,
         "cache_read": effective.cache_read,
         "cache_write": effective.cache_write,
+        "cache_write_1h": effective.cache_write_1h,
         "tier": None
         if tier is None
         else {"min_tokens": tier.min_tokens, "max_tokens": tier.max_tokens},
@@ -371,5 +385,6 @@ def enrich_rows(rows: list[dict], db_path: str | None = None) -> list[dict]:
             split = _split(cost, row)
             pricing = build_pricing_detail(cost, source, row, snapshot_id=snapshot_id)
             estimated = snapshot_id is None
-        result.append({**row, **split, "pricing": pricing, "cost_estimated": estimated})
+        enriched = {**row, **split, "pricing": pricing, "cost_estimated": estimated}
+        result.append(enriched)
     return result

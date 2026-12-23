@@ -68,7 +68,7 @@ def extract_usage(usage: dict[str, Any]) -> dict[str, int]:
         or {}
     )
 
-    return {
+    result = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "reasoning_tokens": output_details.get("reasoning_tokens", 0),
@@ -76,6 +76,32 @@ def extract_usage(usage: dict[str, Any]) -> dict[str, int]:
         "cache_creation_tokens": cache_creation_tokens,
         "total_tokens": total_tokens,
     }
+    creation = usage.get("cache_creation")
+    if isinstance(creation, dict):
+        hourly = creation.get("ephemeral_1h_input_tokens")
+        if type(hourly) is int and hourly >= 0:
+            result["cache_creation_1h_tokens"] = max(
+                0, min(hourly, cache_creation_tokens)
+            )
+    return result
+
+
+def merge_stream_usage(usage: dict[str, Any], chunk: dict[str, Any]) -> None:
+    """Keep cache counts from message_start when a delta repeats empty counts."""
+    creation = usage.get("cache_creation")
+    total = usage.get("cache_creation_input_tokens")
+    usage.update(chunk)
+    if total and not usage.get("cache_creation_input_tokens"):
+        usage["cache_creation_input_tokens"] = total
+    if isinstance(creation, dict):
+        detail = chunk.get("cache_creation")
+        if isinstance(detail, dict):
+            for key, count in detail.items():
+                if type(count) is int and (
+                    count > 0 or (count == 0 and not creation.get(key))
+                ):
+                    creation[key] = count
+        usage["cache_creation"] = creation
 
 
 def find_stream_usage(message: dict[str, Any]) -> dict[str, Any] | None:

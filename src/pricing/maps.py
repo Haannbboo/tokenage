@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from dataclasses import replace
 from typing import Any
 
 from ..utils import normalize_model_name
@@ -18,10 +19,20 @@ from .models import (
     ModelTier,
     ResolvedCost,
     build_segment_index,
+    resolve_write_1h,
 )
 from .sources.base import FetchedSource
 
 logger = logging.getLogger(__name__)
+
+
+def _cache_write_1h(raw: dict, base: ModelCost | None) -> float | None:
+    hourly = raw.get("cacheWrite1h")
+    return resolve_write_1h(
+        raw.get("cacheWrite"),
+        float(hourly) if hourly is not None else None,
+        base.cache_write_1h if base else None,
+    )
 
 
 def _parse_tiered_cost(cost: dict[str, Any], flat: ModelCost) -> tuple[ModelTier, ...]:
@@ -60,6 +71,7 @@ def _parse_tiered_cost(cost: dict[str, Any], flat: ModelCost) -> tuple[ModelTier
                         if tier_cache_read is None
                         else float(tier_cache_read)
                     ),
+                    cache_write_1h=_cache_write_1h(raw, flat),
                     cache_write=(
                         flat.cache_write
                         if tier_cache_write is None
@@ -88,6 +100,7 @@ def _parse_model_cost(
         input=float(cost.get("input", base.input if base else 0)),
         output=float(cost.get("output", base.output if base else 0)),
         cache_read=float(cost.get("cacheRead", base.cache_read if base else 0)),
+        cache_write_1h=_cache_write_1h(cost, base),
         cache_write=(
             float(cost["cacheWrite"])
             if "cacheWrite" in cost
@@ -111,6 +124,7 @@ def _parse_model_cost(
                     output=float(raw_first.get("output", flat.output)),
                     cache_read=float(raw_first.get("cacheRead", flat.cache_read)),
                     cache_write=flat.cache_write,
+                    cache_write_1h=flat.cache_write_1h,
                 )
             except (TypeError, ValueError):
                 effective_flat = flat
@@ -124,6 +138,13 @@ def _parse_model_cost(
         tiers = ()
     else:
         tiers = base.tiers if base is not None else ()
+        if "cacheWrite" in cost:
+            # Keep context tiers for other prices, but use the new flat write rates.
+            tiers = tuple(
+                replace(t, cache_write=None, cache_write_1h=None) for t in tiers
+            )
+        elif cost.get("cacheWrite1h") is not None:
+            tiers = tuple(replace(t, cache_write_1h=flat.cache_write_1h) for t in tiers)
     if effective_flat is not flat:
         flat = effective_flat
 
@@ -132,6 +153,7 @@ def _parse_model_cost(
         output=flat.output,
         cache_read=flat.cache_read,
         cache_write=flat.cache_write,
+        cache_write_1h=flat.cache_write_1h,
         tiers=tiers,
     )
 

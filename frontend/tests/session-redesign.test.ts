@@ -187,3 +187,17 @@ it('updates the chart tooltip cost after a cost recalculation', async () => {
   fireEvent.mouseMove(svg, { clientX: 790 })
   expect(view.container.querySelector('.chart-tip')!.textContent).toContain('$0.75')
 })
+
+it('shows both cache write rates and falls back to the normal rate after recalculation', async () => {
+  const pricing = { input: 0, output: 0, cache_read: 0, cache_write: 5, cache_write_1h: 8 }
+  const row = { id: 'a', ts: 1_000_000, model: 'm', status: 200, cache_creation_tokens: 10000, cache_creation_1h_tokens: 4000, cache_write_cost_usd: 0.062, total_cost_usd: 0.062, pricing }
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => ({ ok: true, json: async () =>
+    init?.method === 'POST' ? { new_costs: { cache_write_cost_usd: 0.05, total_cost_usd: 0.05 }, pricing: { ...pricing, cache_write_1h: null } }
+      : url.endsWith('/context') ? { points: [] } : [row] })))
+  render(createElement(SessionDetail, { session: { session_id: 's', duration_s: 1, request_count: 1 } as SessionSummary, onNavigateToLogs: vi.fn() }))
+  expect(await screen.findByText('5m 6,000 tokens x $5.000/1M')).toBeTruthy()
+  expect(screen.getByText('1h 4,000 tokens x $8.000/1M')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Click to recalculate' }))
+  expect(await screen.findByText('1h 4,000 tokens x $5.000/1M')).toBeTruthy()
+  expect(screen.getByText('5m 6,000 tokens x $5.000/1M')).toBeTruthy()
+})

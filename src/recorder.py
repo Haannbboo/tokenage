@@ -61,6 +61,7 @@ def record_usage(
     completion_tokens: int | None = None,
     cached_tokens: int | None = None,
     cache_creation_tokens: int | None = None,
+    cache_creation_1h_tokens: int | None = None,
     reasoning_tokens: int | None = None,
     tool_tokens: int | None = None,
     total_tokens: int | None = None,
@@ -128,6 +129,13 @@ def record_usage(
         if existing is not None:
             return existing if return_on_repeat else None
 
+    if cache_creation_1h_tokens is not None:
+        cache_creation_1h_tokens = (
+            None
+            if cache_creation_1h_tokens < 0
+            else min(cache_creation_1h_tokens, max(0, cache_creation_tokens or 0))
+        )
+
     # A stable key replaces same-path shape matching, but a proxy row
     # can still have arrived first without the message ID.
     match = merge_duplicate_usage(
@@ -140,6 +148,7 @@ def record_usage(
         cached_tokens=cached_tokens,
         total_tokens=total_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        cache_creation_1h_tokens=cache_creation_1h_tokens,
         reasoning_tokens=reasoning_tokens,
         tool_tokens=tool_tokens,
         latency_ms=latency_ms,
@@ -176,6 +185,7 @@ def record_usage(
         completion_tokens=completion_tokens,
         cached_tokens=cached_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        cache_creation_1h_tokens=cache_creation_1h_tokens,
         model=model,
         model_cost=resolved.cost,
     )
@@ -206,6 +216,7 @@ def record_usage(
         completion_tokens=completion_tokens,
         cached_tokens=cached_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        cache_creation_1h_tokens=cache_creation_1h_tokens,
         reasoning_tokens=reasoning_tokens,
         tool_tokens=tool_tokens,
         total_tokens=total_tokens,

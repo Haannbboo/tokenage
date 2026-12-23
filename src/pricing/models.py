@@ -10,6 +10,13 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 
+def resolve_write_1h(
+    write: float | None, hourly: float | None, base_hourly: float | None
+) -> float | None:
+    """A local write price covers both lifetimes unless explicitly split."""
+    return hourly if hourly is not None or write is not None else base_hourly
+
+
 @dataclass(frozen=True)
 class ModelTier:
     """Pricing tier applied when token counts fall within [min_tokens, max_tokens).
@@ -23,6 +30,7 @@ class ModelTier:
     output: float
     cache_read: float
     cache_write: float | None = None
+    cache_write_1h: float | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +41,7 @@ class ModelCost:
     cache_write: float | None = None
     tiers: tuple[ModelTier, ...] = ()
     time_rates: tuple[TimeRate, ...] = ()
+    cache_write_1h: float | None = None
 
 
 @dataclass(frozen=True)
@@ -122,10 +131,4 @@ def resolve_effective_cost(cost: ModelCost, ts_micros: int) -> ModelCost:
 
     if matched is None:
         return replace(cost, time_rates=())
-    return ModelCost(
-        input=matched.cost.input,
-        output=matched.cost.output,
-        cache_read=matched.cost.cache_read,
-        cache_write=matched.cost.cache_write,
-        tiers=matched.cost.tiers,
-    )
+    return replace(matched.cost, time_rates=())
